@@ -384,6 +384,9 @@ impl Drop for UmaDirtyTracker {
 }
 
 #[cfg(test)]
+#[path = "tests_uma_dirty_track_parallel.rs"]
+mod parallel_tests;
+#[cfg(test)]
 #[path = "tests_uma_dirty_track_scale.rs"]
 mod scale_tests;
 #[cfg(test)]

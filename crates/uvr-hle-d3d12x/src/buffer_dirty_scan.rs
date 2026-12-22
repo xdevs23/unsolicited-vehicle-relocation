@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use uvr_actor::fork_join_indexed;
 use uvr_guest_mem::PageDirtyTracker;
 use uvr_runtime_core::WrittenVirtualRanges;
 
@@ -10,9 +11,11 @@ use super::alias::{
 use super::spans::{overlaps_sorted, push_sorted_va_overlaps};
 use super::{DirtyTrackLogState, DirtyVaRangeScan};
 use crate::buffer_page_sync::coalesce_page_ranges;
+use crate::parallel_work::worker_count;
 
 const MAX_SCAN_CLUSTER_GAP_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SCAN_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
+const MIN_PARALLEL_SCAN_CLUSTERS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScanWindowOutcome {
@@ -77,14 +80,17 @@ fn scan_va_window(
     ScanWindowOutcome::SplitResolved
 }
 
-pub(super) fn scan_va_clusters(
-    page_tracker: &PageDirtyTracker,
-    scan_vas: &[(u64, u64)],
+struct ClusterScanResult {
+    dirty: Vec<(u64, u64)>,
+    fallbacks: Vec<(u64, u64)>,
+    splits: Vec<u64>,
+}
+
+fn partition_scan_clusters<'a>(
+    scan_vas: &'a [(u64, u64)],
     cached_splits: &[u64],
-    scanned_dirty: &mut Vec<(u64, u64)>,
-    fallback_vas: &mut Vec<(u64, u64)>,
-) -> Vec<u64> {
-    let mut discovered_splits = Vec::new();
+) -> Vec<&'a [(u64, u64)]> {
+    let mut clusters = Vec::new();
     let mut cluster_start = 0usize;
     while cluster_start < scan_vas.len() {
         let base_va = scan_vas[cluster_start].0;
@@ -102,10 +108,47 @@ pub(super) fn scan_va_clusters(
             }
             cluster_end += 1;
         }
+        clusters.push(&scan_vas[cluster_start..cluster_end]);
+        cluster_start = cluster_end;
+    }
+    clusters
+}
+
+fn scan_cluster(page_tracker: &PageDirtyTracker, cluster: &[(u64, u64)]) -> ClusterScanResult {
+    let mut dirty = Vec::new();
+    let mut fallbacks = Vec::new();
+    let mut cluster_splits = Vec::new();
+    let splits = if scan_va_window(
+        page_tracker,
+        cluster,
+        &mut dirty,
+        &mut fallbacks,
+        &mut cluster_splits,
+    ) == ScanWindowOutcome::SplitResolved
+    {
+        cluster_splits
+    } else {
+        Vec::new()
+    };
+    ClusterScanResult {
+        dirty,
+        fallbacks,
+        splits,
+    }
+}
+
+fn scan_clusters_sequential(
+    page_tracker: &PageDirtyTracker,
+    clusters: &[&[(u64, u64)]],
+    scanned_dirty: &mut Vec<(u64, u64)>,
+    fallback_vas: &mut Vec<(u64, u64)>,
+) -> Vec<u64> {
+    let mut discovered_splits = Vec::new();
+    for &cluster in clusters {
         let mut cluster_splits = Vec::new();
         if scan_va_window(
             page_tracker,
-            &scan_vas[cluster_start..cluster_end],
+            cluster,
             scanned_dirty,
             fallback_vas,
             &mut cluster_splits,
@@ -113,9 +156,41 @@ pub(super) fn scan_va_clusters(
         {
             discovered_splits.extend(cluster_splits);
         }
-        cluster_start = cluster_end;
     }
     discovered_splits
+}
+
+pub(super) fn scan_va_clusters(
+    page_tracker: &PageDirtyTracker,
+    scan_vas: &[(u64, u64)],
+    cached_splits: &[u64],
+    scanned_dirty: &mut Vec<(u64, u64)>,
+    fallback_vas: &mut Vec<(u64, u64)>,
+) -> Vec<u64> {
+    let clusters = partition_scan_clusters(scan_vas, cached_splits);
+    let workers = worker_count();
+    if clusters.len() < MIN_PARALLEL_SCAN_CLUSTERS || workers.get() <= 1 {
+        return scan_clusters_sequential(page_tracker, &clusters, scanned_dirty, fallback_vas);
+    }
+    match fork_join_indexed(clusters.len(), workers, |idx| {
+        scan_cluster(page_tracker, clusters[idx])
+    }) {
+        Ok(results) => {
+            let mut discovered_splits = Vec::new();
+            for mut result in results {
+                scanned_dirty.append(&mut result.dirty);
+                fallback_vas.append(&mut result.fallbacks);
+                discovered_splits.append(&mut result.splits);
+            }
+            discovered_splits
+        }
+        Err(err) => {
+            eprintln!(
+                "uvr-hle-d3d12x: parallel dirty scan spawn failed, running sequentially: {err}"
+            );
+            scan_clusters_sequential(page_tracker, &clusters, scanned_dirty, fallback_vas)
+        }
+    }
 }
 
 pub(super) enum ScanVaRangeStep {
@@ -168,13 +243,13 @@ pub(super) fn scan_va_range_since_start(
     alias_sync: AliasSync,
 ) -> ScanVaRangeStep {
     log.apply_xmem_sync(xmem_sync);
-    let alias_mode = apply_alias_sync(page_tracker, log, alias_sync);
     let Some(aligned) = PageDirtyTracker::align_page_range(start_va, byte_len) else {
         return ScanVaRangeStep::Ready(None);
     };
     let Some(end_va) = start_va.checked_add(byte_len) else {
         return ScanVaRangeStep::Ready(None);
     };
+    let alias_mode = apply_alias_sync(page_tracker, log, alias_sync);
     let (heap_dirty, heap_scan_failed) =
         if let Some(dirty) = page_tracker.scan_dirty_and_rearm(start_va, byte_len) {
             log.record_ranges(&dirty);

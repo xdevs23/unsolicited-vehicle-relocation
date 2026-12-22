@@ -340,8 +340,12 @@ pub(super) fn plan_live_uma_start(
         return PlanLiveUmaStep::Ready(HashMap::new());
     }
 
+    let runs_overlap_aliases = !log.alias.armed_alias_ranges.is_empty()
+        && scan_vas
+            .iter()
+            .any(|&(s, e)| overlaps_sorted(&log.alias.armed_alias_ranges, s, e));
     let use_alias_tracking = matches!(alias_mode, ResolvedAliasMode::Tracked { .. });
-    if use_alias_tracking && !log.alias.armed_alias_ranges.is_empty() {
+    if use_alias_tracking && runs_overlap_aliases {
         scan_vas.extend_from_slice(&log.alias.armed_alias_ranges);
         coalesce_page_ranges(&mut scan_vas);
     }
@@ -370,7 +374,7 @@ pub(super) fn plan_live_uma_start(
                 newly_added,
                 &scanned_dirty,
                 &fallback_vas,
-                true,
+                runs_overlap_aliases,
             ),
             None,
         ),
