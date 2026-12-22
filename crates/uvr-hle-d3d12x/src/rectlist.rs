@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_gfx_core::{InputElementSummary, PixelFormat};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use uvr_gfx_core::{InputElementSummary, PipelineStateDescriptor, PixelFormat, PrimitiveTopology};
+use uvr_runtime_core::PhysicalPageStore;
+
+use crate::error::D3D12XError;
+use crate::state::{BufferSource, ObjectTables, RecordedCmdOp};
+use crate::uma_read::{append_aligned_uma_slice, read_live_uma_bytes};
 
 const fn float32_lane_count(format: PixelFormat) -> usize {
     match format {
@@ -84,6 +92,144 @@ pub(crate) fn expand_rectlist_vertices(
     }
 
     Some(out)
+}
+
+enum RectlistSource {
+    PreRead(Vec<u8>),
+    LiveUma { addr: u64, len: usize },
+}
+
+pub(crate) struct RectlistCandidate {
+    op_index: usize,
+    stride: usize,
+    pso_descriptor: Arc<PipelineStateDescriptor>,
+    source: RectlistSource,
+}
+
+fn snapshot_rectlist_source(
+    tables: &ObjectTables,
+    source: BufferSource,
+    byte_offset: u64,
+    byte_len: u64,
+    live_guest_mem: bool,
+) -> Option<RectlistSource> {
+    let len = usize::try_from(byte_len).ok()?;
+    if len == 0 {
+        return None;
+    }
+    match source {
+        BufferSource::RawUma { gpu_va, size } => {
+            if gpu_va == 0
+                || byte_offset
+                    .checked_add(byte_len)
+                    .is_none_or(|end| end > size)
+            {
+                return None;
+            }
+            let addr = gpu_va.checked_add(byte_offset)?;
+            Some(RectlistSource::LiveUma { addr, len })
+        }
+        BufferSource::Resource { handle, offset } => {
+            let res = tables.resources.get(&handle)?;
+            let total_offset = offset.checked_add(byte_offset)?;
+            if let Some(backing) = res.cpu_backing.as_ref() {
+                let off_usize = usize::try_from(total_offset).ok()?;
+                return backing.read_at(off_usize, len).map(RectlistSource::PreRead);
+            }
+            if live_guest_mem && res.is_uma_backed && res.gpu_va != 0 {
+                if total_offset
+                    .checked_add(byte_len)
+                    .is_none_or(|end| end > res.byte_size)
+                {
+                    return None;
+                }
+                let addr = res.gpu_va.checked_add(total_offset)?;
+                return Some(RectlistSource::LiveUma { addr, len });
+            }
+            None
+        }
+    }
+}
+
+pub(crate) fn snapshot_rectlist_draws(
+    tables: &ObjectTables,
+    recorded_ops: &[RecordedCmdOp],
+    live_guest_mem: bool,
+) -> Vec<RectlistCandidate> {
+    let mut candidates = Vec::new();
+    for (op_index, op) in recorded_ops.iter().enumerate() {
+        let RecordedCmdOp::Draw {
+            state,
+            vertex_count,
+            first_vertex,
+            ..
+        } = op
+        else {
+            continue;
+        };
+        if state.variant.primitive_topology != PrimitiveTopology::RectList
+            || *vertex_count < 3
+            || !vertex_count.is_multiple_of(3)
+        {
+            continue;
+        }
+        let Some(Some(vb)) = state.vertex_buffers.first() else {
+            continue;
+        };
+        if vb.stride == 0 || state.pso_descriptor.input_elements.is_empty() {
+            continue;
+        }
+        let (Some(byte_offset), Some(byte_len), Ok(stride)) = (
+            u64::from(*first_vertex).checked_mul(u64::from(vb.stride)),
+            u64::from(*vertex_count).checked_mul(u64::from(vb.stride)),
+            usize::try_from(vb.stride),
+        ) else {
+            continue;
+        };
+        if let Some(source) =
+            snapshot_rectlist_source(tables, vb.source, byte_offset, byte_len, live_guest_mem)
+        {
+            candidates.push(RectlistCandidate {
+                op_index,
+                stride,
+                pso_descriptor: Arc::clone(&state.pso_descriptor),
+                source,
+            });
+        }
+    }
+    candidates
+}
+
+pub(crate) fn pack_rectlist_candidates(
+    candidates: Vec<RectlistCandidate>,
+    entry_align: usize,
+    page_store: Option<&dyn PhysicalPageStore>,
+    bytes: &mut Vec<u8>,
+) -> Result<HashMap<usize, u64>, D3D12XError> {
+    let mut rectlist_draws = HashMap::new();
+    for cand in candidates {
+        let src_bytes = match cand.source {
+            RectlistSource::PreRead(pre) => pre,
+            RectlistSource::LiveUma { addr, len } => {
+                let Some(live) = read_live_uma_bytes(addr, len, page_store)? else {
+                    continue;
+                };
+                live
+            }
+        };
+        let Some(expanded) = expand_rectlist_vertices(
+            &src_bytes,
+            cand.stride,
+            cand.pso_descriptor.input_elements.as_slice(),
+        ) else {
+            continue;
+        };
+        let Ok(offset_u64) = append_aligned_uma_slice(bytes, entry_align, &expanded) else {
+            break;
+        };
+        rectlist_draws.extend([(cand.op_index, offset_u64)]);
+    }
+    Ok(rectlist_draws)
 }
 
 #[cfg(test)]
