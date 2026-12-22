@@ -97,6 +97,8 @@ mod queue_page_mappings;
 mod queue_present;
 mod queue_submit;
 #[forbid(unsafe_code)]
+mod queue_submit_diag;
+#[forbid(unsafe_code)]
 mod queue_submit_prepare;
 mod queue_write_value;
 #[forbid(unsafe_code)]

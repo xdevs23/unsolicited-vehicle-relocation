@@ -23,6 +23,7 @@ use crate::pso_resolve::{
 };
 use crate::queue_com::notify_graphics_frame_boundary;
 use crate::queue_flush::{PersistentFlushJob, commit_uma_buffer_sync};
+use crate::queue_submit_diag::map_submit_ops_error;
 use crate::queue_submit_prepare::{PreparedExecution, prepare_execution_submission};
 use crate::queue_write_value::{
     PendingValueWrite, apply_value_writes, collect_recorded_value_writes,
@@ -229,7 +230,7 @@ fn execute_prepared_submission(
         let ticket = sub
             .gpu_dev
             .submit_ops(sub.role, &sub.gpu_ops, &sub.waits)
-            .map_err(D3D12XError::from)?;
+            .map_err(|e| map_submit_ops_error(inner, dev_handle, sub.role, &sub.gpu_ops, e))?;
         submitted = Some(SubmittedGpuWork {
             gpu_dev: sub.gpu_dev,
             ticket,

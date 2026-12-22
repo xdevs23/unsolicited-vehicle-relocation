@@ -123,6 +123,7 @@ pub(crate) struct D3D12XServices {
     failed_image_formats: SeenSet<u32>,
     unreadable_root_view_vas: SeenSet<u64>,
     logged_trap_slots: SeenSet<(&'static str, u16)>,
+    device_lost_logged: SeenSet<u64>,
     carrier_host: ConsistentCell<Option<Arc<dyn CarrierHost>>>,
     surface_layout_calculator: ConsistentCell<Option<Arc<dyn SurfaceLayoutCalculator>>>,
     page_store: ConsistentCell<Option<Arc<dyn PhysicalPageStore>>>,
@@ -144,6 +145,7 @@ impl D3D12XServices {
             failed_image_formats: SeenSet::new(),
             unreadable_root_view_vas: SeenSet::new(),
             logged_trap_slots: SeenSet::new(),
+            device_lost_logged: SeenSet::new(),
             carrier_host: ConsistentCell::new(None),
             surface_layout_calculator: ConsistentCell::new(None),
             page_store: ConsistentCell::new(None),
@@ -195,6 +197,11 @@ impl D3D12XServices {
     #[must_use]
     pub(crate) fn should_log_trap_slot(&self, iface_name: &'static str, slot: u16) -> bool {
         self.logged_trap_slots.insert_once((iface_name, slot))
+    }
+
+    #[must_use]
+    pub(crate) fn should_log_device_lost(&self, dev_handle: u64) -> bool {
+        self.device_lost_logged.insert_once(dev_handle)
     }
 
     pub(crate) fn attach_pipeline_resolver_factory(
