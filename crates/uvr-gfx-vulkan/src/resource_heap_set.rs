@@ -15,6 +15,7 @@ use crate::command_record::NullDescriptorSupport;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
 use crate::queue_tickets::QueueTicketSet;
+use crate::resource_heap_commit::decrement_image_refs;
 pub(crate) use crate::resource_heap_raw::ResourceHeapVulkanSets;
 use crate::resource_heap_raw::{
     FallbackStrideBuffer, ResourceHeapSetEntry, RetiredResourceHeapSet,
@@ -22,7 +23,7 @@ use crate::resource_heap_raw::{
     free_allocation_with_pressure,
 };
 pub(crate) use crate::resource_heap_update::ResourceHeapUpdateContext;
-use crate::resource_heap_update::{apply_resource_heap_updates, decrement_image_refs};
+use crate::resource_heap_update::apply_resource_heap_updates;
 use crate::sync::CompletionEngine;
 
 pub struct ResourceHeapSetPool {

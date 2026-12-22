@@ -170,7 +170,10 @@ impl BufferTable {
         Ok(())
     }
 
-    fn effective_tickets(record: &BufferRecord, heap_tickets: QueueTicketSet) -> QueueTicketSet {
+    pub(crate) fn effective_tickets(
+        record: &BufferRecord,
+        heap_tickets: QueueTicketSet,
+    ) -> QueueTicketSet {
         let mut tickets = record.tickets;
         if record.resource_heap_refs > 0 {
             tickets.merge(heap_tickets);

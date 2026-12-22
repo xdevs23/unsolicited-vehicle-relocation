@@ -10,6 +10,7 @@ use uvr_gfx_core::{
     DescriptorResourceRef, GLOBAL_VA_TABLE_DESCRIPTOR_SET, RESOURCE_HEAP_STRIDE_BINDING,
 };
 
+use crate::buffer::{BufferRecord, BufferTable};
 use crate::command_descriptors::{
     ResolvedDescriptorBinding, resolve_descriptor_bindings_for_images,
     transition_resolved_descriptor_images,
@@ -22,6 +23,8 @@ use crate::command_resource_heap::{
 };
 use crate::error::VulkanError;
 use crate::pipeline_formats::map_descriptor_type;
+use crate::queue_tickets::QueueTicketSet;
+use crate::resource_heap_set::ResourceHeapSetPool;
 
 #[derive(Clone, Copy)]
 enum DescriptorPayload {
@@ -138,6 +141,19 @@ fn make_image_descriptor_info(
     ))
 }
 
+#[must_use]
+pub(crate) fn buffer_descriptor_wait_tickets(
+    record: &BufferRecord,
+    kind: DescriptorBindingKind,
+    resource_heaps: &ResourceHeapSetPool,
+) -> QueueTicketSet {
+    if kind == DescriptorBindingKind::StorageBuffer && record.resource_heap_refs > 0 {
+        BufferTable::effective_tickets(record, resource_heaps.active_tickets())
+    } else {
+        record.tickets
+    }
+}
+
 fn collect_descriptor_payloads(
     rec: &mut RecordState<'_>,
     resolved: &[ResolvedDescriptorBinding],
@@ -163,7 +179,8 @@ fn collect_descriptor_payloads(
                 let record = rec.buffers.get(buffer)?;
                 let vk_buf = record.buffer;
                 let buf_size = record.size;
-                let tickets = record.tickets;
+                let tickets =
+                    buffer_descriptor_wait_tickets(record, entry.kind, rec.resource_heaps);
                 rec.note_tickets(tickets)?;
                 rec.touched_buffers.push(buffer);
                 let Some((min_offset_alignment, max_buffer_range)) =

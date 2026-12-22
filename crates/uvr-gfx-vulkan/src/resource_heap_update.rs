@@ -17,11 +17,11 @@ use crate::resource_heap_batch::{
     DescriptorWritePayload, HeapSetKind, PendingHeapWrite, coalesce_descriptor_write_runs,
     for_each_contiguous_meta_run,
 };
+use crate::resource_heap_commit::apply_slot_changes_atomically;
 use crate::resource_heap_raw::ResourceHeapSetEntry;
 use crate::resource_heap_state::{
     SlotOccupancyChange, buffer_descriptor_offset_shift, collect_occupied_overwrite_wait_tickets,
-    compute_meta_flush_span, decrement_refcount_pair, increment_refcount_pair,
-    validate_resource_heap_index,
+    compute_meta_flush_span, validate_resource_heap_index,
 };
 use crate::sync::CompletionEngine;
 
@@ -52,34 +52,32 @@ pub(crate) struct ResourceHeapUpdateContext<'a> {
     pub atom_size: u64,
 }
 
-pub(crate) fn decrement_image_refs(
-    images: &mut ImageTable,
-    handle: ImageHandle,
-    sampled: bool,
-    storage: bool,
-) -> Result<(), VulkanError> {
-    let record = images.get_mut(handle)?;
-    decrement_refcount_pair(
-        &mut record.resource_heap_sampled_refs,
-        &mut record.resource_heap_storage_refs,
-        sampled,
-        storage,
-    )
-}
-
-fn increment_image_refs(
-    images: &mut ImageTable,
-    handle: ImageHandle,
-    sampled: bool,
-    storage: bool,
-) -> Result<(), VulkanError> {
-    let record = images.get_mut(handle)?;
-    increment_refcount_pair(
-        &mut record.resource_heap_sampled_refs,
-        &mut record.resource_heap_storage_refs,
-        sampled,
-        storage,
-    )
+fn resolved_to_occupancy_change(item: &ResolvedSlotUpdate) -> SlotOccupancyChange {
+    match *item {
+        ResolvedSlotUpdate::Empty => SlotOccupancyChange::Empty,
+        ResolvedSlotUpdate::Buffer {
+            buffer,
+            stride,
+            offset_shift,
+            ..
+        } => SlotOccupancyChange::Buffer {
+            buffer,
+            stride,
+            offset_shift,
+        },
+        ResolvedSlotUpdate::Image {
+            image,
+            sampled_view,
+            storage_view,
+            needs_layout_transition,
+            ..
+        } => SlotOccupancyChange::Image {
+            image,
+            sampled: sampled_view.is_some(),
+            storage: storage_view.is_some(),
+            needs_layout_transition,
+        },
+    }
 }
 
 fn resolve_optional_heap_view(
@@ -359,6 +357,10 @@ pub(crate) fn apply_resource_heap_updates(
     updates: &[ResourceHeapUpdate],
 ) -> Result<(), VulkanError> {
     let resolved = resolve_slot_updates(ctx, entry.descriptor_count, updates)?;
+    let changes: Vec<(u32, SlotOccupancyChange)> = resolved
+        .iter()
+        .map(|(index, item)| (*index, resolved_to_occupancy_change(item)))
+        .collect();
     let wait_tickets = collect_occupied_overwrite_wait_tickets(
         &entry.tracker,
         entry.tickets,
@@ -369,51 +371,19 @@ pub(crate) fn apply_resource_heap_updates(
         ctx.completion.wait_ticket(ticket)?;
     }
 
+    let applied = apply_slot_changes_atomically(
+        &mut entry.tracker,
+        entry.tickets,
+        ctx.buffers,
+        ctx.images,
+        &changes,
+    )?;
+
     let mut pending_writes: BTreeMap<(HeapSetKind, u32), PendingHeapWrite> = BTreeMap::new();
     let mut meta_writes: BTreeMap<u32, [u32; 2]> = BTreeMap::new();
     let null_enabled = ctx.null_descriptor.is_enabled();
 
-    for (index, item) in resolved {
-        let change = match item {
-            ResolvedSlotUpdate::Empty => SlotOccupancyChange::Empty,
-            ResolvedSlotUpdate::Buffer {
-                buffer,
-                stride,
-                offset_shift,
-                ..
-            } => SlotOccupancyChange::Buffer {
-                buffer,
-                stride,
-                offset_shift,
-            },
-            ResolvedSlotUpdate::Image {
-                image,
-                sampled_view,
-                storage_view,
-                needs_layout_transition,
-                ..
-            } => SlotOccupancyChange::Image {
-                image,
-                sampled: sampled_view.is_some(),
-                storage: storage_view.is_some(),
-                needs_layout_transition,
-            },
-        };
-        let actions = entry.tracker.apply_slot_change(index, change);
-        if let Some(old_buf) = actions.evicted_buffer {
-            ctx.buffers.decrement_resource_heap_refs(old_buf, 1)?;
-            ctx.buffers.record_tickets(old_buf, entry.tickets);
-        }
-        if let Some(new_buf) = actions.inserted_buffer {
-            ctx.buffers.increment_resource_heap_refs(new_buf)?;
-        }
-        if let Some((old_img, old_sampled, old_storage)) = actions.refcount_decrement {
-            ctx.images.record_tickets(old_img, entry.tickets);
-            decrement_image_refs(ctx.images, old_img, old_sampled, old_storage)?;
-        }
-        if let Some((new_img, new_sampled, new_storage)) = actions.refcount_increment {
-            increment_image_refs(ctx.images, new_img, new_sampled, new_storage)?;
-        }
+    for ((index, actions), (_, item)) in applied.into_iter().zip(resolved) {
         if let Some(meta) = actions.meta_write {
             meta_writes.extend([(index, meta)]);
         }

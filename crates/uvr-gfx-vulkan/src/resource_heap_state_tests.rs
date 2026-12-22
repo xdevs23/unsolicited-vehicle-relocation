@@ -17,7 +17,7 @@ use crate::command_descriptor_bind::make_buffer_descriptor_info;
 use crate::command_record::NullDescriptorSupport;
 use crate::image::ImageTable;
 use crate::queue_tickets::QueueTicketSet;
-use crate::resource_heap_update::decrement_image_refs;
+use crate::resource_heap_commit::decrement_image_refs;
 
 fn buf(id: u64) -> BufferHandle {
     let Some(nz) = NonZeroU64::new(id) else {

@@ -67,6 +67,7 @@ mod probe_queries;
 #[forbid(unsafe_code)]
 mod queue_tickets;
 mod resource_heap_batch;
+mod resource_heap_commit;
 mod resource_heap_raw;
 mod resource_heap_set;
 mod resource_heap_state;

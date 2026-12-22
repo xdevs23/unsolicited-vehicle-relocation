@@ -191,6 +191,16 @@ pub(crate) struct SlotTransitionActions {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotRefTarget {
+    Buffer(BufferHandle),
+    Image {
+        image: ImageHandle,
+        sampled: bool,
+        storage: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OccupiedSlot {
     Buffer(BufferHandle),
     Image {
@@ -248,6 +258,23 @@ impl ResourceHeapSlotTracker {
     #[must_use]
     pub(crate) fn contains_image(&self, handle: ImageHandle) -> bool {
         self.image_refcounts.contains_key(&handle)
+    }
+
+    #[must_use]
+    pub(crate) fn slot_ref_target(&self, index: u32) -> Option<SlotRefTarget> {
+        match self.slots.get(&index).copied() {
+            Some(OccupiedSlot::Buffer(buffer)) => Some(SlotRefTarget::Buffer(buffer)),
+            Some(OccupiedSlot::Image {
+                image,
+                sampled,
+                storage,
+            }) => Some(SlotRefTarget::Image {
+                image,
+                sampled,
+                storage,
+            }),
+            None | Some(OccupiedSlot::DestroyedResource { .. }) => None,
+        }
     }
 
     pub(crate) fn apply_slot_change(

@@ -18,7 +18,6 @@ use crate::command_descriptor_bind::make_buffer_descriptor_info;
 use crate::command_record::RecordState;
 use crate::descriptor_arena::{DESCRIPTOR_TYPE_COUNT, descriptor_kind_slot};
 use crate::error::VulkanError;
-use crate::queue_tickets::QueueTicketSet;
 use crate::resource_heap_set::ResourceHeapVulkanSets;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,16 +232,6 @@ pub(crate) fn flush_resource_heap_image_layouts(
     Ok(())
 }
 
-#[must_use]
-pub(crate) fn combine_resource_heap_wait_tickets(
-    heap_tickets: QueueTicketSet,
-    heap_buffer_upload_tickets: QueueTicketSet,
-) -> QueueTicketSet {
-    let mut combined = heap_tickets;
-    combined.merge(heap_buffer_upload_tickets);
-    combined
-}
-
 fn resolve_resource_heap_sets(
     rec: &mut RecordState<'_>,
     bind: &BindDescriptorsOp,
@@ -252,11 +241,9 @@ fn resolve_resource_heap_sets(
         return Ok(sets);
     }
     let sets = if let Some(heap_handle) = bind.resource_heap {
-        let (resolved, tickets) = rec.resource_heaps.get_sets_and_tickets(heap_handle)?;
-        rec.note_tickets(combine_resource_heap_wait_tickets(
-            tickets,
-            rec.buffers.heap_buffer_upload_tickets(),
-        ))?;
+        let (resolved, mut tickets) = rec.resource_heaps.get_sets_and_tickets(heap_handle)?;
+        tickets.merge(rec.buffers.heap_buffer_upload_tickets());
+        rec.note_tickets(tickets)?;
         rec.touched_resource_heaps.push(heap_handle);
         resolved
     } else {
