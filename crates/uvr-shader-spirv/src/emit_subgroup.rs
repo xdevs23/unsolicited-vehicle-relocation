@@ -42,6 +42,17 @@ impl Emitter<'_> {
     ) -> Result<EmittedValue, ShaderError> {
         match identity {
             NarrowBroadcastIdentity::SelfValue(val_id) => Ok(self.lookup(val_id)?.1),
+            NarrowBroadcastIdentity::BroadcastLaneZero(val_id) => {
+                let val = self.lookup(val_id)?.1.lo();
+                let res_ty = self.types.ir_type(&mut self.builder, result_type)?;
+                let scope = self.types.scope_const(&mut self.builder, Scope::Subgroup);
+                let zero = self.types.const_u32(&mut self.builder, 0);
+                let id = self
+                    .builder
+                    .group_non_uniform_broadcast(res_ty, None, scope, val, zero)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                Ok(EmittedValue::Single(id))
+            }
             NarrowBroadcastIdentity::ConstBits(bits) => self
                 .emit_const_word(bits, result_type)
                 .map(EmittedValue::Single),

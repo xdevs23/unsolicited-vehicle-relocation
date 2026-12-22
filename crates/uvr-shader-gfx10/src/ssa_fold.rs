@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use uvr_shader_core::{IrType, ScalarType, ValueId};
 
+use crate::dense_val::DenseValMap;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RegKey {
     Sgpr(u8),
@@ -41,13 +43,21 @@ impl RegKey {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum InstLoc {
+    Entry(usize),
+    Block(usize, usize),
+}
+
 #[derive(Default)]
 pub struct SsaFoldCache {
     const_cache: HashMap<(ScalarType, u64), ValueId>,
-    const_values: HashMap<ValueId, u64>,
-    bitcast_source: HashMap<ValueId, ValueId>,
-    u64_to_pair: HashMap<ValueId, (ValueId, ValueId)>,
+    const_values: DenseValMap<u64>,
+    bitcast_source: DenseValMap<ValueId>,
+    u64_to_pair: DenseValMap<(ValueId, ValueId)>,
     split_pair_to_u64: HashMap<(ValueId, ValueId), ValueId>,
+    inst_loc: DenseValMap<InstLoc>,
+    mbcnt_lo_full: Vec<ValueId>,
     entry_lane_id: Option<ValueId>,
     entry_lane_id_u64: Option<ValueId>,
 }
@@ -60,30 +70,30 @@ impl SsaFoldCache {
 
     pub fn record_const(&mut self, scalar: ScalarType, bits: u64, id: ValueId) {
         self.const_cache.extend([((scalar, bits), id)]);
-        self.const_values.extend([(id, bits)]);
+        self.const_values.insert(id, bits);
     }
 
     #[must_use]
     pub fn const_bits(&self, val: ValueId) -> Option<u64> {
-        self.const_values.get(&val).copied()
+        self.const_values.get(val)
     }
 
     pub fn record_bitcast(&mut self, id: ValueId, src: ValueId) {
-        self.bitcast_source.extend([(id, src)]);
+        self.bitcast_source.insert(id, src);
     }
 
     #[must_use]
     pub fn bitcast_source(&self, val: ValueId) -> Option<ValueId> {
-        self.bitcast_source.get(&val).copied()
+        self.bitcast_source.get(val)
     }
 
     #[must_use]
     pub fn u64_pair(&self, val: ValueId) -> Option<(ValueId, ValueId)> {
-        self.u64_to_pair.get(&val).copied()
+        self.u64_to_pair.get(val)
     }
 
     pub fn record_u64_pair(&mut self, val: ValueId, pair: (ValueId, ValueId)) {
-        self.u64_to_pair.extend([(val, pair)]);
+        self.u64_to_pair.insert(val, pair);
     }
 
     #[must_use]
@@ -93,6 +103,24 @@ impl SsaFoldCache {
 
     pub fn record_split_u64(&mut self, lo: ValueId, hi: ValueId, val: ValueId) {
         self.split_pair_to_u64.extend([((lo, hi), val)]);
+    }
+
+    pub fn record_inst_loc(&mut self, id: ValueId, loc: InstLoc) {
+        self.inst_loc.insert(id, loc);
+    }
+
+    #[must_use]
+    pub fn inst_loc(&self, val: ValueId) -> Option<InstLoc> {
+        self.inst_loc.get(val)
+    }
+
+    pub fn record_mbcnt_lo_full(&mut self, id: ValueId) {
+        self.mbcnt_lo_full.push(id);
+    }
+
+    #[must_use]
+    pub fn is_mbcnt_lo_full(&self, val: ValueId) -> bool {
+        self.mbcnt_lo_full.contains(&val)
     }
 
     #[must_use]

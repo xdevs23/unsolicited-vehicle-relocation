@@ -156,6 +156,7 @@ pub(crate) fn scan_subgroup_op(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NarrowBroadcastIdentity {
     SelfValue(ValueId),
+    BroadcastLaneZero(ValueId),
     ConstBits(u64),
     ActiveLaneShuffle,
 }
@@ -181,21 +182,21 @@ fn combine_identity(
     broadcast_ty: IrType,
     value_ty: IrType,
     op_ty: IrType,
-    value_id: ValueId,
+    self_identity: NarrowBroadcastIdentity,
 ) -> Option<NarrowBroadcastIdentity> {
-    let (broadcast_lanes, broadcast_scalar) = type_shape(broadcast_ty)?;
-    let (op_lanes, op_scalar) = type_shape(op_ty)?;
-    if broadcast_lanes != op_lanes || bit_width(broadcast_scalar) != bit_width(op_scalar) {
+    if !same_shape_and_width(broadcast_ty, op_ty) {
         return None;
     }
+    let (_, broadcast_scalar) = type_shape(broadcast_ty)?;
+    let (_, op_scalar) = type_shape(op_ty)?;
     match op {
         BinaryOp::Min | BinaryOp::Max
             if op_scalar != ScalarType::Bool && value_ty == broadcast_ty =>
         {
-            Some(NarrowBroadcastIdentity::SelfValue(value_id))
+            Some(self_identity)
         }
         BinaryOp::BitAnd | BinaryOp::BitOr if !is_float(op_scalar) && value_ty == broadcast_ty => {
-            Some(NarrowBroadcastIdentity::SelfValue(value_id))
+            Some(self_identity)
         }
         BinaryOp::Add if op_scalar != ScalarType::Bool => {
             Some(NarrowBroadcastIdentity::ConstBits(match op_scalar {
@@ -299,16 +300,12 @@ impl BroadcastScanGraph<'_> {
                     }
                     IrOp::Bitcast { value } if visited.insert(*value) => pending.push(*value),
                     IrOp::Select {
-                        if_true, if_false, ..
-                    } => {
-                        for operand in [*if_true, *if_false] {
-                            if visited.insert(operand) {
-                                pending.push(operand);
-                            }
-                        }
+                        if_true: a,
+                        if_false: b,
+                        ..
                     }
-                    IrOp::Binary { lhs, rhs, .. } => {
-                        for operand in [*lhs, *rhs] {
+                    | IrOp::Binary { lhs: a, rhs: b, .. } => {
+                        for operand in [*a, *b] {
                             if visited.insert(operand) {
                                 pending.push(operand);
                             }
@@ -346,6 +343,46 @@ impl BroadcastScanGraph<'_> {
         })
     }
 
+    fn match_reduction_partner(
+        &self,
+        other_root: ValueId,
+        value_id: ValueId,
+        value_root: ValueId,
+        select_input: Option<(ValueId, ValueId, ValueId)>,
+        user_result: Option<ValueId>,
+    ) -> Option<NarrowBroadcastIdentity> {
+        let pick = |root: ValueId| {
+            if root == value_root {
+                Some(value_id)
+            } else if let Some((cond, if_true, inner_root)) = select_input
+                && root == inner_root
+                && self.select_guarded(user_result, cond)
+            {
+                Some(if value_id == value_root {
+                    if_true
+                } else {
+                    value_id
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(self_val) = pick(other_root) {
+            return Some(NarrowBroadcastIdentity::SelfValue(self_val));
+        }
+        let IrOp::Subgroup {
+            op: SubgroupOp::Broadcast,
+            args,
+        } = &self.defs.get(&other_root)?.op
+        else {
+            return None;
+        };
+        if args.len() != 2 || const_uint_value(self.const_ints, args[1]) != Some(0) {
+            return None;
+        }
+        pick(self.strip_bitcasts(args[0])).map(NarrowBroadcastIdentity::BroadcastLaneZero)
+    }
+
     fn classify_narrow_broadcast(
         &self,
         result_id: ValueId,
@@ -378,26 +415,19 @@ impl BroadcastScanGraph<'_> {
                     IrOp::Binary { op, lhs, rhs } if (*lhs == current) ^ (*rhs == current) => {
                         let other_operand = if *lhs == current { *rhs } else { *lhs };
                         let other_root = self.strip_bitcasts(other_operand);
-                        let self_value = if other_root == value_root {
-                            value_id
-                        } else if let Some((cond, if_true, inner_root)) = select_input
-                            && other_root == inner_root
-                            && self.select_guarded(user.result, cond)
-                        {
-                            if value_id == value_root {
-                                if_true
-                            } else {
-                                value_id
-                            }
-                        } else {
-                            return None;
-                        };
+                        let self_identity = self.match_reduction_partner(
+                            other_root,
+                            value_id,
+                            value_root,
+                            select_input,
+                            user.result,
+                        )?;
                         let identity = combine_identity(
                             *op,
                             result_ty,
                             value_ty,
                             user.result_type,
-                            self_value,
+                            self_identity,
                         )?;
                         if resolved
                             .replace(identity)

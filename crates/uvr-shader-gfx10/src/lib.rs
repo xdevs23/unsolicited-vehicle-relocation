@@ -19,6 +19,7 @@ mod cfg_struct;
 mod decoder;
 mod decoder_inst;
 mod decoder_six;
+mod dense_val;
 mod descriptor_flow;
 mod descriptor_flow_cmp128;
 mod descriptor_flow_exec;

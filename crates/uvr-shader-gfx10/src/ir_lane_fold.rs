@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{HashMap, HashSet};
-
 use uvr_shader_core::{
     BinaryOp, BlockId, ComparePredicate, IrInst, IrModule, IrOp, IrType, ScalarType, ShaderStage,
     SubgroupOp, UnaryOp, ValueId,
 };
 
+use crate::dense_val::{DenseValMap, DenseValSet};
 use crate::ssa_rewrite::map_uses_in_op;
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum MaskDef {
     ConstBool(bool),
     Ballot(ValueId),
@@ -44,16 +43,16 @@ struct FoldContext {
     const_false: ValueId,
     all_lanes_active_at_entry: bool,
     cache: LaneMaskCache,
-    val_types: HashMap<ValueId, IrType>,
-    const_ints: HashMap<ValueId, (ScalarType, u64)>,
-    lane_ids: HashSet<ValueId>,
-    shift_by_lane: HashMap<ValueId, ValueId>,
-    bit_of_mask: HashMap<ValueId, ValueId>,
-    mask_defs: HashMap<ValueId, MaskDef>,
-    has_ballot: HashSet<ValueId>,
-    block_lane_bits: HashMap<(BlockId, ValueId), ValueId>,
-    bool_not: HashMap<ValueId, ValueId>,
-    replacements: HashMap<ValueId, ValueId>,
+    val_types: DenseValMap<IrType>,
+    const_ints: DenseValMap<(ScalarType, u64)>,
+    lane_ids: DenseValSet,
+    shift_by_lane: DenseValMap<ValueId>,
+    bit_of_mask: DenseValMap<ValueId>,
+    mask_defs: DenseValMap<(MaskDef, bool)>,
+    block_lane_bits: DenseValMap<(BlockId, ValueId)>,
+    bool_not: DenseValMap<ValueId>,
+    replacements: DenseValMap<ValueId>,
+    has_replacements: bool,
 }
 
 impl FoldContext {
@@ -65,6 +64,7 @@ impl FoldContext {
             .filter_map(|i| i.result.map(|id| id.0.saturating_add(1)))
             .max()
             .unwrap_or(0);
+        let cap = usize::try_from(max_id.saturating_add(2)).unwrap_or(0);
         let [wx, wy, wz] = module.workgroup_size;
         let total = wx.saturating_mul(wy).saturating_mul(wz);
         let all_lanes_active_at_entry = module.stage == ShaderStage::Compute
@@ -76,16 +76,16 @@ impl FoldContext {
             const_true: ValueId(max_id.saturating_add(1)),
             all_lanes_active_at_entry,
             cache: LaneMaskCache::default(),
-            val_types: HashMap::new(),
-            const_ints: HashMap::new(),
-            lane_ids: HashSet::new(),
-            shift_by_lane: HashMap::new(),
-            bit_of_mask: HashMap::new(),
-            mask_defs: HashMap::new(),
-            has_ballot: HashSet::new(),
-            block_lane_bits: HashMap::new(),
-            bool_not: HashMap::new(),
-            replacements: HashMap::new(),
+            val_types: DenseValMap::with_len(cap),
+            const_ints: DenseValMap::with_len(cap),
+            lane_ids: DenseValSet::with_len(cap),
+            shift_by_lane: DenseValMap::with_len(cap),
+            bit_of_mask: DenseValMap::with_len(cap),
+            mask_defs: DenseValMap::with_len(cap),
+            block_lane_bits: DenseValMap::with_len(cap),
+            bool_not: DenseValMap::with_len(cap),
+            replacements: DenseValMap::with_len(cap),
+            has_replacements: false,
         }
     }
 
@@ -95,10 +95,15 @@ impl FoldContext {
         id
     }
 
+    fn record_replacement(&mut self, from: ValueId, to: ValueId) {
+        self.replacements.insert(from, to);
+        self.has_replacements = true;
+    }
+
     fn resolve(&self, mut id: ValueId) -> ValueId {
         for _ in 0..64 {
-            match self.replacements.get(&id) {
-                Some(&next) if next != id => id = next,
+            match self.replacements.get(id) {
+                Some(next) if next != id => id = next,
                 _ => break,
             }
         }
@@ -112,30 +117,16 @@ impl FoldContext {
             result_type: IrType::Scalar(scalar),
             op,
         });
-        self.val_types.extend([(id, IrType::Scalar(scalar))]);
+        self.val_types.insert(id, IrType::Scalar(scalar));
         id
     }
 
-    fn push_bin(
-        &mut self,
-        scalar: ScalarType,
-        op: BinaryOp,
-        lhs: ValueId,
-        rhs: ValueId,
-        out: &mut Vec<IrInst>,
-    ) -> ValueId {
-        self.push_scalar(scalar, IrOp::Binary { op, lhs, rhs }, out)
-    }
-
-    fn push_bool(&mut self, op: IrOp, out: &mut Vec<IrInst>) -> ValueId {
-        self.push_scalar(ScalarType::Bool, op, out)
+    fn has_ballot(&self, id: ValueId) -> bool {
+        self.mask_defs.get(id).is_some_and(|(_, ballot)| ballot)
     }
 
     fn record_mask_def(&mut self, res: ValueId, def: MaskDef, ballot: bool) {
-        if ballot {
-            self.has_ballot.extend([res]);
-        }
-        self.mask_defs.extend([(res, def)]);
+        self.mask_defs.insert(res, (def, ballot));
     }
 
     fn fold_bool_not(&self, value: ValueId) -> Option<ValueId> {
@@ -144,7 +135,7 @@ impl FoldContext {
         } else if value == self.const_false {
             Some(self.const_true)
         } else {
-            self.bool_not.get(&value).copied()
+            self.bool_not.get(value)
         }
     }
 
@@ -153,14 +144,15 @@ impl FoldContext {
         if let Some(folded) = self.fold_bool_not(value) {
             return folded;
         }
-        let id = self.push_bool(
+        let id = self.push_scalar(
+            ScalarType::Bool,
             IrOp::Unary {
                 op: UnaryOp::Not,
                 value,
             },
             out,
         );
-        self.bool_not.extend([(id, value)]);
+        self.bool_not.insert(id, value);
         id
     }
 
@@ -184,27 +176,26 @@ impl FoldContext {
             (BinaryOp::BitXor, _, true, _, _, _) => rhs,
             (BinaryOp::BitXor, true, _, _, _, _) => self.emit_bool_not(rhs, out),
             (BinaryOp::BitXor, _, _, true, _, _) => self.emit_bool_not(lhs, out),
-            _ => self.push_bool(IrOp::Binary { op, lhs, rhs }, out),
+            _ => self.push_scalar(ScalarType::Bool, IrOp::Binary { op, lhs, rhs }, out),
         }
     }
 
     fn try_const_bit(&self, id: ValueId, expected: u64) -> bool {
         self.const_ints
-            .get(&id)
-            .is_some_and(|&(_, bits)| bits == expected)
+            .get(id)
+            .is_some_and(|(_, bits)| bits == expected)
     }
 
     fn match_mapped_with_const(
         &self,
         lhs: ValueId,
         rhs: ValueId,
-        map: &HashMap<ValueId, ValueId>,
+        map: &DenseValMap<ValueId>,
         expected: u64,
     ) -> Option<ValueId> {
-        map.get(&lhs)
+        map.get(lhs)
             .filter(|_| self.try_const_bit(rhs, expected))
-            .or_else(|| map.get(&rhs).filter(|_| self.try_const_bit(lhs, expected)))
-            .copied()
+            .or_else(|| map.get(rhs).filter(|_| self.try_const_bit(lhs, expected)))
     }
 
     fn emit_opaque_lane_bit(
@@ -214,7 +205,7 @@ impl FoldContext {
         out: &mut Vec<IrInst>,
     ) -> Option<ValueId> {
         let IrType::Scalar(scalar @ (ScalarType::U32 | ScalarType::U64)) =
-            self.val_types.get(&mask).copied()?
+            self.val_types.get(mask)?
         else {
             return None;
         };
@@ -223,15 +214,31 @@ impl FoldContext {
             ScalarType::U64 => (self.cache.lane_u64?, self.cache.u64_1?, self.cache.u64_0?),
             _ => return None,
         };
-        let shifted = self.push_bin(scalar, BinaryOp::ShrLogical, mask, lane, out);
-        let bit = self.push_bin(scalar, BinaryOp::BitAnd, shifted, one, out);
+        let shifted = self.push_scalar(
+            scalar,
+            IrOp::Binary {
+                op: BinaryOp::ShrLogical,
+                lhs: mask,
+                rhs: lane,
+            },
+            out,
+        );
+        let bit = self.push_scalar(
+            scalar,
+            IrOp::Binary {
+                op: BinaryOp::BitAnd,
+                lhs: shifted,
+                rhs: one,
+            },
+            out,
+        );
         let cmp = IrOp::Compare {
             predicate: ComparePredicate::Ne,
             lhs: bit,
             rhs: zero,
         };
-        let pred = self.push_bool(cmp, out);
-        self.block_lane_bits.extend([((block, mask), pred)]);
+        let pred = self.push_scalar(ScalarType::Bool, cmp, out);
+        self.block_lane_bits.insert(mask, (block, pred));
         Some(pred)
     }
 
@@ -243,26 +250,28 @@ impl FoldContext {
         out: &mut Vec<IrInst>,
     ) -> Option<ValueId> {
         let mask = self.resolve(mask);
-        if let Some(&cached) = self.block_lane_bits.get(&(block, mask)) {
+        if let Some((cached_blk, cached)) = self.block_lane_bits.get(mask)
+            && cached_blk == block
+        {
             return Some(cached);
         }
         if depth > 64 {
             return self.emit_opaque_lane_bit(block, mask, out);
         }
-        let computed = match self.mask_defs.get(&mask).cloned() {
-            Some(MaskDef::ConstBool(true)) => Some(self.const_true),
-            Some(MaskDef::ConstBool(false)) => Some(self.const_false),
-            Some(MaskDef::Ballot(pred)) => Some(self.resolve(pred)),
-            Some(MaskDef::Not(inner)) if self.has_ballot.contains(&mask) => {
+        let computed = match self.mask_defs.get(mask) {
+            Some((MaskDef::ConstBool(true), _)) => Some(self.const_true),
+            Some((MaskDef::ConstBool(false), _)) => Some(self.const_false),
+            Some((MaskDef::Ballot(pred), _)) => Some(self.resolve(pred)),
+            Some((MaskDef::Not(inner), true)) => {
                 let b = self.materialize_lane_bit(block, inner, depth + 1, out)?;
                 Some(self.emit_bool_not(b, out))
             }
-            Some(MaskDef::Bin(op, lhs, rhs)) if self.has_ballot.contains(&mask) => {
+            Some((MaskDef::Bin(op, lhs, rhs), true)) => {
                 let lb = self.materialize_lane_bit(block, lhs, depth + 1, out)?;
                 let rb = self.materialize_lane_bit(block, rhs, depth + 1, out)?;
                 Some(self.emit_bool_bin(op, lb, rb, out))
             }
-            Some(MaskDef::Select(cond, t, f)) if self.has_ballot.contains(&mask) => {
+            Some((MaskDef::Select(cond, t, f), true)) => {
                 let tb = self.materialize_lane_bit(block, t, depth + 1, out)?;
                 let fb = self.materialize_lane_bit(block, f, depth + 1, out)?;
                 Some(if tb == fb {
@@ -273,20 +282,20 @@ impl FoldContext {
                         if_true: tb,
                         if_false: fb,
                     };
-                    self.push_bool(sel, out)
+                    self.push_scalar(ScalarType::Bool, sel, out)
                 })
             }
             _ => self.emit_opaque_lane_bit(block, mask, out),
         }?;
-        self.block_lane_bits.extend([((block, mask), computed)]);
+        self.block_lane_bits.insert(mask, (block, computed));
         Some(computed)
     }
 
     fn record_const(&mut self, res: ValueId, scalar: ScalarType, bits: u64) {
-        self.const_ints.extend([(res, (scalar, bits))]);
+        self.const_ints.insert(res, (scalar, bits));
         match (scalar, bits) {
-            (ScalarType::Bool, 0) => self.replacements.extend([(res, self.const_false)]),
-            (ScalarType::Bool, _) => self.replacements.extend([(res, self.const_true)]),
+            (ScalarType::Bool, 0) => self.record_replacement(res, self.const_false),
+            (ScalarType::Bool, _) => self.record_replacement(res, self.const_true),
             (ScalarType::U32, 0) => {
                 set_if_none(&mut self.cache.u32_0, res);
                 self.record_mask_def(res, MaskDef::ConstBool(false), false);
@@ -316,8 +325,8 @@ impl FoldContext {
         rhs: ValueId,
     ) {
         let (l, r) = (self.resolve(lhs), self.resolve(rhs));
-        if op == BinaryOp::ShrLogical && self.lane_ids.contains(&r) {
-            self.shift_by_lane.extend([(res, l)]);
+        if op == BinaryOp::ShrLogical && self.lane_ids.contains(r) {
+            self.shift_by_lane.insert(res, l);
             return;
         }
         if !matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) {
@@ -326,10 +335,10 @@ impl FoldContext {
         if op == BinaryOp::BitAnd
             && let Some(mask) = self.match_mapped_with_const(l, r, &self.shift_by_lane, 1)
         {
-            self.bit_of_mask.extend([(res, mask)]);
+            self.bit_of_mask.insert(res, mask);
         }
         if is_mask_scalar(result_type) {
-            let ballot = self.has_ballot.contains(&l) || self.has_ballot.contains(&r);
+            let ballot = self.has_ballot(l) || self.has_ballot(r);
             self.record_mask_def(res, MaskDef::Bin(op, l, r), ballot);
         }
     }
@@ -337,35 +346,24 @@ impl FoldContext {
     fn record_not(&mut self, res: ValueId, result_type: IrType, value: ValueId) {
         let v = self.resolve(value);
         if is_mask_scalar(result_type) {
-            self.record_mask_def(res, MaskDef::Not(v), self.has_ballot.contains(&v));
+            self.record_mask_def(res, MaskDef::Not(v), self.has_ballot(v));
         } else if result_type == IrType::Scalar(ScalarType::Bool) {
             if let Some(folded) = self.fold_bool_not(v) {
-                self.replacements.extend([(res, folded)]);
+                self.record_replacement(res, folded);
             } else {
-                self.bool_not.extend([(res, v)]);
+                self.bool_not.insert(res, v);
             }
         }
     }
 
-    fn record_select(
-        &mut self,
-        res: ValueId,
-        result_type: IrType,
-        cond: ValueId,
-        if_true: ValueId,
-        if_false: ValueId,
-    ) {
-        let (c, t, f) = (
-            self.resolve(cond),
-            self.resolve(if_true),
-            self.resolve(if_false),
-        );
+    fn record_select(&mut self, res: ValueId, ty: IrType, cond: ValueId, t: ValueId, f: ValueId) {
+        let (c, t, f) = (self.resolve(cond), self.resolve(t), self.resolve(f));
         if c == self.const_true || t == f {
-            self.replacements.extend([(res, t)]);
+            self.record_replacement(res, t);
         } else if c == self.const_false {
-            self.replacements.extend([(res, f)]);
-        } else if is_mask_scalar(result_type) {
-            let ballot = self.has_ballot.contains(&t) || self.has_ballot.contains(&f);
+            self.record_replacement(res, f);
+        } else if is_mask_scalar(ty) {
+            let ballot = self.has_ballot(t) || self.has_ballot(f);
             self.record_mask_def(res, MaskDef::Select(c, t, f), ballot);
         }
     }
@@ -386,9 +384,9 @@ impl FoldContext {
         else {
             return;
         };
-        if !self.has_ballot.contains(&mask) {
+        if !self.has_ballot(mask) {
             if pred == ComparePredicate::Ne {
-                self.block_lane_bits.extend([((block, mask), res)]);
+                self.block_lane_bits.insert(mask, (block, res));
             }
             return;
         }
@@ -398,7 +396,7 @@ impl FoldContext {
             } else {
                 self.emit_bool_not(b, out)
             };
-            self.replacements.extend([(res, folded)]);
+            self.record_replacement(res, folded);
         }
     }
 
@@ -406,7 +404,7 @@ impl FoldContext {
         let Some(res) = inst.result else {
             return;
         };
-        self.val_types.extend([(res, inst.result_type)]);
+        self.val_types.insert(res, inst.result_type);
         match &inst.op {
             IrOp::Const { bits } => {
                 if let IrType::Scalar(s) = inst.result_type {
@@ -415,13 +413,13 @@ impl FoldContext {
             }
             IrOp::Subgroup { op, args } => match (op, args.as_slice()) {
                 (SubgroupOp::LaneId, _) => {
-                    self.lane_ids.extend([res]);
+                    self.lane_ids.insert(res);
                     set_if_none(&mut self.cache.lane_u32, res);
                 }
                 (SubgroupOp::Ballot, [pred]) => {
                     let pred = self.resolve(*pred);
-                    if self.val_types.get(&pred) == Some(&IrType::Scalar(ScalarType::Bool)) {
-                        let is_const = self.const_ints.contains_key(&pred);
+                    if self.val_types.get(pred) == Some(IrType::Scalar(ScalarType::Bool)) {
+                        let is_const = self.const_ints.get(pred).is_some();
                         if !is_const || (self.all_lanes_active_at_entry && pred == self.const_true)
                         {
                             self.record_mask_def(res, MaskDef::Ballot(pred), true);
@@ -430,8 +428,8 @@ impl FoldContext {
                 }
                 _ => {}
             },
-            IrOp::Convert { value } if self.lane_ids.contains(&self.resolve(*value)) => {
-                self.lane_ids.extend([res]);
+            IrOp::Convert { value } if self.lane_ids.contains(self.resolve(*value)) => {
+                self.lane_ids.insert(res);
                 if inst.result_type == IrType::Scalar(ScalarType::U64) {
                     set_if_none(&mut self.cache.lane_u64, res);
                 }
@@ -478,8 +476,8 @@ pub fn fold_lane_mask_bits(module: &mut IrModule) {
                     result_type: ty,
                     op: IrOp::Const { bits },
                 });
-                ctx.val_types.extend([(id, ty)]);
-                ctx.const_ints.extend([(id, (ScalarType::Bool, bits))]);
+                ctx.val_types.insert(id, ty);
+                ctx.const_ints.insert(id, (ScalarType::Bool, bits));
             }
         }
         for mut inst in old {
@@ -491,7 +489,7 @@ pub fn fold_lane_mask_bits(module: &mut IrModule) {
         }
         block.instructions = new_insts;
     }
-    if !ctx.replacements.is_empty() {
+    if ctx.has_replacements {
         for inst in module.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
             map_uses_in_op(&mut inst.op, &mut |u| *u = ctx.resolve(*u));
         }

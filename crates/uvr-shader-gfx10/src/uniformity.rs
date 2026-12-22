@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{HashMap, HashSet};
-
 use uvr_shader_core::{BlockId, IndexUniformity, IrBlock, IrOp, ResourceRef, SamplerRef, ValueId};
 
+use crate::ir_dce::val_idx;
+
+fn block_id_idx(block: BlockId) -> Option<usize> {
+    usize::try_from(block.0).ok()
+}
+
+#[derive(Clone, Copy)]
+enum DefSlot {
+    Empty,
+    Unique(usize, usize),
+    Duplicate,
+}
+
 struct ControlDependence {
-    block_to_idx: HashMap<BlockId, usize>,
+    block_to_idx: Vec<Option<usize>>,
     branch_cond: Vec<Option<ValueId>>,
     direct_cd: Vec<Vec<usize>>,
 }
@@ -60,15 +71,32 @@ fn intersect_post_dom(mut a: usize, mut b: usize, ipdom: &[usize], rpo_pos: &[us
     a
 }
 
+fn build_block_index_map(blocks: &[IrBlock]) -> Vec<Option<usize>> {
+    let max_blk = blocks
+        .iter()
+        .filter_map(|b| block_id_idx(b.id).map(|i| i.saturating_add(1)))
+        .max()
+        .unwrap_or(0);
+    let mut block_to_idx = vec![None; max_blk];
+    for (idx, block) in blocks.iter().enumerate() {
+        if let Some(b_idx) = block_id_idx(block.id) {
+            debug_assert!(block_to_idx[b_idx].is_none());
+            block_to_idx[b_idx] = Some(idx);
+        }
+    }
+    block_to_idx
+}
+
 impl ControlDependence {
     fn build(blocks: &[IrBlock]) -> Self {
         let count = blocks.len();
         let exit_idx = count;
-        let mut block_to_idx = HashMap::with_capacity(count);
-        for (idx, block) in blocks.iter().enumerate() {
-            let prev = block_to_idx.insert(block.id, idx);
-            debug_assert!(prev.is_none());
-        }
+        let block_to_idx = build_block_index_map(blocks);
+        let lookup_blk = |id: BlockId| {
+            block_id_idx(id)
+                .and_then(|i| block_to_idx.get(i).copied().flatten())
+                .unwrap_or(exit_idx)
+        };
 
         let mut succs = vec![Vec::new(); count + 1];
         let mut rev_succs = vec![Vec::new(); count + 1];
@@ -77,10 +105,7 @@ impl ControlDependence {
         for (idx, block) in blocks.iter().enumerate() {
             let term = block.instructions.last().map(|inst| &inst.op);
             match term {
-                Some(&IrOp::Branch { target }) => {
-                    let target_idx = block_to_idx.get(&target).copied().unwrap_or(exit_idx);
-                    succs[idx].push(target_idx);
-                }
+                Some(&IrOp::Branch { target }) => succs[idx].push(lookup_blk(target)),
                 Some(&IrOp::BranchConditional {
                     cond,
                     true_target,
@@ -88,8 +113,8 @@ impl ControlDependence {
                     ..
                 }) => {
                     branch_cond[idx] = Some(cond);
-                    let t_idx = block_to_idx.get(&true_target).copied().unwrap_or(exit_idx);
-                    let f_idx = block_to_idx.get(&false_target).copied().unwrap_or(exit_idx);
+                    let t_idx = lookup_blk(true_target);
+                    let f_idx = lookup_blk(false_target);
                     succs[idx].push(t_idx);
                     if f_idx != t_idx {
                         succs[idx].push(f_idx);
@@ -166,14 +191,18 @@ impl ControlDependence {
     fn push_controlling_conditions(
         &self,
         pred: BlockId,
-        visited_blocks: &mut HashSet<usize>,
+        visited_blocks: &mut [u32],
+        stamp: u32,
         val_stack: &mut Vec<ValueId>,
     ) -> bool {
-        let Some(&pred_idx) = self.block_to_idx.get(&pred) else {
+        let Some(pred_idx) =
+            block_id_idx(pred).and_then(|i| self.block_to_idx.get(i).copied().flatten())
+        else {
             return false;
         };
         let mut worklist = Vec::new();
-        if visited_blocks.insert(pred_idx) {
+        if visited_blocks[pred_idx] != stamp {
+            visited_blocks[pred_idx] = stamp;
             if let Some(cond) = self.branch_cond[pred_idx] {
                 val_stack.push(cond);
             }
@@ -184,7 +213,8 @@ impl ControlDependence {
                 if let Some(cond) = self.branch_cond[ctrl] {
                     val_stack.push(cond);
                 }
-                if visited_blocks.insert(ctrl) {
+                if visited_blocks[ctrl] != stamp {
+                    visited_blocks[ctrl] = stamp;
                     worklist.push(ctrl);
                 }
             }
@@ -193,22 +223,56 @@ impl ControlDependence {
     }
 }
 
+struct UniformityScratch {
+    visited_vals: Vec<u32>,
+    visited_cd_blocks: Vec<u32>,
+    stamp: u32,
+}
+
+impl UniformityScratch {
+    fn new(val_count: usize, block_count: usize) -> Self {
+        Self {
+            visited_vals: vec![0; val_count],
+            visited_cd_blocks: vec![0; block_count],
+            stamp: 0,
+        }
+    }
+
+    fn next_stamp(&mut self) -> u32 {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.visited_vals.fill(0);
+            self.visited_cd_blocks.fill(0);
+            self.stamp = 1;
+        }
+        self.stamp
+    }
+}
+
 fn is_draw_uniform_value(
     root: ValueId,
-    defs: &HashMap<ValueId, &IrOp>,
+    blocks: &[IrBlock],
+    defs: &[DefSlot],
     cd: &ControlDependence,
+    scratch: &mut UniformityScratch,
 ) -> bool {
+    let stamp = scratch.next_stamp();
     let mut stack = vec![root];
-    let mut visited_vals = HashSet::new();
-    let mut visited_cd_blocks = HashSet::new();
     while let Some(val) = stack.pop() {
-        if !visited_vals.insert(val) {
-            continue;
-        }
-        let Some(op) = defs.get(&val) else {
+        let Some(idx) = val_idx(val) else {
             return false;
         };
-        match op {
+        let Some(&slot) = defs.get(idx) else {
+            return false;
+        };
+        if scratch.visited_vals[idx] == stamp {
+            continue;
+        }
+        scratch.visited_vals[idx] = stamp;
+        let DefSlot::Unique(b_idx, i_idx) = slot else {
+            return false;
+        };
+        match &blocks[b_idx].instructions[i_idx].op {
             IrOp::Const { .. } | IrOp::LoadRootConstant { .. } => {}
             IrOp::Unary { value, .. }
             | IrOp::Convert { value }
@@ -259,7 +323,12 @@ fn is_draw_uniform_value(
                 for &(pred, inc_val) in incoming {
                     stack.push(inc_val);
                     if incoming.len() > 1
-                        && !cd.push_controlling_conditions(pred, &mut visited_cd_blocks, &mut stack)
+                        && !cd.push_controlling_conditions(
+                            pred,
+                            &mut scratch.visited_cd_blocks,
+                            stamp,
+                            &mut stack,
+                        )
                     {
                         return false;
                     }
@@ -271,68 +340,126 @@ fn is_draw_uniform_value(
     true
 }
 
-fn resolve_heap_index_uniformity(
-    index: ValueId,
-    uniformity: &mut IndexUniformity,
-    def_refs: &HashMap<ValueId, &IrOp>,
-    cd: &ControlDependence,
-) {
-    *uniformity = if is_draw_uniform_value(index, def_refs, cd) {
-        IndexUniformity::DrawUniform
-    } else {
-        IndexUniformity::NonUniform
+fn heap_indices_of(op: &IrOp) -> (Option<ValueId>, Option<ValueId>) {
+    let (res, samp) = match op {
+        IrOp::BufferLoad { buffer, .. }
+        | IrOp::BufferStride { buffer, .. }
+        | IrOp::BufferStore { buffer, .. }
+        | IrOp::BufferAtomic { buffer, .. }
+        | IrOp::BufferAtomicCompareExchange { buffer, .. } => (Some(buffer), None),
+        IrOp::ImageSample {
+            texture, sampler, ..
+        }
+        | IrOp::ImageGather {
+            texture, sampler, ..
+        }
+        | IrOp::ImageQueryLod {
+            texture, sampler, ..
+        } => (Some(texture), Some(sampler)),
+        IrOp::ImageQuerySize { texture, .. }
+        | IrOp::ImageLoad { texture, .. }
+        | IrOp::ImageStore { texture, .. }
+        | IrOp::ImageAtomic { texture, .. }
+        | IrOp::ImageAtomicCompareExchange { texture, .. } => (Some(texture), None),
+        _ => (None, None),
     };
+    let res_idx = match res {
+        Some(ResourceRef::Heap { index, .. }) => Some(*index),
+        _ => None,
+    };
+    let samp_idx = match samp {
+        Some(SamplerRef::Heap { index, .. }) => Some(*index),
+        _ => None,
+    };
+    (res_idx, samp_idx)
+}
+
+fn set_heap_uniformity(
+    op: &mut IrOp,
+    res_uni: Option<IndexUniformity>,
+    samp_uni: Option<IndexUniformity>,
+) {
+    let (res, samp) = match op {
+        IrOp::BufferLoad { buffer, .. }
+        | IrOp::BufferStride { buffer, .. }
+        | IrOp::BufferStore { buffer, .. }
+        | IrOp::BufferAtomic { buffer, .. }
+        | IrOp::BufferAtomicCompareExchange { buffer, .. } => (Some(buffer), None),
+        IrOp::ImageSample {
+            texture, sampler, ..
+        }
+        | IrOp::ImageGather {
+            texture, sampler, ..
+        }
+        | IrOp::ImageQueryLod {
+            texture, sampler, ..
+        } => (Some(texture), Some(sampler)),
+        IrOp::ImageQuerySize { texture, .. }
+        | IrOp::ImageLoad { texture, .. }
+        | IrOp::ImageStore { texture, .. }
+        | IrOp::ImageAtomic { texture, .. }
+        | IrOp::ImageAtomicCompareExchange { texture, .. } => (Some(texture), None),
+        _ => (None, None),
+    };
+    if let (Some(ResourceRef::Heap { uniformity, .. }), Some(u)) = (res, res_uni) {
+        *uniformity = u;
+    }
+    if let (Some(SamplerRef::Heap { uniformity, .. }), Some(u)) = (samp, samp_uni) {
+        *uniformity = u;
+    }
 }
 
 pub fn resolve_heap_uniformity(blocks: &mut [IrBlock]) {
-    let cd = ControlDependence::build(blocks);
-    let mut defs: HashMap<ValueId, IrOp> = HashMap::new();
-    let mut duplicate_defs: HashSet<ValueId> = HashSet::new();
-    for block in blocks.iter() {
-        for inst in &block.instructions {
+    let mut heap_sites = Vec::new();
+    let mut max_val = 0usize;
+    for (b_idx, block) in blocks.iter().enumerate() {
+        for (i_idx, inst) in block.instructions.iter().enumerate() {
             if let Some(id) = inst.result
-                && defs.insert(id, inst.op.clone()).is_some()
+                && let Some(idx) = val_idx(id)
             {
-                let inserted = duplicate_defs.insert(id);
-                debug_assert!(inserted || duplicate_defs.contains(&id));
+                max_val = max_val.max(idx.saturating_add(1));
+            }
+            let (res_idx, samp_idx) = heap_indices_of(&inst.op);
+            if res_idx.is_some() || samp_idx.is_some() {
+                heap_sites.push((b_idx, i_idx, res_idx, samp_idx));
             }
         }
     }
-    for id in duplicate_defs {
-        let removed = defs.remove(&id);
-        debug_assert!(removed.is_some());
+    if heap_sites.is_empty() {
+        return;
     }
-    let def_refs: HashMap<ValueId, &IrOp> = defs.iter().map(|(&k, v)| (k, v)).collect();
-    for block in blocks.iter_mut() {
-        for inst in &mut block.instructions {
-            let (res_ref, samp_ref) = match &mut inst.op {
-                IrOp::BufferLoad { buffer, .. }
-                | IrOp::BufferStride { buffer, .. }
-                | IrOp::BufferStore { buffer, .. }
-                | IrOp::BufferAtomic { buffer, .. }
-                | IrOp::BufferAtomicCompareExchange { buffer, .. } => (Some(buffer), None),
-                IrOp::ImageSample {
-                    texture, sampler, ..
-                }
-                | IrOp::ImageGather {
-                    texture, sampler, ..
-                }
-                | IrOp::ImageQueryLod {
-                    texture, sampler, ..
-                } => (Some(texture), Some(sampler)),
-                IrOp::ImageQuerySize { texture, .. }
-                | IrOp::ImageLoad { texture, .. }
-                | IrOp::ImageStore { texture, .. }
-                | IrOp::ImageAtomic { texture, .. }
-                | IrOp::ImageAtomicCompareExchange { texture, .. } => (Some(texture), None),
-                _ => (None, None),
-            };
-            if let Some(ResourceRef::Heap { index, uniformity }) = res_ref {
-                resolve_heap_index_uniformity(*index, uniformity, &def_refs, &cd);
-            }
-            if let Some(SamplerRef::Heap { index, uniformity }) = samp_ref {
-                resolve_heap_index_uniformity(*index, uniformity, &def_refs, &cd);
+
+    let cd = ControlDependence::build(blocks);
+    let mut defs = vec![DefSlot::Empty; max_val];
+    for (b_idx, block) in blocks.iter().enumerate() {
+        for (i_idx, inst) in block.instructions.iter().enumerate() {
+            if let Some(id) = inst.result
+                && let Some(idx) = val_idx(id)
+            {
+                defs[idx] = match defs[idx] {
+                    DefSlot::Empty => DefSlot::Unique(b_idx, i_idx),
+                    DefSlot::Unique(_, _) | DefSlot::Duplicate => DefSlot::Duplicate,
+                };
             }
         }
+    }
+
+    let mut scratch = UniformityScratch::new(max_val, blocks.len());
+    let mut resolved = Vec::with_capacity(heap_sites.len());
+    for (b_idx, i_idx, res_idx, samp_idx) in heap_sites {
+        let classify = |index: ValueId, sc: &mut UniformityScratch| {
+            if is_draw_uniform_value(index, blocks, &defs, &cd, sc) {
+                IndexUniformity::DrawUniform
+            } else {
+                IndexUniformity::NonUniform
+            }
+        };
+        let res_uni = res_idx.map(|id| classify(id, &mut scratch));
+        let samp_uni = samp_idx.map(|id| classify(id, &mut scratch));
+        resolved.push((b_idx, i_idx, res_uni, samp_uni));
+    }
+
+    for (b_idx, i_idx, res_uni, samp_uni) in resolved {
+        set_heap_uniformity(&mut blocks[b_idx].instructions[i_idx].op, res_uni, samp_uni);
     }
 }

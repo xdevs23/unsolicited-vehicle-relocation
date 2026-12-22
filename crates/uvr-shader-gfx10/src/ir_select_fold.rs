@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 
 use uvr_shader_core::{
     BinaryOp, BlockId, IrInst, IrModule, IrOp, IrType, ScalarType, UnaryOp, ValueId,
@@ -35,6 +35,17 @@ impl ValueGraph {
             bool_not: vec![None; max_val],
             replacements: vec![None; max_val],
         }
+    }
+
+    fn clear(&mut self) {
+        self.def_loc.fill(None);
+        self.def_order.fill(None);
+        self.scalar_bool.fill(false);
+        self.const_val.fill(None);
+        self.select_def.fill(None);
+        self.bool_and.fill(None);
+        self.bool_not.fill(None);
+        self.replacements.fill(None);
     }
 
     pub(crate) fn is_scalar_bool(&self, id: ValueId) -> bool {
@@ -125,11 +136,12 @@ impl ValueGraph {
         if stack.is_empty() {
             return false;
         }
-        let mut seen = HashSet::new();
+        let mut seen = Vec::new();
         while let Some(cur) = stack.pop() {
-            if !seen.insert(cur) {
+            if seen.contains(&cur) {
                 continue;
             }
+            seen.push(cur);
             if let Some((cl, cr)) = self.bool_and_of(cur) {
                 if cl == target || cr == target {
                     return true;
@@ -183,8 +195,8 @@ impl ValueGraph {
         let ob = self.order_of(b)?;
         let mut heap_a: BinaryHeap<(u32, ValueId)> = BinaryHeap::from([(oa, a)]);
         let mut heap_b: BinaryHeap<(u32, ValueId)> = BinaryHeap::from([(ob, b)]);
-        let mut seen_a: HashSet<ValueId> = HashSet::from([a]);
-        let mut seen_b: HashSet<ValueId> = HashSet::from([b]);
+        let mut seen_a: Vec<ValueId> = vec![a];
+        let mut seen_b: Vec<ValueId> = vec![b];
 
         while let (Some(&(ord_a, va)), Some(&(ord_b, vb))) = (heap_a.peek(), heap_b.peek()) {
             if va == vb {
@@ -197,10 +209,11 @@ impl ValueGraph {
                     }
                     if let Some((l, r)) = self.bool_and_of(cur) {
                         for child in [l, r] {
-                            if seen_a.insert(child)
-                                && let Some(ord) = self.order_of(child)
-                            {
-                                heap_a.push((ord, child));
+                            if !seen_a.contains(&child) {
+                                seen_a.push(child);
+                                if let Some(ord) = self.order_of(child) {
+                                    heap_a.push((ord, child));
+                                }
                             }
                         }
                     }
@@ -211,10 +224,11 @@ impl ValueGraph {
                 }
                 if let Some((l, r)) = self.bool_and_of(cur) {
                     for child in [l, r] {
-                        if seen_b.insert(child)
-                            && let Some(ord) = self.order_of(child)
-                        {
-                            heap_b.push((ord, child));
+                        if !seen_b.contains(&child) {
+                            seen_b.push(child);
+                            if let Some(ord) = self.order_of(child) {
+                                heap_b.push((ord, child));
+                            }
                         }
                     }
                 }
@@ -326,12 +340,24 @@ impl ValueGraph {
 }
 
 fn compute_rpo(module: &IrModule) -> Vec<usize> {
-    let count = module.blocks.len();
-    let mut id_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(count);
+    let max_blk = module
+        .blocks
+        .iter()
+        .filter_map(|b| usize::try_from(b.id.0).ok().map(|i| i.saturating_add(1)))
+        .max()
+        .unwrap_or(0);
+    let mut id_to_idx: Vec<Option<usize>> = vec![None; max_blk];
     for (idx, block) in module.blocks.iter().enumerate() {
-        id_to_idx.extend([(block.id, idx)]);
+        if let Ok(b_idx) = usize::try_from(block.id.0) {
+            id_to_idx[b_idx] = Some(idx);
+        }
     }
-    let Some(&entry_idx) = id_to_idx.get(&module.entry_block) else {
+    let lookup = |id: BlockId| {
+        usize::try_from(id.0)
+            .ok()
+            .and_then(|i| id_to_idx.get(i).copied().flatten())
+    };
+    let Some(entry_idx) = lookup(module.entry_block) else {
         return Vec::new();
     };
     let succs: Vec<Vec<usize>> = module
@@ -342,7 +368,7 @@ fn compute_rpo(module: &IrModule) -> Vec<usize> {
             for inst in &block.instructions {
                 match inst.op {
                     IrOp::Branch { target } => {
-                        if let Some(&t) = id_to_idx.get(&target) {
+                        if let Some(t) = lookup(target) {
                             out.push(t);
                         }
                     }
@@ -352,7 +378,7 @@ fn compute_rpo(module: &IrModule) -> Vec<usize> {
                         ..
                     } => {
                         for target in [true_target, false_target] {
-                            if let Some(&t) = id_to_idx.get(&target) {
+                            if let Some(t) = lookup(target) {
                                 out.push(t);
                             }
                         }
@@ -445,8 +471,9 @@ pub fn fold_select_chains(module: &mut IrModule) {
     if rpo.is_empty() {
         return;
     }
+    let mut graph = ValueGraph::new(max_val);
     loop {
-        let mut graph = ValueGraph::new(max_val);
+        graph.clear();
         let fwd_changed = run_forward_pass(module, &rpo, &mut graph);
         let guards = compute_demand_guards(module, &graph);
         let bwd_changed = rewrite_guarded_uses(module, &graph, &guards);

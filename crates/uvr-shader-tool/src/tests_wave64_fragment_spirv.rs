@@ -192,3 +192,161 @@ fn rejects_wave64_fragment_non_reduction_readlane_32_on_wave32() {
         })
     );
 }
+
+const VOP2_LSHLREV_B32_OP: u8 = 0x1A;
+const VOP2_AND_B32_OP: u8 = 0x1B;
+const VOP2_XOR_B32_OP: u8 = 0x1D;
+const VOP3_MBCNT_LO_U32_B32: u16 = 0x365;
+const VOP3_MBCNT_HI_U32_B32: u16 = 0x366;
+const SRC_INLINE_NEG1: u16 = 193;
+const DS_OP_BPERMUTE_B32: u8 = 0xB3;
+const SOP2_OP_ADD_U32: u8 = 0x00;
+const SOP2_OP_MIN_U32: u8 = 0x07;
+const SOP2_OP_MAX_U32: u8 = 0x09;
+const SOP2_OP_AND_B32: u8 = 0x0E;
+const SOP2_OP_OR_B32: u8 = 0x10;
+const SOP2_OP_MUL_I32: u8 = 0x26;
+
+fn sop2(op: u8, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+    (2u32 << 30)
+        | (u32::from(op) << 23)
+        | (u32::from(sdst) << 16)
+        | (u32::from(ssrc1) << 8)
+        | u32::from(ssrc0)
+}
+
+fn ds_bpermute(vdst: u8, addr: u8, data0: u8, offset: u16) -> [u32; 2] {
+    let w0 = (0x36u32 << 26)
+        | (u32::from(DS_OP_BPERMUTE_B32) << 18)
+        | (u32::from(offset & 0xFF) << 8)
+        | u32::from(offset >> 8);
+    let w1 = (u32::from(vdst) << 24) | (u32::from(data0) << 8) | u32::from(addr);
+    [w0, w1]
+}
+
+fn emit_lane_id(words: &mut Vec<u32>, vdst: u8) {
+    words.extend_from_slice(&vop3(
+        VOP3_MBCNT_LO_U32_B32,
+        vdst,
+        SRC_INLINE_NEG1,
+        SRC_INLINE_0,
+        0,
+    ));
+    words.extend_from_slice(&vop3(
+        VOP3_MBCNT_HI_U32_B32,
+        vdst,
+        SRC_INLINE_NEG1,
+        256 + u16::from(vdst),
+        0,
+    ));
+}
+
+#[test]
+fn narrows_wave64_fragment_intra_half_ds_bpermute_to_wave32_and_rejects_cross_half() {
+    let store = uvr_shader_registry::build_store();
+    let Ok(lifter) = store.one::<IsaLifterSlot>() else {
+        panic!("lifter must be registered");
+    };
+    let Ok(emitter) = store.one::<SpirvEmitterSlot>() else {
+        panic!("emitter must be registered");
+    };
+
+    let mut intra = Vec::new();
+    emit_lane_id(&mut intra, 0);
+    intra.extend_from_slice(&vop1_mov_lit(1, 9));
+    intra.push(vop2(VOP2_XOR_B32_OP, 2, 0, SRC_INLINE_0 + 1));
+    intra.push(vop2(VOP2_LSHLREV_B32_OP, 2, 2, SRC_INLINE_0 + 2));
+    intra.extend_from_slice(&ds_bpermute(3, 2, 1, 0));
+    intra.push(vop2(VOP2_AND_B32_OP, 2, 0, SRC_INLINE_0 + 0x38));
+    intra.push(vop2(VOP2_OR_B32_OP, 2, 2, SRC_INLINE_0 + 3));
+    intra.push(vop2(VOP2_LSHLREV_B32_OP, 2, 2, SRC_INLINE_0 + 2));
+    intra.extend_from_slice(&ds_bpermute(4, 2, 3, 0));
+    intra.extend_from_slice(&exp_mrt(0, [3, 4, 3, 4], true));
+    intra.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let Ok(intra_mod) = lifter.lift(&wave64_fragment_container(&intra), None) else {
+        panic!("intra-half bpermute fragment must lift cleanly");
+    };
+    let Ok(spv) = emitter.emit(&intra_mod, &wave32_target()) else {
+        panic!("intra-half bpermute wave64 fragment must narrow to wave32");
+    };
+    validate_spirv(&spv.words);
+
+    let mut cross = Vec::new();
+    emit_lane_id(&mut cross, 0);
+    cross.extend_from_slice(&vop1_mov_lit(1, 9));
+    cross.push(vop2(VOP2_XOR_B32_OP, 2, 0, SRC_INLINE_0 + 32));
+    cross.push(vop2(VOP2_LSHLREV_B32_OP, 2, 2, SRC_INLINE_0 + 2));
+    cross.extend_from_slice(&ds_bpermute(3, 2, 1, 0));
+    cross.extend_from_slice(&exp_mrt(0, [3, 3, 3, 3], true));
+    cross.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    let Ok(cross_mod) = lifter.lift(&wave64_fragment_container(&cross), None) else {
+        panic!("cross-half bpermute fragment must lift cleanly");
+    };
+    assert_eq!(
+        emitter.emit(&cross_mod, &wave32_target()),
+        Err(ShaderError::EmissionFailed {
+            stage: ShaderStage::Fragment,
+            reason: EmissionErrorKind::UnsupportedWaveLowering,
+        })
+    );
+}
+
+#[test]
+fn narrows_wave64_fragment_broadcast0_and_broadcast32_reduction_finish_to_wave32() {
+    let store = uvr_shader_registry::build_store();
+    let Ok(lifter) = store.one::<IsaLifterSlot>() else {
+        panic!("lifter must be registered");
+    };
+    let Ok(emitter) = store.one::<SpirvEmitterSlot>() else {
+        panic!("emitter must be registered");
+    };
+
+    let cases = [
+        (VOP2_MIN_U32_OP, SOP2_OP_MIN_U32, false, false),
+        (VOP2_MAX_U32_OP, SOP2_OP_MAX_U32, true, true),
+        (VOP2_AND_B32_OP, SOP2_OP_AND_B32, true, false),
+        (VOP2_OR_B32_OP, SOP2_OP_OR_B32, false, true),
+        (VOP2_ADD_NC_U32_OP, SOP2_OP_ADD_U32, false, false),
+        (VOP2_ADD_NC_U32_OP, SOP2_OP_MUL_I32, true, true),
+    ];
+
+    for (vop, sop, emit_lane32_first, swap_operands) in cases {
+        let mut words = Vec::new();
+        words.extend_from_slice(&vop1_mov_lit(0, 7));
+        words.push(vop2(vop, 5, 0, SRC_DPP8_FI1));
+        words.push(dpp8_word(0, [1, 0, 3, 2, 5, 4, 7, 6]));
+        words.extend_from_slice(&vop3(
+            VOP3_PERMLANEX16_B32,
+            6,
+            256 + 5,
+            SRC_INLINE_0,
+            SRC_INLINE_0,
+        ));
+        words.push(vop2(vop, 5, 5, 256 + 6));
+        if emit_lane32_first {
+            words.extend_from_slice(&vop3(VOP3_READLANE_B32, 1, 256 + 5, SRC_INLINE_0 + 32, 0));
+            words.extend_from_slice(&vop3(VOP3_READLANE_B32, 0, 256 + 5, SRC_INLINE_0, 0));
+        } else {
+            words.extend_from_slice(&vop3(VOP3_READLANE_B32, 0, 256 + 5, SRC_INLINE_0, 0));
+            words.extend_from_slice(&vop3(VOP3_READLANE_B32, 1, 256 + 5, SRC_INLINE_0 + 32, 0));
+        }
+        let (lhs, rhs) = if swap_operands { (1, 0) } else { (0, 1) };
+        words.push(sop2(sop, 2, lhs, rhs));
+        words.push(v_mov_b32_sgpr(1, 2));
+        words.extend_from_slice(&exp_mrt(0, [1, 1, 1, 1], true));
+        words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+        let Ok(module) = lifter.lift(&wave64_fragment_container(&words), None) else {
+            panic!("broadcast(0)/broadcast(32) reduction fragment must lift");
+        };
+        let Ok(spv) = emitter.emit(&module, &wave32_target()) else {
+            panic!("broadcast(0)/broadcast(32) reduction (sop={sop:#x}) must narrow to wave32");
+        };
+        for lane in broadcast_lanes(&spv.words) {
+            assert_eq!(lane, Some(0));
+        }
+        validate_spirv(&spv.words);
+    }
+}

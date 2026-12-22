@@ -8,7 +8,7 @@ use uvr_shader_core::{
 };
 
 pub use crate::ssa_fold::RegKey;
-use crate::ssa_fold::SsaFoldCache;
+use crate::ssa_fold::{InstLoc, SsaFoldCache};
 use crate::ssa_phi::PhiStore;
 use crate::ssa_rewrite::map_uses_in_op;
 
@@ -110,12 +110,10 @@ impl SsaBuilder {
     }
 
     pub fn record_u64_pair(&mut self, val: ValueId, lo: ValueId, hi: ValueId) {
-        let (val, lo, hi) = (
+        self.fold.record_u64_pair(
             self.resolve_val(val),
-            self.resolve_val(lo),
-            self.resolve_val(hi),
+            (self.resolve_val(lo), self.resolve_val(hi)),
         );
-        self.fold.record_u64_pair(val, (lo, hi));
     }
 
     #[must_use]
@@ -127,12 +125,11 @@ impl SsaBuilder {
     }
 
     pub fn record_split_u64_source(&mut self, lo: ValueId, hi: ValueId, val: ValueId) {
-        let (lo, hi, val) = (
+        self.fold.record_split_u64(
             self.resolve_val(lo),
             self.resolve_val(hi),
             self.resolve_val(val),
         );
-        self.fold.record_split_u64(lo, hi, val);
     }
 
     pub fn entry_lane_id(&mut self) -> ValueId {
@@ -186,12 +183,32 @@ impl SsaBuilder {
             self.fold.record_bitcast(id, value);
         }
         let idx = block_idx(block);
+        let inst_idx = self.blocks[idx].instructions.len();
         self.blocks[idx].instructions.push(IrInst {
             result: Some(id),
             result_type,
             op,
         });
+        self.fold.record_inst_loc(id, InstLoc::Block(idx, inst_idx));
         id
+    }
+
+    #[must_use]
+    pub fn inst_op(&self, val: ValueId) -> Option<&IrOp> {
+        match self.fold.inst_loc(self.resolve_val(val))? {
+            InstLoc::Entry(i) => self.entry_prefix.get(i).map(|inst| &inst.op),
+            InstLoc::Block(b, i) => self.blocks.get(b)?.instructions.get(i).map(|inst| &inst.op),
+        }
+    }
+
+    pub fn record_mbcnt_lo_full(&mut self, val: ValueId) {
+        let resolved = self.resolve_val(val);
+        self.fold.record_mbcnt_lo_full(resolved);
+    }
+
+    #[must_use]
+    pub fn is_mbcnt_lo_full(&self, val: ValueId) -> bool {
+        self.fold.is_mbcnt_lo_full(self.resolve_val(val))
     }
 
     pub fn emit_void(&mut self, block: BlockId, op: IrOp) {
@@ -306,11 +323,13 @@ impl SsaBuilder {
 
     fn push_entry_inst(&mut self, result_type: IrType, op: IrOp) -> ValueId {
         let id = self.alloc_value(result_type);
+        let entry_idx = self.entry_prefix.len();
         self.entry_prefix.push(IrInst {
             result: Some(id),
             result_type,
             op,
         });
+        self.fold.record_inst_loc(id, InstLoc::Entry(entry_idx));
         id
     }
 

@@ -206,3 +206,120 @@ fn lifts_ds_bpermute_b32_in_entry_block_before_first_exec_write_using_entry_ball
         });
     assert_eq!(table[&masked].op, IrOp::Const { bits: 0 });
 }
+
+const VOP2_LSHLREV_B32_OP: u8 = 0x1A;
+const VOP2_AND_B32_OP: u8 = 0x1B;
+const VOP2_OR_B32_OP: u8 = 0x1C;
+const VOP2_XOR_B32_OP: u8 = 0x1D;
+const VOP2_ADD_NC_U32_OP: u8 = 0x25;
+const VOP3_MBCNT_LO_U32_B32: u16 = 0x365;
+const VOP3_MBCNT_HI_U32_B32: u16 = 0x366;
+const SRC_INLINE_0: u16 = 128;
+const SRC_INLINE_NEG1: u16 = 193;
+
+fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+    (u32::from(op) << 25)
+        | (u32::from(vdst) << 17)
+        | (u32::from(vsrc1) << 9)
+        | u32::from(src0 & 0x1FF)
+}
+
+fn vop3(op: u16, dst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+    let w0 = (0x35u32 << 26) | (u32::from(op & 0x3FF) << 16) | u32::from(dst);
+    let w1 =
+        (u32::from(src2 & 0x1FF) << 18) | (u32::from(src1 & 0x1FF) << 9) | u32::from(src0 & 0x1FF);
+    [w0, w1]
+}
+
+fn emit_wave64_lane_id(words: &mut Vec<u32>, vdst: u8) {
+    words.extend_from_slice(&vop3(
+        VOP3_MBCNT_LO_U32_B32,
+        vdst,
+        SRC_INLINE_NEG1,
+        SRC_INLINE_0,
+        0,
+    ));
+    words.extend_from_slice(&vop3(
+        VOP3_MBCNT_HI_U32_B32,
+        vdst,
+        SRC_INLINE_NEG1,
+        256 + u16::from(vdst),
+        0,
+    ));
+}
+
+fn lift_bpermute_w64_ops(words: &[u32]) -> Vec<SubgroupOp> {
+    lift_compute(words, WaveSize::Wave64).blocks[0]
+        .instructions
+        .iter()
+        .filter_map(|inst| match inst.op {
+            IrOp::Subgroup {
+                op: op @ (SubgroupOp::Shuffle | SubgroupOp::IntraHalfShuffle),
+                ..
+            } => Some(op),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn lifts_wave64_intra_half_ds_bpermute_to_intra_half_shuffle() {
+    let mut words = Vec::new();
+    emit_wave64_lane_id(&mut words, 0);
+    words.extend_from_slice(&vop1_mov_lit(1, SOURCE));
+
+    words.push(vop2(VOP2_XOR_B32_OP, 2, 0, SRC_INLINE_0 + 1));
+    words.push(vop2(VOP2_LSHLREV_B32_OP, 2, 2, SRC_INLINE_0 + 2));
+    words.extend_from_slice(&ds_bpermute(3, 2, 1, 0));
+
+    words.push(vop2(VOP2_AND_B32_OP, 2, 0, SRC_INLINE_0 + 0x38));
+    words.push(vop2(VOP2_OR_B32_OP, 2, 2, SRC_INLINE_0 + 3));
+    words.push(vop2(VOP2_LSHLREV_B32_OP, 2, 2, SRC_INLINE_0 + 2));
+    words.extend_from_slice(&ds_bpermute(4, 2, 3, 0));
+
+    words.push(vop2(VOP2_AND_B32_OP, 2, 0, SRC_INLINE_0 + 0x3E));
+    words.push(vop2(VOP2_LSHLREV_B32_OP, 2, 2, SRC_INLINE_0 + 2));
+    words.extend_from_slice(&ds_bpermute(5, 2, 4, 0));
+
+    words.extend_from_slice(&mubuf_store_dword(5, 0));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    assert_eq!(
+        lift_bpermute_w64_ops(&words),
+        vec![
+            SubgroupOp::IntraHalfShuffle,
+            SubgroupOp::IntraHalfShuffle,
+            SubgroupOp::IntraHalfShuffle,
+        ]
+    );
+}
+
+#[test]
+fn keeps_wave64_cross_half_ds_bpermute_as_full_shuffle() {
+    let mut words = Vec::new();
+    emit_wave64_lane_id(&mut words, 0);
+    words.extend_from_slice(&vop1_mov_lit(1, SOURCE));
+
+    words.push(vop2(VOP2_XOR_B32_OP, 2, 0, SRC_INLINE_0 + 32));
+    words.push(vop2(VOP2_LSHLREV_B32_OP, 2, 2, SRC_INLINE_0 + 2));
+    words.extend_from_slice(&ds_bpermute(3, 2, 1, 0));
+
+    words.push(vop2(VOP2_ADD_NC_U32_OP, 2, 0, SRC_INLINE_0 + 1));
+    words.push(vop2(VOP2_LSHLREV_B32_OP, 2, 2, SRC_INLINE_0 + 2));
+    words.extend_from_slice(&ds_bpermute(4, 2, 3, 0));
+
+    words.extend_from_slice(&vop1_mov_lit(2, 32 * 4));
+    words.extend_from_slice(&ds_bpermute(5, 2, 4, 0));
+
+    words.extend_from_slice(&mubuf_store_dword(5, 0));
+    words.push(sopp(SOPP_OP_ENDPGM, 0));
+
+    assert_eq!(
+        lift_bpermute_w64_ops(&words),
+        vec![
+            SubgroupOp::Shuffle,
+            SubgroupOp::Shuffle,
+            SubgroupOp::Shuffle,
+        ]
+    );
+}

@@ -2,7 +2,7 @@
 
 use uvr_shader_core::{
     BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ScalarType, ShaderError, SubgroupOp,
-    UnaryOp, ValueId,
+    UnaryOp, ValueId, WaveSize,
 };
 
 use crate::lift::LiftContext;
@@ -266,6 +266,18 @@ fn lift_vop_mbcnt(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs, is_
         ScalarType::U32,
     );
     let lane = ctx.emit_lane_id();
+    let full_mask = ctx.ssa.const_bits(src0) == Some(u64::from(u32::MAX));
+    let zero_acc = ctx.ssa.const_bits(src1) == Some(0);
+    if full_mask {
+        if !is_hi && zero_acc && ctx.ssa.wave_size() == WaveSize::Wave32 {
+            ctx.write_vgpr(block, args.vdst, lane);
+            return;
+        }
+        if is_hi && ctx.ssa.is_mbcnt_lo_full(src1) {
+            ctx.write_vgpr(block, args.vdst, lane);
+            return;
+        }
+    }
     let c0 = ctx.ssa.emit_const(ScalarType::U32, 0);
     let c1 = ctx.ssa.emit_const(ScalarType::U32, 1);
     let c31 = ctx.ssa.emit_const(ScalarType::U32, 31);
@@ -290,6 +302,9 @@ fn lift_vop_mbcnt(ctx: &mut LiftContext<'_>, block: BlockId, args: &VopArgs, is_
         },
     );
     let res = emit_bin(ctx, block, ScalarType::U32, BinaryOp::Add, count, src1);
+    if !is_hi && full_mask && zero_acc {
+        ctx.ssa.record_mbcnt_lo_full(res);
+    }
     ctx.write_vgpr(block, args.vdst, res);
 }
 
