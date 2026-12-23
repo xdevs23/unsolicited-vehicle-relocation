@@ -247,7 +247,9 @@ impl<'a, 'b> AddressResolver<'a, 'b> {
             changed = false;
             for slot in (first_added..self.values.len()).rev() {
                 let previous = self.values[slot].state;
-                let next = descent.advance(previous, self.evaluate(&self.values[slot]));
+                let next = descent.advance(previous, self.evaluate(&self.values[slot]), |byte| {
+                    self.map.data_floor(byte)
+                });
                 if next != previous {
                     self.values[slot].state = next;
                     changed = true;

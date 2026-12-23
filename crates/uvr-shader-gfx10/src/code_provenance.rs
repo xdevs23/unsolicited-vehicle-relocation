@@ -149,10 +149,20 @@ impl LowestByteDescent {
         self.round += 1;
     }
 
-    pub(crate) fn advance(&self, previous: Provenance, incoming: Provenance) -> Provenance {
+    pub(crate) fn advance(
+        &self,
+        previous: Provenance,
+        incoming: Provenance,
+        floor: impl FnOnce(u32) -> u32,
+    ) -> Provenance {
         let next = previous.join(incoming);
-        if self.round > self.joins && next != previous && matches!(next, Provenance::Code { .. }) {
-            Provenance::Code { lowest_byte: 0 }
+        if self.round > self.joins
+            && next != previous
+            && let Provenance::Code { lowest_byte } = next
+        {
+            Provenance::Code {
+                lowest_byte: floor(lowest_byte),
+            }
         } else {
             next
         }
@@ -200,8 +210,11 @@ impl<'a> ProvenanceMap<'a> {
             changed = false;
             for &(id, inst) in &instructions {
                 let previous = self.state(id);
-                let next =
-                    descent.advance(previous, self.transfer(id, inst, |used| self.state(used)));
+                let next = descent.advance(
+                    previous,
+                    self.transfer(id, inst, |used| self.state(used)),
+                    |byte| self.pointers.data_floor(byte),
+                );
                 if next != previous
                     && let Some(slot) = val_idx(id).and_then(|idx| self.states.get_mut(idx))
                 {
@@ -271,6 +284,10 @@ impl<'a> ProvenanceMap<'a> {
         }
     }
 
+    pub(crate) fn data_floor(&self, byte: u32) -> u32 {
+        self.pointers.data_floor(byte)
+    }
+
     fn add_lowest_byte(
         &self,
         add_id: ValueId,
@@ -283,7 +300,7 @@ impl<'a> ProvenanceMap<'a> {
         } else if self.is_nonnegative_dynamic_offset(add_id, add_ty, offset) {
             lowest_byte
         } else {
-            0
+            self.pointers.data_floor(lowest_byte)
         }
     }
 
@@ -320,9 +337,10 @@ impl<'a> ProvenanceMap<'a> {
                 lowest_byte: self.add_lowest_byte(id, result_type, lowest_byte, lhs),
             },
             (BinaryOp::Sub, Code { lowest_byte }, Foreign) => Code {
-                lowest_byte: self
-                    .const_displacement(rhs)
-                    .map_or(0, |step| displace(lowest_byte, step.saturating_neg())),
+                lowest_byte: self.const_displacement(rhs).map_or_else(
+                    || self.pointers.data_floor(lowest_byte),
+                    |step| displace(lowest_byte, step.saturating_neg()),
+                ),
             },
             (BinaryOp::BitOr, Code { lowest_byte }, Foreign)
             | (BinaryOp::BitOr, Foreign, Code { lowest_byte }) => Code { lowest_byte },

@@ -448,6 +448,8 @@ pub fn lift_module(
     let root_argument_layout = ctx.root_layout;
     let mut blocks = ctx.ssa.finish();
     forward_lane_spills(&mut blocks, &ctx.lane_writes);
+    ctx.code_pointers
+        .set_instruction_extents(&program.instructions);
     let code_data = embed_code_data(&mut blocks, &ctx.code_pointers, &container.bytecode)?;
     resolve_heap_uniformity(&mut blocks);
     let fragment_control = if container.stage == ShaderStage::Fragment {

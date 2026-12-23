@@ -267,14 +267,15 @@ fn signed_negative_dynamic_offset_reads_before_table_base_and_from_bytecode_end(
             .push(&add_signed_offset_address(2, 1, 5, 0))
             .push(&global(GLOBAL_LOAD_DWORD, 4, 2, 0, 0))
             .push(&mubuf_store_dword(4, 0));
-        let (words, _) = program.finish(&TABLE);
-        lift(&words, WaveSize::Wave32)
+        let (words, table_byte) = program.finish(&TABLE);
+        (lift(&words, WaveSize::Wave32), table_byte)
     };
 
-    let from_elem_4 = signed_probe(16);
+    let (from_elem_4, elem_4_table_byte) = signed_probe(16);
     assert_eq!(count_table_loads(&from_elem_4), 1);
     assert_eq!(count_global_loads(&from_elem_4), 0);
-    assert_eq!(embedded(&from_elem_4).base_byte(), 0);
+    assert_eq!(embedded(&from_elem_4).base_byte(), elem_4_table_byte);
+    assert_eq!(embedded(&from_elem_4).words().len(), TABLE.len());
     for lane in 0..6u32 {
         let Ok(idx) = usize::try_from(lane) else {
             panic!("lane {lane} exceeds usize");
@@ -282,9 +283,11 @@ fn signed_negative_dynamic_offset_reads_before_table_base_and_from_bytecode_end(
         assert_eq!(lane_outputs(&from_elem_4, lane)[&0], word_at(idx));
     }
 
-    let from_bytecode_end = signed_probe(24);
+    let (from_bytecode_end, end_table_byte) = signed_probe(24);
     assert_eq!(count_table_loads(&from_bytecode_end), 1);
     assert_eq!(count_global_loads(&from_bytecode_end), 0);
+    assert_eq!(embedded(&from_bytecode_end).base_byte(), end_table_byte);
+    assert_eq!(embedded(&from_bytecode_end).words().len(), TABLE.len());
     for lane in 0..5u32 {
         let Ok(idx) = usize::try_from(lane) else {
             panic!("lane {lane} exceeds usize");

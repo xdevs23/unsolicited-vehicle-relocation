@@ -3,6 +3,7 @@
 use rustc_hash::FxHashMap;
 use uvr_shader_core::{BlockId, IrOp, IrType, ScalarType, ShaderError, ValueId};
 
+use crate::decoder::DecodedInst;
 use crate::lift::LiftContext;
 use crate::operand::ScalarDst;
 
@@ -13,6 +14,39 @@ pub(crate) struct CodePointers {
     pub(crate) program_reads_pc: bool,
     pub(crate) byte_by_base: FxHashMap<ValueId, u32>,
     pub(crate) lane_predicate_by_access: FxHashMap<ValueId, ValueId>,
+    pub(crate) data_starts: Vec<u32>,
+}
+
+impl CodePointers {
+    pub(crate) fn set_instruction_extents(&mut self, instructions: &[DecodedInst]) {
+        if !self.program_reads_pc {
+            return;
+        }
+        let mut spans: Vec<(u32, u32)> = instructions
+            .iter()
+            .filter_map(|inst| {
+                let start = u32::try_from(inst.pc).ok()?;
+                let len = u32::try_from(inst.byte_len).ok()?;
+                let end = start.checked_add(len)?;
+                (end > start).then_some((start, end))
+            })
+            .collect();
+        spans.sort_unstable();
+        self.data_starts.clear();
+        let mut cursor = 0u32;
+        for (start, end) in spans {
+            if start > cursor {
+                self.data_starts.push(cursor);
+            }
+            cursor = cursor.max(end);
+        }
+        self.data_starts.push(cursor);
+    }
+
+    pub(crate) fn data_floor(&self, byte: u32) -> u32 {
+        let after = self.data_starts.partition_point(|&start| start <= byte);
+        after.checked_sub(1).map_or(0, |idx| self.data_starts[idx])
+    }
 }
 
 impl LiftContext<'_> {
