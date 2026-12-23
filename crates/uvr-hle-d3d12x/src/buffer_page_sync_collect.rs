@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
-use uvr_runtime_core::PhysicalPageStore;
+use uvr_guest_mem::ReadableVmaMap;
+use uvr_runtime_core::SubmitStage;
 
 use super::{
     BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun, BufferRunData, BufferSyncChunk,
@@ -12,8 +13,11 @@ use super::{
 use crate::buffer_dirty_track::{
     BufferArmedCommit, PlannedSubRun, UmaDirtyTracker, plan_live_uma_sub_runs,
 };
+use crate::buffer_sync_state::BufferUnreadableCommit;
 use crate::error::D3D12XError;
 use crate::parallel_work::run_indexed_parallel_with_workers;
+use crate::submit_profile::SubmitProfile;
+use crate::uma_readability::LiveUmaReadabilityMap;
 use crate::uma_readable_run::{ReadableRun, probe_readable_runs, probe_whole_run};
 
 struct PendingRunSlice<'a> {
@@ -36,17 +40,100 @@ struct LiveProbeRequest {
 impl LiveProbeRequest {
     fn probe(
         &self,
-        page_store: Option<&dyn PhysicalPageStore>,
+        readability: &LiveUmaReadabilityMap<'_>,
     ) -> Result<Vec<ReadableRun>, D3D12XError> {
         match self.source_kind {
-            FlushSourceKind::Resource => Ok(probe_whole_run(self.src_addr, self.len, page_store)?
+            FlushSourceKind::Resource => Ok(probe_whole_run(self.src_addr, self.len, readability)?
                 .into_iter()
                 .collect()),
             FlushSourceKind::ProbedRawSpan => {
-                probe_readable_runs(self.src_addr, self.len, page_store)
+                probe_readable_runs(self.src_addr, self.len, readability)
             }
         }
     }
+}
+
+fn probe_live_requests(
+    requests: &[LiveProbeRequest],
+    readability: &LiveUmaReadabilityMap<'_>,
+    workers: NonZeroUsize,
+    min_parallel_pages: u64,
+) -> Result<Vec<Vec<ReadableRun>>, D3D12XError> {
+    let min_parallel_probes = usize::try_from(min_parallel_pages).unwrap_or(usize::MAX);
+    if workers.get() <= 1 || requests.len() < min_parallel_probes {
+        return requests.iter().map(|req| req.probe(readability)).collect();
+    }
+    let results = run_indexed_parallel_with_workers(requests, workers, |req| {
+        let snap_before = SubmitProfile::local_stage_nanos(SubmitStage::ReadabilitySnapshot);
+        let runs = req.probe(readability)?;
+        let snap_delta = SubmitProfile::local_stage_nanos(SubmitStage::ReadabilitySnapshot)
+            .saturating_sub(snap_before);
+        Ok((runs, snap_delta))
+    })?;
+    let mut out = Vec::with_capacity(results.len());
+    let mut worker_snap_nanos = 0u64;
+    for (runs, snap_delta) in results {
+        out.push(runs);
+        worker_snap_nanos = worker_snap_nanos.saturating_add(snap_delta);
+    }
+    SubmitProfile::add_local_excluded_nanos(SubmitStage::ReadabilitySnapshot, worker_snap_nanos);
+    Ok(out)
+}
+
+fn push_unreadable_pages(
+    commits: &mut Vec<BufferUnreadableCommit>,
+    slice: &PendingRunSlice<'_>,
+    base_addr: u64,
+    runs: &[ReadableRun],
+    map_version: u64,
+    reserved: &ReadableVmaMap,
+) {
+    let Some(cand_va_end) = base_addr.checked_add(slice.cand.byte_size) else {
+        return;
+    };
+    let mut push = |start_page: u64, end_page: u64| {
+        if end_page <= start_page {
+            return;
+        }
+        let Some(hole_va_start) = start_page
+            .checked_mul(BUFFER_SYNC_PAGE_SIZE)
+            .and_then(|off| base_addr.checked_add(off))
+        else {
+            return;
+        };
+        let hole_va_end = end_page
+            .saturating_mul(BUFFER_SYNC_PAGE_SIZE)
+            .min(slice.cand.byte_size)
+            .saturating_add(base_addr);
+        if hole_va_end <= hole_va_start {
+            return;
+        }
+        for (s, e) in reserved.readable_subranges(hole_va_start, hole_va_end - hole_va_start) {
+            let owned_start = (s - base_addr)
+                .div_ceil(BUFFER_SYNC_PAGE_SIZE)
+                .max(start_page);
+            let owned_end = if e == cand_va_end {
+                end_page
+            } else {
+                ((e - base_addr) / BUFFER_SYNC_PAGE_SIZE).min(end_page)
+            };
+            if owned_end > owned_start {
+                commits.push(BufferUnreadableCommit {
+                    buffer: slice.cand.gpu_buffer,
+                    map_version,
+                    start_page: owned_start,
+                    end_page: owned_end,
+                });
+            }
+        }
+    };
+    let mut cursor = slice.start_page;
+    for run in runs {
+        let run_start = slice.start_page + run.skipped_pages;
+        push(cursor, run_start);
+        cursor = run_start + run.pages;
+    }
+    push(cursor, slice.end_page);
 }
 
 pub(super) struct ArmedCandidateTrack {
@@ -58,6 +145,7 @@ pub(super) struct ArmedCandidateTrack {
 pub(super) struct CollectedSyncWork<'a> {
     pub chunks: Vec<BufferSyncChunk<'a>>,
     pub armed_tracks: Vec<ArmedCandidateTrack>,
+    pub unreadable_commits: Vec<BufferUnreadableCommit>,
 }
 
 struct SyncChunkCollector<'a> {
@@ -149,12 +237,13 @@ impl<'a> SyncChunkCollector<'a> {
 
     fn finish(
         self,
-        page_store: Option<&dyn PhysicalPageStore>,
+        readability: &LiveUmaReadabilityMap<'_>,
         workers: NonZeroUsize,
         min_parallel_pages: u64,
-    ) -> Result<(Vec<BufferSyncChunk<'a>>, Vec<ArmedCandidateTrack>), D3D12XError> {
+    ) -> Result<CollectedSyncWork<'a>, D3D12XError> {
         let mut active_runs = Vec::with_capacity(self.pending_runs.len());
         let mut total_pages = 0u64;
+        let mut unreadable_commits = Vec::new();
         for (slice, source) in self.pending_runs.iter().zip(&self.run_sources) {
             if let Some(source) = *source {
                 total_pages = total_pages.saturating_add(slice.run_pages);
@@ -172,19 +261,27 @@ impl<'a> SyncChunkCollector<'a> {
             }
         }
         if !self.live_probes.is_empty() {
-            let min_parallel_probes = usize::try_from(min_parallel_pages).unwrap_or(usize::MAX);
-            let probed = if workers.get() <= 1 || self.live_probes.len() < min_parallel_probes {
-                self.live_probes
-                    .iter()
-                    .map(|req| req.probe(page_store))
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                run_indexed_parallel_with_workers(&self.live_probes, workers, |req| {
-                    req.probe(page_store)
-                })?
-            };
+            let probed = readability.profile().time_excluding(
+                SubmitStage::Probe,
+                &[SubmitStage::ReadabilitySnapshot],
+                || probe_live_requests(&self.live_probes, readability, workers, min_parallel_pages),
+            )?;
             for (req, runs) in self.live_probes.iter().zip(probed) {
                 let base_slice = &self.pending_runs[req.run_slot];
+                if let (Some(map_version), Some(reserved), FlushSourceKind::ProbedRawSpan) = (
+                    readability.map_version(),
+                    readability.page_store_reserved_map(),
+                    req.source_kind,
+                ) {
+                    push_unreadable_pages(
+                        &mut unreadable_commits,
+                        base_slice,
+                        req.base_addr,
+                        &runs,
+                        map_version,
+                        reserved,
+                    );
+                }
                 for ReadableRun {
                     source,
                     skipped_pages,
@@ -211,50 +308,66 @@ impl<'a> SyncChunkCollector<'a> {
                 }
             }
         }
-        if total_pages == 0 {
-            return Ok((Vec::new(), self.armed_tracks));
-        }
-        let effective_workers = if total_pages < min_parallel_pages {
-            1u64
-        } else {
-            u64::try_from(workers.get()).unwrap_or(1)
-        };
-        let chunk_pages = total_pages.div_ceil(effective_workers);
-        let cap = if total_pages < min_parallel_pages {
-            active_runs.len()
-        } else {
-            active_runs.len().max(workers.get())
-        };
-        let mut chunks = Vec::with_capacity(cap);
-        for (slice, source) in active_runs {
-            let mut page = slice.start_page;
-            while page < slice.end_page {
-                let end = page.saturating_add(chunk_pages).min(slice.end_page);
-                chunks.push(BufferSyncChunk {
-                    cand: slice.cand,
-                    upload: slice.upload,
-                    start_page: page,
-                    end_page: end,
-                    arm_slot: slice.arm_slot,
-                    source,
-                });
-                page = end;
-            }
-        }
-        Ok((chunks, self.armed_tracks))
+        let chunks = split_runs_into_chunks(active_runs, total_pages, workers, min_parallel_pages);
+        Ok(CollectedSyncWork {
+            chunks,
+            armed_tracks: self.armed_tracks,
+            unreadable_commits,
+        })
     }
+}
+
+fn split_runs_into_chunks<'a>(
+    active_runs: Vec<(PendingRunSlice<'a>, ChunkSource<'a>)>,
+    total_pages: u64,
+    workers: NonZeroUsize,
+    min_parallel_pages: u64,
+) -> Vec<BufferSyncChunk<'a>> {
+    if total_pages == 0 {
+        return Vec::new();
+    }
+    let effective_workers = if total_pages < min_parallel_pages {
+        1u64
+    } else {
+        u64::try_from(workers.get()).unwrap_or(1)
+    };
+    let chunk_pages = total_pages.div_ceil(effective_workers);
+    let cap = if total_pages < min_parallel_pages {
+        active_runs.len()
+    } else {
+        active_runs.len().max(workers.get())
+    };
+    let mut chunks = Vec::with_capacity(cap);
+    for (slice, source) in active_runs {
+        let mut page = slice.start_page;
+        while page < slice.end_page {
+            let end = page.saturating_add(chunk_pages).min(slice.end_page);
+            chunks.push(BufferSyncChunk {
+                cand: slice.cand,
+                upload: slice.upload,
+                start_page: page,
+                end_page: end,
+                arm_slot: slice.arm_slot,
+                source,
+            });
+            page = end;
+        }
+    }
+    chunks
 }
 
 pub(super) fn collect_sync_chunks<'a>(
     candidates: &'a [BufferFlushCandidate],
     dirty_tracker: Option<&UmaDirtyTracker>,
-    page_store: Option<&dyn PhysicalPageStore>,
+    readability: &LiveUmaReadabilityMap<'_>,
     workers: NonZeroUsize,
     min_parallel_pages: u64,
 ) -> Result<CollectedSyncWork<'a>, D3D12XError> {
     let use_dirty_plan = dirty_tracker.is_some_and(UmaDirtyTracker::is_available);
     let planned_live: HashMap<(usize, usize), Vec<PlannedSubRun>> = if use_dirty_plan {
-        plan_live_uma_sub_runs(candidates, dirty_tracker, page_store)?
+        readability.profile().time(SubmitStage::DirtyPlan, || {
+            plan_live_uma_sub_runs(candidates, dirty_tracker, readability.page_store())
+        })?
     } else {
         HashMap::new()
     };
@@ -302,9 +415,5 @@ pub(super) fn collect_sync_chunks<'a>(
             }
         }
     }
-    let (chunks, armed_tracks) = collector.finish(page_store, workers, min_parallel_pages)?;
-    Ok(CollectedSyncWork {
-        chunks,
-        armed_tracks,
-    })
+    collector.finish(readability, workers, min_parallel_pages)
 }

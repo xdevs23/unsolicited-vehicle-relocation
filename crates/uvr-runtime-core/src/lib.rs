@@ -43,9 +43,10 @@ pub use io_stream::{
     BcPackFormat, DecompressionCodec, IoStreamer, StreamCompletion, StreamPriority, StreamRequest,
 };
 pub use memory::{
-    AddressSpace, AddressSpaceSlot, AliasedVirtualRangesVersioned, MemoryProtect, MemoryRegionInfo,
-    PageMappingBatch, PageMappingRange, PhysicalPageStore, PhysicalPageStoreConsumer,
-    PhysicalPageStoreConsumerSlot, PhysicalPageStoreSlot, WrittenVirtualRanges,
+    AddressSpace, AddressSpaceSlot, AliasedVirtualRangesVersioned, MappedVirtualRanges,
+    MemoryProtect, MemoryRegionInfo, PageMappingBatch, PageMappingRange, PhysicalPageStore,
+    PhysicalPageStoreConsumer, PhysicalPageStoreConsumerSlot, PhysicalPageStoreSlot,
+    WrittenVirtualRanges,
 };
 pub use surface::{
     LinearSubresourcePitch, SurfaceDesc, SurfaceLayout, SurfaceLayoutCalculator,
@@ -54,8 +55,8 @@ pub use surface::{
 };
 pub use telemetry::{
     AudioPlaybackTelemetry, DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent,
-    MissingApiKind, ShaderCompileActivity, ShaderCompileKind, TelemetryConsumer,
-    TelemetryConsumerSlot, TelemetrySink, UmaUploadSource,
+    MissingApiKind, ShaderCompileActivity, ShaderCompileKind, SubmitStage, TelemetryConsumer,
+    TelemetryConsumerSlot, TelemetrySink, UmaSyncCounter, UmaUploadSource,
 };
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ use crate::abi::{D3D12IndexBufferView, D3D12VertexBufferView};
 use crate::tests::mock_gfx::MockGpuState;
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{make_proxy, ptr_u64};
+use crate::tests_live_uma_fixture::with_readability;
 use crate::tests_page_mappings::MockPageStore;
 use crate::tests_raw_uma_bound_fixture::{PageAlignedGuestBuffer, uploaded_bytes_at};
 use crate::tests_resource_heap_sync::write_cbv_live;
@@ -31,8 +32,10 @@ fn buffer_handle(raw: u64) -> BufferHandle {
 }
 
 fn plan(slices: &[(u64, u64)], store: &MockPageStore) -> Vec<(u64, u64)> {
-    let mut ranges = plan_bound_slice_page_ranges(slices, 64 * 1024 * 1024, Some(store))
-        .unwrap_or_else(|err| panic!("planning failed: {err:?}"));
+    let mut ranges = with_readability(Some(store), |map| {
+        plan_bound_slice_page_ranges(slices, 64 * 1024 * 1024, map)
+    })
+    .unwrap_or_else(|err| panic!("planning failed: {err:?}"));
     ranges.sort_unstable();
     ranges
 }

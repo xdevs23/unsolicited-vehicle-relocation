@@ -6,7 +6,7 @@ use crate::abi::{
     MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEM_RESERVE, PageGranule, memory_protect_to_linux_prot,
 };
 use crate::error::XmemError;
-use crate::sys::{PROT_NONE, VaBacking, VaReservation, release_va};
+use crate::sys::{PROT_NONE, PROT_READ, VaBacking, VaReservation, release_va};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PageState {
@@ -53,6 +53,14 @@ impl PageState {
                 raw_protect,
                 ..
             } => memory_protect_to_linux_prot(protect, raw_protect),
+        }
+    }
+
+    pub(crate) const fn is_page_store_readable(self) -> bool {
+        match self {
+            Self::Reserved => false,
+            Self::Committed { .. } => (self.linux_prot() & PROT_READ) != 0,
+            Self::MappedPhysical { .. } => true,
         }
     }
 

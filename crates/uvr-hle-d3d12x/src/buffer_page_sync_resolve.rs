@@ -8,11 +8,11 @@ use uvr_runtime_core::PhysicalPageStore;
 
 use super::{
     BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageDigestCommit, BufferSyncChunk,
-    ChunkSource, PersistentFlushJob,
+    ChunkSource, FlushSourceKind, PersistentFlushJob,
 };
 use crate::error::D3D12XError;
 use crate::uma_read::{LiveUmaBatchRead, LiveUmaSource, read_live_uma_batch, read_live_uma_page};
-use crate::uma_upload_metrics::FlushAttribution;
+use crate::uma_upload_metrics::{FlushAttribution, HeapSpanUploadBytes};
 
 static LIVE_UMA_BATCH_MAX_BYTES: OnceInit<u64> = OnceInit::new();
 
@@ -77,16 +77,40 @@ impl ChunkOutputBuf {
     }
 }
 
-pub(super) fn adjacent_flush_bytes(
+pub(super) fn adjacent_flush_slot(
     flushes: &mut [PersistentFlushJob],
     gpu_buffer: BufferHandle,
     offset: u64,
-) -> Option<&mut Vec<u8>> {
-    let (_, last_buf, last_off, last_bytes, _) = flushes.last_mut()?;
+) -> Option<(&mut Vec<u8>, &mut FlushAttribution)> {
+    let (_, last_buf, last_off, last_bytes, last_attr) = flushes.last_mut()?;
     let last_end = u64::try_from(last_bytes.len())
         .ok()
         .and_then(|len| last_off.checked_add(len))?;
-    (*last_buf == gpu_buffer && last_end == offset).then_some(last_bytes)
+    (*last_buf == gpu_buffer && last_end == offset).then_some((last_bytes, last_attr))
+}
+
+fn page_attribution(
+    source_kind: FlushSourceKind,
+    had_digest: bool,
+    byte_len: usize,
+) -> FlushAttribution {
+    match source_kind {
+        FlushSourceKind::Resource => FlushAttribution::Source(source_kind.upload_source()),
+        FlushSourceKind::ProbedRawSpan => {
+            let bytes = u64::try_from(byte_len).unwrap_or(u64::MAX);
+            FlushAttribution::HeapSpan(if had_digest {
+                HeapSpanUploadBytes {
+                    no_digest: 0,
+                    content_changed: bytes,
+                }
+            } else {
+                HeapSpanUploadBytes {
+                    no_digest: bytes,
+                    content_changed: 0,
+                }
+            })
+        }
+    }
 }
 
 fn append_flush_span(
@@ -94,17 +118,29 @@ fn append_flush_span(
     cand: &BufferFlushCandidate,
     offset: u64,
     data: &[u8],
+    had_digest: bool,
 ) {
-    if let Some(last_bytes) = adjacent_flush_bytes(flushes, cand.gpu_buffer, offset) {
-        last_bytes.extend_from_slice(data);
-        return;
+    let attribution = page_attribution(cand.source_kind, had_digest, data.len());
+    if let Some((last_bytes, last_attr)) = adjacent_flush_slot(flushes, cand.gpu_buffer, offset) {
+        match (last_attr, attribution) {
+            (FlushAttribution::HeapSpan(acc), FlushAttribution::HeapSpan(next)) => {
+                acc.add_assign(next);
+                last_bytes.extend_from_slice(data);
+                return;
+            }
+            (FlushAttribution::Source(a), FlushAttribution::Source(b)) if *a == b => {
+                last_bytes.extend_from_slice(data);
+                return;
+            }
+            _ => {}
+        }
     }
     flushes.push((
         Arc::clone(&cand.gpu_device),
         cand.gpu_buffer,
         offset,
         data.to_vec(),
-        FlushAttribution::Source(cand.source_kind.upload_source()),
+        attribution,
     ));
 }
 
@@ -117,23 +153,30 @@ fn process_page_bytes(
     out: &mut ChunkOutputBuf,
 ) {
     let digest = *blake3::hash(page_slice).as_bytes();
-    if cand
+    let previous = cand
         .prev_digests
         .as_ref()
-        .and_then(|map| map.get(&page_idx))
-        == Some(&digest)
-    {
+        .and_then(|map| map.get(&page_idx));
+    if previous == Some(&digest) {
         return;
     }
     out.commits.push(BufferPageDigestCommit {
         buffer: cand.gpu_buffer,
         dirty_generation: cand.dirty_generation,
         remap_seq: cand.remap_seq,
+        global_va_write_epoch: cand.global_va_write_epoch,
         page_idx,
         digest,
+        uploaded: upload,
     });
     if upload {
-        append_flush_span(&mut out.flushes, cand, page_start, page_slice);
+        append_flush_span(
+            &mut out.flushes,
+            cand,
+            page_start,
+            page_slice,
+            previous.is_some(),
+        );
     }
 }
 

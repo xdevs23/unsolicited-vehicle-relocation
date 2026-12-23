@@ -12,6 +12,7 @@ use super::log::{DIRTY_VA_LOG_MAX_EPOCHS, DirtyTrackLogState};
 #[cfg(target_os = "linux")]
 use super::{ArmedPageSpan, BufferSyncCommits, UmaDirtyTracker, update_armed_spans};
 #[cfg(target_os = "linux")]
+use crate::tests_live_uma_fixture::with_readability;
 use crate::{
     buffer_page_sync::{
         BUFFER_SYNC_PAGE_LEN, BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun,
@@ -50,7 +51,7 @@ fn snapshot_heap_flushes(
 ) -> SourceFlushSnapshot {
     let mut cache = DescriptorTableCache::new(tables, dev_handle);
     let pooled = PooledRawUmaBindings::default();
-    snapshot_source_flushes(tables, dev_handle, ops, true, &pooled, &mut cache)
+    snapshot_source_flushes(tables, dev_handle, ops, true, &pooled, &mut cache, None)
         .unwrap_or_else(|err| panic!("snapshot_source_flushes failed: {err:?}"))
 }
 
@@ -140,7 +141,7 @@ fn scale_live_uma_spans_dirty_one_page_reads_only_one_page_without_clean_commit_
     let ops = [make_dispatch_op(digest, variant, heap_handle)];
     let run_submit = |tables: &mut ObjectTables| {
         let snap = snapshot_heap_flushes(tables, dev_handle, &ops);
-        let resolved = resolve_source_flushes(&snap, Some(&store))
+        let resolved = with_readability(Some(&store), |map| resolve_source_flushes(&snap, map))
             .unwrap_or_else(|err| panic!("resolve_source_flushes failed: {err:?}"));
         let armed_count = resolved.armed_commits.len();
         let flushes: Vec<_> = resolved
@@ -154,6 +155,9 @@ fn scale_live_uma_spans_dirty_one_page_reads_only_one_page_without_clean_commit_
             &BufferSyncCommits {
                 digests: resolved.digest_commits,
                 armed: resolved.armed_commits,
+                unreadable: resolved.unreadable_commits,
+                possibly_gpu_written: Vec::new(),
+                used_global_va_table: false,
             },
         );
         (flushes, armed_count)
@@ -213,6 +217,7 @@ fn batched_arm_failure_falls_back_to_individual_sub_runs() {
         byte_size: page_u64,
         dirty_generation: 1,
         remap_seq: 0,
+        global_va_write_epoch: 0,
         prev_digests: None,
         armed_runs: Some(Arc::new(armed)),
         runs: vec![BufferPageRun {
@@ -233,7 +238,7 @@ fn batched_arm_failure_falls_back_to_individual_sub_runs() {
         ],
         dirty_tracker: Some(Arc::clone(&tracker)),
     };
-    let res1 = resolve_source_flushes(&snap1, None)
+    let res1 = with_readability(None, |map| resolve_source_flushes(&snap1, map))
         .unwrap_or_else(|err| panic!("initial mixed batch resolve failed: {err:?}"));
     let mut armed0 = Vec::new();
     let mut armed2 = Vec::new();
@@ -266,7 +271,7 @@ fn batched_arm_failure_falls_back_to_individual_sub_runs() {
         candidates: vec![make_cand(b0, 0, armed0), make_cand(b2, 2, armed2)],
         dirty_tracker: Some(tracker),
     };
-    let res2 = resolve_source_flushes(&snap2, None)
+    let res2 = with_readability(None, |map| resolve_source_flushes(&snap2, map))
         .unwrap_or_else(|err| panic!("post-fallback resolve failed: {err:?}"));
     assert_eq!(res2.flushes.len(), 1);
     assert_eq!(res2.flushes[0].1, b2);
@@ -336,7 +341,7 @@ fn sparse_live_uma_span_arms_readable_pages_leaving_only_hole_unarmed() {
     );
     let submit = |tables: &mut ObjectTables| {
         let snap = snapshot_heap_flushes(tables, dev_handle, &ops);
-        let resolved = resolve_source_flushes(&snap, None)
+        let resolved = with_readability(None, |map| resolve_source_flushes(&snap, map))
             .unwrap_or_else(|err| panic!("resolve_source_flushes failed: {err:?}"));
         let armed_commits = resolved.armed_commits.clone();
         let digest_count = resolved.digest_commits.len();
@@ -351,6 +356,9 @@ fn sparse_live_uma_span_arms_readable_pages_leaving_only_hole_unarmed() {
             &BufferSyncCommits {
                 digests: resolved.digest_commits,
                 armed: resolved.armed_commits,
+                unreadable: resolved.unreadable_commits,
+                possibly_gpu_written: Vec::new(),
+                used_global_va_table: false,
             },
         );
         (flushes, armed_commits, digest_count)
@@ -412,71 +420,6 @@ fn sparse_live_uma_span_arms_readable_pages_leaving_only_hole_unarmed() {
     assert_eq!(digests3, usize::try_from(sync_per_os).unwrap_or(0));
 }
 
-#[cfg(target_os = "linux")]
-fn make_live_uma_snapshot(buf_id: u64, base_addr: u64, page_count: u64) -> SourceFlushSnapshot {
-    SourceFlushSnapshot {
-        candidates: vec![BufferFlushCandidate {
-            source_kind: crate::buffer_page_sync::FlushSourceKind::Resource,
-            gpu_device: make_mock_device(),
-            gpu_buffer: buffer_handle(buf_id),
-            byte_size: page_count * BUFFER_SYNC_PAGE_SIZE,
-            dirty_generation: 1,
-            remap_seq: 0,
-            prev_digests: None,
-            armed_runs: Some(Arc::new(Vec::new())),
-            runs: vec![BufferPageRun {
-                start_page: 0,
-                end_page: page_count,
-                upload: true,
-                data: BufferRunData::LiveUma { base_addr },
-            }],
-        }],
-        dirty_tracker: Some(Arc::new(UmaDirtyTracker::new())),
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn unmapped_page_store_hole_produces_no_flush_or_armed_commit_and_skips_range_snapshot() {
-    let base_va = 0x0000_2600_0000_0000u64;
-    let hole_va = base_va + 4 * BUFFER_SYNC_PAGE_SIZE;
-    let store = CountingLivePageStore::new(base_va, vec![0x5Au8; 3 * BUFFER_SYNC_PAGE_LEN]);
-    store.set_mapped_ranges(vec![(base_va, base_va + 3 * BUFFER_SYNC_PAGE_SIZE)]);
-
-    let hole_snap = make_live_uma_snapshot(20_201, hole_va, 2);
-    let hole_res = resolve_source_flushes(&hole_snap, Some(&store))
-        .unwrap_or_else(|err| panic!("unmapped hole resolve failed: {err:?}"));
-    assert!(hole_res.flushes.is_empty());
-    assert!(hole_res.digest_commits.is_empty());
-    assert_eq!(hole_res.armed_commits, Vec::new());
-    assert_eq!(store.snapshot_calls(), 0);
-
-    let mapped_snap = make_live_uma_snapshot(20_202, base_va, 3);
-    let mapped_res = resolve_source_flushes(&mapped_snap, Some(&store))
-        .unwrap_or_else(|err| panic!("mapped resolve failed: {err:?}"));
-    assert_eq!(mapped_res.flushes.len(), 1);
-    assert_eq!(
-        mapped_res.flushes[0].3,
-        vec![0x5Au8; 3 * BUFFER_SYNC_PAGE_LEN]
-    );
-    assert_eq!(store.snapshot_calls(), 0);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn partially_backed_page_store_slice_with_unmapped_tail_is_not_zero_filled_or_committed() {
-    let base_va = 0x0000_2700_0000_0000u64;
-    let store = CountingLivePageStore::new(base_va, vec![0x6Bu8; BUFFER_SYNC_PAGE_LEN]);
-    store.set_mapped_ranges(vec![(base_va, base_va + BUFFER_SYNC_PAGE_SIZE)]);
-    let partial_snap = make_live_uma_snapshot(20_203, base_va, 2);
-    let res = resolve_source_flushes(&partial_snap, Some(&store))
-        .unwrap_or_else(|err| panic!("partially backed resolve failed: {err:?}"));
-    assert!(res.flushes.is_empty());
-    assert!(res.digest_commits.is_empty());
-    assert_eq!(res.armed_commits, Vec::new());
-    assert_eq!(store.snapshot_calls(), 0);
-}
-
 #[test]
 fn record_armed_ranges_already_covered_keeps_armed_ranges_unchanged_and_logs_overlap() {
     let mut log = DirtyTrackLogState::default();
@@ -495,4 +438,37 @@ fn record_armed_ranges_already_covered_keeps_armed_ranges_unchanged_and_logs_ove
     assert_eq!(log.epochs.len(), 1);
     assert_eq!(log.epochs[0].ranges, vec![(base + 4096, base + 2 * 4096)]);
     assert_eq!(log.non_wp_split_vas, vec![base + 3 * 4096]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dirty_log_evictions_counts_evicted_epochs_accurately() {
+    let pages = GuardedPages::new(1);
+    let byte_len = u64::try_from(pages.page_size()).unwrap_or(0);
+    let tracker = UmaDirtyTracker::new();
+    let armed = tracker.arm_va_range(pages.addr(), byte_len);
+    let Some(armed_epoch) = armed else {
+        panic!("arming a private page must succeed");
+    };
+    let scan_since = |epoch| {
+        tracker
+            .scan_va_range_since(pages.addr(), byte_len, epoch, None)
+            .unwrap_or_else(|err| panic!("scan failed: {err:?}"))
+    };
+    let elsewhere = pages.addr() + 64 * byte_len;
+    for _ in 0..DIRTY_VA_LOG_MAX_EPOCHS {
+        tracker.record_dirty_va_ranges(&[(elsewhere, elsewhere + byte_len)]);
+    }
+    let Some((full_log_epoch, _)) = scan_since(armed_epoch) else {
+        panic!("a full log without evictions must still answer");
+    };
+    assert_eq!(tracker.take_dirty_log_evictions(), 0);
+
+    for _ in 0..2 {
+        tracker.record_dirty_va_ranges(&[(elsewhere, elsewhere + byte_len)]);
+    }
+    assert_eq!(scan_since(armed_epoch), None);
+    assert!(scan_since(full_log_epoch).is_some());
+    assert_eq!(tracker.take_dirty_log_evictions(), 2);
+    assert_eq!(tracker.take_dirty_log_evictions(), 0);
 }

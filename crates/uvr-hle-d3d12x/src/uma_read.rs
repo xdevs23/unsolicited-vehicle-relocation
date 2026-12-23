@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_guest_mem::{
-    GuestMemError, ReadableVmaMap, try_read_into, try_read_prefix, try_read_slice, validate_range,
+    GuestMemError, try_read_into, try_read_prefix, try_read_slice, validate_range,
 };
 use uvr_runtime_core::{ApiStatus, PhysicalPageStore, RuntimeError};
 
-use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_LEN, BUFFER_SYNC_PAGE_SIZE};
+use crate::buffer_page_sync::BUFFER_SYNC_PAGE_LEN;
 use crate::error::D3D12XError;
-use crate::parallel_work::{run_indexed_parallel, worker_count};
-use crate::uma_readable_run::probe_page_store_range;
 
 fn filter_unreadable<T>(err: GuestMemError, unreadable_value: T) -> Result<T, D3D12XError> {
     match err {
@@ -103,169 +101,6 @@ pub(crate) fn probe_live_uma_region(
     Ok(Some(LiveUmaSource::HostProcess))
 }
 
-struct LiveUmaReadabilityMap {
-    page_store_map: Option<ReadableVmaMap>,
-    host_vma_map: Option<ReadableVmaMap>,
-}
-
-impl LiveUmaReadabilityMap {
-    fn snapshot(page_store: Option<&dyn PhysicalPageStore>) -> Result<Self, D3D12XError> {
-        let page_store_map = match page_store {
-            Some(store) => store
-                .snapshot_mapped_virtual_ranges()
-                .map_err(|err| map_page_store_read_err(0, &err))?
-                .map(ReadableVmaMap::from_intervals),
-            None => None,
-        };
-        let host_vma_map = ReadableVmaMap::snapshot_current_process();
-        Ok(Self {
-            page_store_map,
-            host_vma_map,
-        })
-    }
-}
-
-fn probe_live_uma_range(
-    addr: u64,
-    len: usize,
-    page_store: Option<&dyn PhysicalPageStore>,
-    readability: &LiveUmaReadabilityMap,
-) -> Result<bool, D3D12XError> {
-    if len == 0 {
-        return Ok(false);
-    }
-    if let Err(err) = validate_range(addr, len) {
-        return filter_unreadable(err, false);
-    }
-    let Ok(len_u64) = u64::try_from(len) else {
-        return Ok(false);
-    };
-    if let Some(ps_map) = readability.page_store_map.as_ref() {
-        if ps_map.contains_range(addr, len_u64) {
-            return Ok(true);
-        }
-        if ps_map.overlaps_range(addr, 1) {
-            return Ok(false);
-        }
-    } else if let Some(store) = page_store
-        && let Some(readable) = probe_page_store_range(store, addr, len)?
-    {
-        return Ok(readable);
-    }
-    if let Some(map) = readability.host_vma_map.as_ref() {
-        return Ok(map.contains_range(addr, len_u64));
-    }
-    probe_live_uma_endpoints(addr, len, None)
-}
-
-enum LazyHostVmaMap {
-    Unloaded,
-    Unavailable,
-    Loaded(ReadableVmaMap),
-}
-
-impl LazyHostVmaMap {
-    fn get_or_load(&mut self) -> Option<&ReadableVmaMap> {
-        if matches!(self, Self::Unloaded) {
-            *self = match ReadableVmaMap::snapshot_current_process() {
-                Some(map) => Self::Loaded(map),
-                None => Self::Unavailable,
-            };
-        }
-        match self {
-            Self::Loaded(map) => Some(map),
-            Self::Unloaded | Self::Unavailable => None,
-        }
-    }
-}
-
-fn probe_live_uma_range_without_ps_snapshot(
-    addr: u64,
-    len: usize,
-    page_store: Option<&dyn PhysicalPageStore>,
-    host_vma_map: &mut LazyHostVmaMap,
-) -> Result<bool, D3D12XError> {
-    if len == 0 {
-        return Ok(false);
-    }
-    if let Err(err) = validate_range(addr, len) {
-        return filter_unreadable(err, false);
-    }
-    let Ok(len_u64) = u64::try_from(len) else {
-        return Ok(false);
-    };
-    if let Some(store) = page_store
-        && let Some(readable) = probe_page_store_range(store, addr, len)?
-    {
-        return Ok(readable);
-    }
-    if let Some(map) = host_vma_map.get_or_load() {
-        return Ok(map.contains_range(addr, len_u64));
-    }
-    probe_live_uma_endpoints(addr, len, None)
-}
-
-pub(crate) fn probe_live_uma_endpoints(
-    addr: u64,
-    len: usize,
-    page_store: Option<&dyn PhysicalPageStore>,
-) -> Result<bool, D3D12XError> {
-    Ok(probe_live_uma_region(addr, len, page_store)?.is_some())
-}
-
-pub(crate) fn probe_live_uma_ranges<T, F>(
-    items: &[T],
-    page_store: Option<&dyn PhysicalPageStore>,
-    range_of: F,
-) -> Result<Vec<bool>, D3D12XError>
-where
-    T: Sync,
-    F: Fn(&T) -> (u64, usize) + Sync,
-{
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    let workers = worker_count().get();
-    let snapshot_threshold = workers.saturating_mul(2).max(64);
-    let total_pages: u64 = items.iter().fold(0u64, |acc, item| {
-        let (_, len) = range_of(item);
-        let pages = u64::try_from(len)
-            .unwrap_or(u64::MAX)
-            .div_ceil(BUFFER_SYNC_PAGE_SIZE);
-        acc.saturating_add(pages)
-    });
-    if items.len() <= snapshot_threshold && total_pages <= 64 {
-        let mut host_vma_map = LazyHostVmaMap::Unloaded;
-        let mut flags = Vec::with_capacity(items.len());
-        for item in items {
-            let (addr, len) = range_of(item);
-            flags.push(probe_live_uma_range_without_ps_snapshot(
-                addr,
-                len,
-                page_store,
-                &mut host_vma_map,
-            )?);
-        }
-        return Ok(flags);
-    }
-    let readability = LiveUmaReadabilityMap::snapshot(page_store)?;
-    let chunk_size = items.len().div_ceil(workers).max(1);
-    let chunks: Vec<&[T]> = items.chunks(chunk_size).collect();
-    let readable_chunks = run_indexed_parallel(&chunks, |chunk| {
-        let mut flags = Vec::with_capacity(chunk.len());
-        for item in *chunk {
-            let (addr, len) = range_of(item);
-            flags.push(probe_live_uma_range(addr, len, page_store, &readability)?);
-        }
-        Ok(flags)
-    })?;
-    let mut flags = Vec::with_capacity(items.len());
-    for chunk_flags in readable_chunks {
-        flags.extend(chunk_flags);
-    }
-    Ok(flags)
-}
-
 pub(crate) fn read_live_uma_batch(
     source: LiveUmaSource,
     addr: u64,
@@ -353,8 +188,9 @@ fn read_page_store_chunked(
     addr: u64,
     len: usize,
     allow_partial: bool,
+    probe_first: bool,
 ) -> Result<Option<Vec<u8>>, D3D12XError> {
-    if allow_partial {
+    if probe_first {
         let mut probe = [0u8; 1];
         if !store
             .read_virtual_range(addr, &mut probe)
@@ -393,20 +229,26 @@ fn read_page_store_chunked(
     Ok((!buf.is_empty()).then_some(buf))
 }
 
-pub(crate) fn read_live_uma_bytes(
+pub(crate) fn read_live_uma_bytes_from(
+    source: LiveUmaSource,
     addr: u64,
     len: usize,
     page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<Option<Vec<u8>>, D3D12XError> {
-    match probe_live_uma_region(addr, len, page_store)? {
-        None => Ok(None),
-        Some(LiveUmaSource::PageStore) => {
+    if len == 0 {
+        return Ok(None);
+    }
+    if let Err(err) = validate_range(addr, len) {
+        return filter_unreadable(err, None);
+    }
+    match source {
+        LiveUmaSource::PageStore => {
             let Some(store) = page_store else {
                 return Ok(None);
             };
-            read_page_store_chunked(store, addr, len, false)
+            read_page_store_chunked(store, addr, len, false, false)
         }
-        Some(LiveUmaSource::HostProcess) => {
+        LiveUmaSource::HostProcess => {
             // SAFETY: `try_read_slice` performs kernel-validated reading (`process_vm_readv` on Linux) on guest UMA range `[addr, addr + len)`.
             match unsafe { try_read_slice(addr, len) } {
                 Ok(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
@@ -414,6 +256,61 @@ pub(crate) fn read_live_uma_bytes(
                 Err(err) => filter_unreadable(err, None),
             }
         }
+    }
+}
+
+pub(crate) fn read_live_uma_bytes(
+    addr: u64,
+    len: usize,
+    page_store: Option<&dyn PhysicalPageStore>,
+) -> Result<Option<Vec<u8>>, D3D12XError> {
+    let Some(source) = probe_live_uma_region(addr, len, page_store)? else {
+        return Ok(None);
+    };
+    read_live_uma_bytes_from(source, addr, len, page_store)
+}
+
+pub(crate) fn read_live_uma_bounded_from_page_store(
+    store: &dyn PhysicalPageStore,
+    addr: u64,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, D3D12XError> {
+    if addr == 0 || max_len == 0 {
+        return Ok(None);
+    }
+    if let Err(err) = validate_range(addr, 1) {
+        return filter_unreadable(err, None);
+    }
+    let max_span = usize::try_from(u64::MAX - addr)
+        .map_or(max_len, |rem| max_len.min(rem))
+        .min(isize::MAX as usize);
+    if max_span == 0 {
+        return Ok(None);
+    }
+    read_page_store_chunked(store, addr, max_span, true, false)
+}
+
+pub(crate) fn read_host_uma_bounded(
+    addr: u64,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, D3D12XError> {
+    if addr == 0 || max_len == 0 {
+        return Ok(None);
+    }
+    if let Err(err) = validate_range(addr, 1) {
+        return filter_unreadable(err, None);
+    }
+    let max_span = usize::try_from(u64::MAX - addr)
+        .map_or(max_len, |rem| max_len.min(rem))
+        .min(isize::MAX as usize);
+    if max_span == 0 {
+        return Ok(None);
+    }
+    // SAFETY: `try_read_prefix` performs kernel-validated streaming reads (`process_vm_readv` on Linux) on guest UMA address `addr` without faulting on unmapped trailing pages.
+    match unsafe { try_read_prefix(addr, max_span) } {
+        Ok(bytes) if !bytes.is_empty() => Ok(Some(bytes)),
+        Ok(_) => Ok(None),
+        Err(err) => filter_unreadable(err, None),
     }
 }
 
@@ -435,7 +332,7 @@ pub(crate) fn read_live_uma_bounded(
         return Ok(None);
     }
     if let Some(store) = page_store
-        && let Some(bytes) = read_page_store_chunked(store, addr, max_span, true)?
+        && let Some(bytes) = read_page_store_chunked(store, addr, max_span, true, true)?
     {
         return Ok(Some(bytes));
     }

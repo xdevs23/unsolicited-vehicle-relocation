@@ -31,7 +31,10 @@ use crate::state::{
 
 const D3D12_MAX_ROOT_CBV_BYTES: u64 = 4096 * 16;
 
-fn buffer_image_copy_bytes(tables: &ObjectTables, copy: &RecordedBufferImageCopy) -> Option<u64> {
+pub(crate) fn buffer_image_copy_bytes(
+    tables: &ObjectTables,
+    copy: &RecordedBufferImageCopy,
+) -> Option<u64> {
     let format = tables.resources.get(&copy.image_resource)?.desc.format;
     if format == 0 {
         return None;
@@ -238,8 +241,11 @@ impl FlushCollector<'_> {
         Ok(())
     }
 
-    fn build_candidates(self) -> Result<Vec<BufferFlushCandidate>, D3D12XError> {
-        build_flush_candidates(self.tables, self.dev_handle, self.pending)
+    fn build_candidates(
+        self,
+        map_version: Option<u64>,
+    ) -> Result<Vec<BufferFlushCandidate>, D3D12XError> {
+        build_flush_candidates(self.tables, self.dev_handle, self.pending, map_version)
     }
 
     fn push_indirect_op(
@@ -414,6 +420,7 @@ pub(crate) fn snapshot_source_flushes(
     live_guest_mem: bool,
     pooled_raw_uma: &PooledRawUmaBindings,
     desc_cache: &mut DescriptorTableCache,
+    map_version: Option<u64>,
 ) -> Result<SourceFlushSnapshot, D3D12XError> {
     let mut collector = FlushCollector {
         tables,
@@ -439,7 +446,7 @@ pub(crate) fn snapshot_source_flushes(
         .get(&dev_handle)
         .map(|dev| Arc::clone(&dev.uma_dirty_tracker));
     Ok(SourceFlushSnapshot {
-        candidates: collector.build_candidates()?,
+        candidates: collector.build_candidates(map_version)?,
         dirty_tracker,
     })
 }

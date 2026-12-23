@@ -12,6 +12,7 @@ pub(crate) use crate::arena_region::{
     release_reservation_or_log,
 };
 use crate::error::XmemError;
+use crate::mapped_intervals::MappedIntervalMap;
 use crate::slab::{PageIoTarget, PhysicalSlabPool};
 use crate::sys::{VaBacking, VaReservation, map_anonymous_fixed};
 use crate::write_log::{ExternalWriteLog, MappedPfnIndex};
@@ -22,10 +23,12 @@ pub struct XMemArena {
     pub(crate) heap_allocs: BTreeMap<u64, HeapAllocation>,
     pub(crate) placeholders: BTreeMap<u64, PlaceholderRegion>,
     pub(crate) mapped_pfn_index: MappedPfnIndex,
+    pub(crate) mapped_intervals: MappedIntervalMap,
     pub(crate) external_write_log: ExternalWriteLog,
     pub(crate) reserved_virtual_bytes: u64,
     pub(crate) committed_virtual_bytes: u64,
     pub(crate) active_mappings: u64,
+    pub(crate) same_pfn_skipped_pages: u64,
 }
 
 impl XMemArena {
@@ -37,10 +40,12 @@ impl XMemArena {
             heap_allocs: BTreeMap::new(),
             placeholders: BTreeMap::new(),
             mapped_pfn_index: MappedPfnIndex::new(),
+            mapped_intervals: MappedIntervalMap::new(),
             external_write_log: ExternalWriteLog::new(),
             reserved_virtual_bytes: 0,
             committed_virtual_bytes: 0,
             active_mappings: 0,
+            same_pfn_skipped_pages: 0,
         }
     }
 
@@ -129,6 +134,7 @@ impl XMemArena {
             pages,
         };
         let inserted_base = slot.insert(region).base();
+        self.mapped_intervals.insert_reserved(base, end);
         self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_add(usable_size);
         Ok(inserted_base)
     }
@@ -191,6 +197,8 @@ impl XMemArena {
                         reset: false,
                     };
                 }
+                self.mapped_intervals
+                    .refresh_region_pages(region, idx, run_end);
                 self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_add(run_len);
             } else {
                 protect_non_reserved_range(
@@ -202,6 +210,8 @@ impl XMemArena {
                     raw_protect,
                     linux_prot,
                 )?;
+                self.mapped_intervals
+                    .refresh_region_pages(region, idx, run_end);
             }
             idx = run_end;
         }
@@ -245,6 +255,8 @@ impl XMemArena {
             raw_protect,
             linux_prot,
         )?;
+        self.mapped_intervals
+            .refresh_region_pages(region, start_idx, end_idx);
         Ok(previous)
     }
 
@@ -289,6 +301,9 @@ impl XMemArena {
                 size: expected_size,
             })?;
         let step = region.step_bytes;
+        self.mapped_intervals.remove(region.base(), region.end());
+        self.mapped_intervals
+            .remove_reserved(region.base(), region.end());
         self.external_write_log.begin_batch();
         for (idx, &page) in region.pages.iter().enumerate() {
             match page {
@@ -334,6 +349,8 @@ impl XMemArena {
             .get_mut(idx)
             .ok_or(XmemError::InvalidAddress { address: base })?;
         *slot = next;
+        self.mapped_intervals
+            .refresh_region_pages(region, idx, idx + 1);
         self.update_mapped_pfn_index(page_va, step, previous, next);
         match previous {
             PageState::Reserved => {}
@@ -369,6 +386,9 @@ impl XMemArena {
         let base = region.base();
         let usable_size = region.reservation.usable_size;
         let step = region.step_bytes;
+        self.mapped_intervals.insert_reserved(base, region.end());
+        self.mapped_intervals
+            .refresh_region_pages(&region, 0, region.pages.len());
         self.external_write_log.begin_batch();
         for (idx, &page) in region.pages.iter().enumerate() {
             match page {
@@ -422,6 +442,7 @@ impl XMemArena {
             });
         }
         self.mapped_pfn_index.clear();
+        self.mapped_intervals.clear();
         self.reserved_virtual_bytes = 0;
         self.committed_virtual_bytes = 0;
         self.active_mappings = 0;

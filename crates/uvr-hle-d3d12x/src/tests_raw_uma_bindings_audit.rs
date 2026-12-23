@@ -14,7 +14,6 @@ use uvr_runtime_core::{ApiStatus, ComDispatcher, PhysicalPageStore, PhysicalPage
 use super::{
     BoundRawUmaSlices, PooledRawUmaBindings, ROOT_VIEW_WINDOW_BYTES, TILE_BYTES, buffer_handle,
 };
-use crate::abi::{D3D12_RESOURCE_DIMENSION_BUFFER, D3D12ResourceDesc, DxgiSampleDesc};
 use crate::buffer_page_sync::BUFFER_SYNC_PAGE_LEN;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::fast_views::FastTableViews;
@@ -23,9 +22,6 @@ use crate::queue_page_mappings::{D3D12PageMappingBatchRaw, D3D12PageMappingRange
 use crate::raw_uma_heap_buffers::{
     RawUmaHeapBufferPool, RawUmaHeapSpan, RawUmaHeapSpanCommit, commit_raw_uma_heap_spans_on_tables,
 };
-use crate::srv_decode::{
-    D3D12_SRV_DIMENSION_BUFFER, D3D12PlacementUavDescRaw, D3D12UnorderedAccessViewDescRaw,
-};
 use crate::state::{DeviceState, ObjectTables};
 use crate::tests::mock_gfx::MockGpuState;
 use crate::tests::render_present_tests::ok_slot;
@@ -33,50 +29,10 @@ use crate::tests::{make_proxy, ptr_u64};
 #[cfg(target_os = "linux")]
 use crate::tests_guarded_pages::GuardedPages;
 use crate::tests_page_mappings::MockPageStore;
-use crate::tests_raw_uma_bound_fixture::PageAlignedGuestBuffer;
+use crate::tests_raw_uma_bound_fixture::{PageAlignedGuestBuffer, write_placed_buffer_uav_live};
 use crate::tests_raw_uma_heap_buffers::{make_dispatch_op, make_resource_heap};
 use crate::tests_resource_heap_sync::write_cbv_live;
 use crate::tests_srv_views::{DrawHarness, create_live_cbv_heap, ok_live};
-
-fn write_placed_buffer_uav_live(h: &DrawHarness, gpu_va: u64, byte_size: u64, dest_cpu: u64) {
-    let res_desc = D3D12ResourceDesc {
-        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        width: byte_size,
-        height: 1,
-        depth_or_array_size: 1,
-        mip_levels: 1,
-        sample_desc: DxgiSampleDesc {
-            count: 1,
-            quality: 0,
-        },
-        layout: 1,
-        ..D3D12ResourceDesc::default()
-    };
-    let uav_desc = D3D12PlacementUavDescRaw {
-        gpu_va,
-        uav: D3D12UnorderedAccessViewDescRaw {
-            format: 0,
-            view_dimension: D3D12_SRV_DIMENSION_BUFFER,
-            payload_u64: 0,
-            payload_w2: u32::try_from(byte_size / 4).unwrap_or(1),
-            payload_w3: 4,
-            payload_w4: 0,
-            payload_w5: 0,
-            payload_w6: 0,
-            pad0: 0,
-        },
-    };
-    ok_live(
-        &h.module,
-        h.dev,
-        71,
-        &[
-            ptr_u64(&raw const res_desc),
-            ptr_u64(&raw const uav_desc),
-            dest_cpu,
-        ],
-    );
-}
 
 fn descriptor_buffer_bindings(snap: &MockGpuState) -> Vec<(u32, BufferHandle, u64, u64)> {
     let Some(writes) = snap.submitted_ops.iter().rev().find_map(|op| match op {
@@ -138,7 +94,7 @@ fn cpu_rewrite_of_identical_bytes_over_raw_root_and_table_uav_reuploads() {
     assert!(memory.write_at(0, &init));
     let table_uav_va = memory.va();
     let root_uav_va = memory.va() + 4 * 4096;
-    write_placed_buffer_uav_live(&h, table_uav_va, 4096, slots_cpu);
+    write_placed_buffer_uav_live(&h.module, h.dev, table_uav_va, 4096, slots_cpu);
 
     ok_slot(
         &h.module,
@@ -402,6 +358,7 @@ fn bindless_submit_skips_bound_only_spans_and_unmap_destroys_bound_only_spans() 
         true,
         &PooledRawUmaBindings::default(),
         &mut cache,
+        None,
     )
     .unwrap_or_else(|err| panic!("snapshot_source_flushes failed: {err:?}"));
     let flushed_bufs: Vec<BufferHandle> = snap.candidates.iter().map(|c| c.gpu_buffer).collect();

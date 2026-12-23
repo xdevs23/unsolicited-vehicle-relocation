@@ -14,6 +14,8 @@ mod buffer_page_sync;
 #[forbid(unsafe_code)]
 mod buffer_stride_table;
 #[forbid(unsafe_code)]
+mod buffer_sync_state;
+#[forbid(unsafe_code)]
 mod cmdlist_apply_ops;
 mod cmdlist_bind;
 mod cmdlist_bundle;
@@ -107,6 +109,8 @@ mod queue_submit;
 mod queue_submit_diag;
 #[forbid(unsafe_code)]
 mod queue_submit_prepare;
+#[forbid(unsafe_code)]
+mod queue_submit_stages;
 mod queue_write_value;
 #[forbid(unsafe_code)]
 mod raw_uma_bindings;
@@ -157,6 +161,8 @@ mod state_inner;
 mod state_ops;
 #[forbid(unsafe_code)]
 mod state_services;
+#[forbid(unsafe_code)]
+mod submit_profile;
 #[forbid(unsafe_code)]
 mod tables_actor;
 #[forbid(unsafe_code)]
@@ -214,6 +220,9 @@ mod tests_image_upgrade_hardening;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_inline_samplers;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_live_uma_fixture;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_om_state;
@@ -315,6 +324,8 @@ mod uma_mirror;
 #[forbid(unsafe_code)]
 mod uma_raw_pack;
 mod uma_read;
+#[forbid(unsafe_code)]
+mod uma_readability;
 #[forbid(unsafe_code)]
 mod uma_readable_run;
 #[forbid(unsafe_code)]

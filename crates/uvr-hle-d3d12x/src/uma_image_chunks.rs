@@ -3,12 +3,14 @@
 use std::sync::Arc;
 
 use uvr_gfx_core::{GpuCapabilities, MemoryPropertyFlags, QueueRole};
+use uvr_runtime_core::SubmitStage;
 
 use crate::error::D3D12XError;
 use crate::state::D3D12XInner;
 use crate::uma_image_layout::{PreparedImageLayout, prepare_image_layouts};
 use crate::uma_image_sync::UmaImageCandidate;
 use crate::uma_mirror::UmaStagingSnapshot;
+use crate::uma_readability::LiveUmaReadabilityMap;
 use crate::uma_upload_pipeline::{
     ChunkUploadRequest, PreparedImageChunk, UmaImagePreuploadResult, run_pipelined_chunk_uploads,
 };
@@ -86,15 +88,17 @@ pub(crate) fn preupload_overflow_uma_image_chunks(
     dev_handle: u64,
     role: QueueRole,
     snapshot: &mut UmaStagingSnapshot,
+    readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<UmaImagePreuploadResult, D3D12XError> {
     if snapshot.image_candidates.len() <= 1 {
         return Ok(UmaImagePreuploadResult::default());
     }
-    let page_store_arc = inner.physical_page_store();
     let layout_calc_arc = inner.services.surface_layout_calculator();
     let layout_calc = layout_calc_arc.as_deref();
     let budget = uma_image_chunk_budget_bytes(snapshot.gpu_device.capabilities());
-    let layouts = prepare_image_layouts(&snapshot.image_candidates, layout_calc)?;
+    let layouts = readability.profile().time(SubmitStage::ReadHash, || {
+        prepare_image_layouts(&snapshot.image_candidates, layout_calc)
+    })?;
     let total_est: u64 = layouts.iter().fold(0u64, |acc, layout| {
         acc.saturating_add(layout.estimated_bytes)
     });
@@ -113,7 +117,7 @@ pub(crate) fn preupload_overflow_uma_image_chunks(
             fallback_role: role,
             budget,
             layout_calc,
-            page_store: page_store_arc.as_deref(),
+            readability,
         },
         &chunks,
     )

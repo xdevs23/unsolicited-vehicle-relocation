@@ -17,6 +17,7 @@ use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::{make_proxy, ptr_u64};
+use crate::tests_live_uma_fixture::with_readability;
 
 pub(super) fn assert_direct_ring_buffer_page_digest_count(ring_mem: &GuestBuffer) {
     let backend = MockGraphicsBackend {
@@ -97,12 +98,12 @@ pub(super) fn assert_direct_ring_buffer_page_digest_count(ring_mem: &GuestBuffer
             .unwrap_or_default();
         let mut cache = DescriptorTableCache::new(&dt.tables, dev.handle);
         let pooled = PooledRawUmaBindings::default();
-        let Ok(snap) =
-            snapshot_source_flushes(&dt.tables, dev.handle, &ops, true, &pooled, &mut cache)
-        else {
+        let Ok(snap) = snapshot_source_flushes(
+            &dt.tables, dev.handle, &ops, true, &pooled, &mut cache, None,
+        ) else {
             panic!("snapshot_source_flushes failed");
         };
-        let Ok(resolved) = resolve_source_flushes(&snap, None) else {
+        let Ok(resolved) = with_readability(None, |map| resolve_source_flushes(&snap, map)) else {
             panic!("resolve_source_flushes failed");
         };
         commit_uma_buffer_digests(&mut dt.tables, dev.handle, &resolved.digest_commits);

@@ -16,6 +16,29 @@ pub enum UmaUploadSource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubmitStage {
+    Materialize,
+    ReadabilitySnapshot,
+    DirtyPlan,
+    Probe,
+    ReadHash,
+    Upload,
+    Translate,
+    GpuSubmit,
+    Commit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UmaSyncCounter {
+    XmemSnapshots,
+    ProcMapsSnapshots,
+    DirtyLogEvictions,
+    RemapSamePfnSkippedPages,
+    HeapSpanBytesNoDigest,
+    HeapSpanBytesContentChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DxMetricKind {
     Present,
     Submit,
@@ -33,6 +56,8 @@ pub enum DxMetricKind {
     UmaUpload,
     UmaUploadBytes,
     UmaSourceBytes(UmaUploadSource),
+    SubmitStageMicros(SubmitStage),
+    UmaSync(UmaSyncCounter),
     DirtyLogOverflow,
     PageDirtyTrackerActive,
     ShaderCompiled,

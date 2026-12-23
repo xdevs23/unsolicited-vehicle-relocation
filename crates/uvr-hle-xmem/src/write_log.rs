@@ -6,7 +6,7 @@ use crate::arena::{PageState, XMemArena};
 
 const EXTERNAL_WRITE_LOG_CAPACITY: usize = 65_536;
 
-fn coalesce_va_ranges(ranges: &mut Vec<(u64, u64)>) {
+pub(crate) fn coalesce_va_ranges(ranges: &mut Vec<(u64, u64)>) {
     ranges.retain(|&(start, end)| end > start);
     if ranges.len() <= 1 {
         return;

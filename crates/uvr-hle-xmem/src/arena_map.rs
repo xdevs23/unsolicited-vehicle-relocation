@@ -15,6 +15,7 @@ struct ValidatedPhysicalEntries {
     region_steps: BTreeMap<u64, u64>,
 }
 
+#[derive(Clone, Copy)]
 struct ResolvedPhysicalSlot {
     va: u64,
     base: u64,
@@ -39,6 +40,12 @@ struct SavedSubdivision {
     base: u64,
     step_bytes: u64,
     pages: Vec<PageState>,
+}
+
+#[derive(Default)]
+pub(crate) struct ScatterOutcome {
+    pub(crate) remapped_ranges: Vec<(u64, u64)>,
+    pub(crate) same_pfn_skipped_pages: u64,
 }
 
 struct PreparedPhysicalSlots {
@@ -288,12 +295,12 @@ impl XMemArena {
         va: u64,
         page_count: usize,
         pfns: Option<&[u64]>,
-    ) -> Result<(), XmemError> {
+    ) -> Result<ScatterOutcome, XmemError> {
         if page_count == 0 {
             if va == 0 || self.region_base_containing(va).is_none() {
                 return Err(XmemError::InvalidAddress { address: va });
             }
-            return Ok(());
+            return Ok(ScatterOutcome::default());
         }
         if let Some(pfn_slice) = pfns
             && pfn_slice.len() != page_count
@@ -351,11 +358,69 @@ impl XMemArena {
         self.map_physical_pages_scatter(&vas, pfns)
     }
 
+    fn apply_single_slot(
+        &mut self,
+        slot: ResolvedPhysicalSlot,
+        target_pfn: Option<u64>,
+        previous: PageState,
+    ) -> Result<Option<AppliedPhysicalSlot>, XmemError> {
+        let prev_linux_prot = previous.linux_prot();
+        if let Some(target_pfn) = target_pfn {
+            let requested = PageState::MappedPhysical {
+                pfn: target_pfn,
+                protect: slot.protect,
+                raw_protect: slot.raw_protect,
+            };
+            if previous == requested {
+                return Ok(None);
+            }
+            let backing = self.slabs.acquire_mapping(target_pfn)?;
+            let linux_prot = memory_protect_to_linux_prot(slot.protect, slot.raw_protect);
+            let map_res = if linux_prot != PROT_NONE {
+                map_shared_fixed(slot.va, slot.step, linux_prot, backing.fd, backing.offset)
+            } else if prev_linux_prot != PROT_NONE {
+                map_anonymous_fixed(slot.va, slot.step, PROT_NONE)
+            } else {
+                Ok(())
+            };
+            if let Err(err) = map_res {
+                self.slabs.release_mapping(target_pfn);
+                return Err(err);
+            }
+            return Ok(Some(AppliedPhysicalSlot {
+                va: slot.va,
+                base: slot.base,
+                page_idx: slot.page_idx,
+                step: slot.step,
+                protect: slot.protect,
+                raw_protect: slot.raw_protect,
+                previous,
+                new_pfn: Some(target_pfn),
+            }));
+        }
+        if previous == PageState::Reserved {
+            return Ok(None);
+        }
+        if prev_linux_prot != PROT_NONE {
+            map_anonymous_fixed(slot.va, slot.step, PROT_NONE)?;
+        }
+        Ok(Some(AppliedPhysicalSlot {
+            va: slot.va,
+            base: slot.base,
+            page_idx: slot.page_idx,
+            step: slot.step,
+            protect: slot.protect,
+            raw_protect: slot.raw_protect,
+            previous,
+            new_pfn: None,
+        }))
+    }
+
     pub fn map_physical_pages_scatter(
         &mut self,
         vas: &[u64],
         pfns: Option<&[u64]>,
-    ) -> Result<(), XmemError> {
+    ) -> Result<ScatterOutcome, XmemError> {
         if let Some(pfn_slice) = pfns
             && pfn_slice.len() != vas.len()
         {
@@ -371,6 +436,7 @@ impl XMemArena {
             return Err(XmemError::AllocationCapacity(err));
         }
 
+        let mut same_pfn_skipped_pages = 0u64;
         for (slot_idx, slot) in slots.into_iter().enumerate() {
             let Some(previous) = self
                 .regions
@@ -381,67 +447,35 @@ impl XMemArena {
                 self.restore_subdivisions(previous_subdivisions);
                 return Err(XmemError::InvalidAddress { address: slot.va });
             };
-            let prev_linux_prot = previous.linux_prot();
-            if let Some(target_pfn) =
-                pfns.and_then(|slice| (slice[slot_idx] != 0).then_some(slice[slot_idx]))
-            {
-                let backing = match self.slabs.acquire_mapping(target_pfn) {
-                    Ok(backing) => backing,
-                    Err(err) => {
-                        self.rollback_physical_slots(applied);
-                        self.restore_subdivisions(previous_subdivisions);
-                        return Err(err);
-                    }
-                };
-                let linux_prot = memory_protect_to_linux_prot(slot.protect, slot.raw_protect);
-                let map_res = if linux_prot != PROT_NONE {
-                    map_shared_fixed(slot.va, slot.step, linux_prot, backing.fd, backing.offset)
-                } else if prev_linux_prot != PROT_NONE {
-                    map_anonymous_fixed(slot.va, slot.step, PROT_NONE)
-                } else {
-                    Ok(())
-                };
-                if let Err(err) = map_res {
-                    self.slabs.release_mapping(target_pfn);
+            let target_pfn =
+                pfns.and_then(|slice| (slice[slot_idx] != 0).then_some(slice[slot_idx]));
+            match self.apply_single_slot(slot, target_pfn, previous) {
+                Ok(Some(entry)) => applied.push(entry),
+                Ok(None) if target_pfn.is_some() => same_pfn_skipped_pages += 1,
+                Ok(None) => {}
+                Err(err) => {
                     self.rollback_physical_slots(applied);
                     self.restore_subdivisions(previous_subdivisions);
                     return Err(err);
                 }
-                applied.push(AppliedPhysicalSlot {
-                    va: slot.va,
-                    base: slot.base,
-                    page_idx: slot.page_idx,
-                    step: slot.step,
-                    protect: slot.protect,
-                    raw_protect: slot.raw_protect,
-                    previous,
-                    new_pfn: Some(target_pfn),
-                });
-            } else {
-                if prev_linux_prot != PROT_NONE
-                    && let Err(err) = map_anonymous_fixed(slot.va, slot.step, PROT_NONE)
-                {
-                    self.rollback_physical_slots(applied);
-                    self.restore_subdivisions(previous_subdivisions);
-                    return Err(err);
-                }
-                applied.push(AppliedPhysicalSlot {
-                    va: slot.va,
-                    base: slot.base,
-                    page_idx: slot.page_idx,
-                    step: slot.step,
-                    protect: slot.protect,
-                    raw_protect: slot.raw_protect,
-                    previous,
-                    new_pfn: None,
-                });
             }
         }
 
-        self.with_write_log_batch(|arena| arena.commit_applied_slots(applied))
+        let remapped_ranges =
+            self.with_write_log_batch(|arena| arena.commit_applied_slots(applied))?;
+        self.same_pfn_skipped_pages = self
+            .same_pfn_skipped_pages
+            .saturating_add(same_pfn_skipped_pages);
+        Ok(ScatterOutcome {
+            remapped_ranges,
+            same_pfn_skipped_pages,
+        })
     }
 
-    fn commit_applied_slots(&mut self, applied: Vec<AppliedPhysicalSlot>) -> Result<(), XmemError> {
+    fn commit_applied_slots(
+        &mut self,
+        applied: Vec<AppliedPhysicalSlot>,
+    ) -> Result<Vec<(u64, u64)>, XmemError> {
         let mut remapped_ranges = Vec::with_capacity(applied.len());
         for slot in applied {
             let next = match slot.new_pfn {
@@ -458,6 +492,6 @@ impl XMemArena {
             self.replace_page_state(slot.base, slot.page_idx, slot.step, slot.previous, next)?;
         }
         self.record_virtual_write_ranges(&remapped_ranges);
-        Ok(())
+        Ok(remapped_ranges)
     }
 }

@@ -64,14 +64,24 @@ pub(super) fn build_flush_candidates(
     tables: &ObjectTables,
     dev_handle: u64,
     pending: Vec<PendingBufferSync>,
+    map_version: Option<u64>,
 ) -> Result<Vec<BufferFlushCandidate>, D3D12XError> {
     let mut candidates = Vec::with_capacity(pending.len());
-    let dev_sync = tables.devices.get(&dev_handle).map(|dev| &dev.buffer_sync);
+    let dev = tables.devices.get(&dev_handle);
+    let dev_sync = dev.map(|d| &d.buffer_sync);
+    let global_va_write_epoch = dev.map_or(0, |d| d.global_va_write_epoch);
     for mut item in pending {
         coalesce_page_ranges(&mut item.upload_pages);
         coalesce_page_ranges(&mut item.baseline_pages);
-        let baseline_only = subtract_page_ranges(&item.baseline_pages, &item.upload_pages);
         let sync = dev_sync.and_then(|map| map.get(&item.target.gpu_buffer));
+        if let (PendingSyncSource::RawUmaSpan(_), Some(sync)) = (&item.target.source, sync) {
+            let holes = sync.unreadable.confirmed_at(map_version);
+            if !holes.is_empty() {
+                item.upload_pages = subtract_page_ranges(&item.upload_pages, holes);
+                item.baseline_pages = subtract_page_ranges(&item.baseline_pages, holes);
+            }
+        }
+        let baseline_only = subtract_page_ranges(&item.baseline_pages, &item.upload_pages);
         let mut runs = Vec::with_capacity(item.upload_pages.len() + baseline_only.len());
         for ((start_page, end_page), upload) in item
             .upload_pages
@@ -111,6 +121,7 @@ pub(super) fn build_flush_candidates(
                 },
                 dirty_generation: sync.map_or(0, |s| s.dirty_generation),
                 remap_seq: sync.map_or(0, |s| s.remap_seq),
+                global_va_write_epoch,
                 prev_digests: sync.map(|s| Arc::clone(&s.page_digests)),
                 armed_runs: sync.map(|s| Arc::clone(&s.armed_runs)),
                 runs,

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
+
 #[derive(Debug, Clone, Default)]
 pub struct ReadableVmaMap {
-    ranges: Vec<(u64, u64)>,
+    ranges: Arc<[(u64, u64)]>,
 }
 
 impl ReadableVmaMap {
@@ -38,7 +40,7 @@ impl ReadableVmaMap {
     }
 
     #[must_use]
-    pub fn from_intervals(mut ranges: Vec<(u64, u64)>) -> Self {
+    fn from_intervals(mut ranges: Vec<(u64, u64)>) -> Self {
         ranges.retain(|&(start, end)| end > start);
         ranges.sort_unstable();
         let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
@@ -51,7 +53,15 @@ impl ReadableVmaMap {
                 merged.push((start, end));
             }
         }
-        Self { ranges: merged }
+        Self {
+            ranges: merged.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn from_coalesced(ranges: Arc<[(u64, u64)]>) -> Self {
+        debug_assert!(ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+        Self { ranges }
     }
 
     #[cfg(target_os = "linux")]
@@ -85,18 +95,6 @@ impl ReadableVmaMap {
     }
 
     #[must_use]
-    pub fn overlaps_range(&self, start: u64, len: u64) -> bool {
-        if len == 0 {
-            return false;
-        }
-        let Some(end) = start.checked_add(len) else {
-            return false;
-        };
-        let idx = self.ranges.partition_point(|&(s, _)| s < end);
-        idx > 0 && self.ranges[idx - 1].1 > start
-    }
-
-    #[must_use]
     pub fn readable_subranges(&self, start: u64, len: u64) -> Vec<(u64, u64)> {
         if len == 0 {
             return Vec::new();
@@ -122,6 +120,8 @@ impl ReadableVmaMap {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::ReadableVmaMap;
 
     #[test]
@@ -143,22 +143,8 @@ mod tests {
     }
 
     #[test]
-    fn overlaps_range_detects_partial_full_and_disjoint_intervals() {
-        let empty = ReadableVmaMap::from_intervals(Vec::new());
-        assert!(!empty.overlaps_range(0x1000, 0x1000));
-
-        let map = ReadableVmaMap::from_intervals(vec![(0x1000, 0x3000), (0x5000, 0x8000)]);
-        assert!(!map.overlaps_range(0x1000, 0));
-        assert!(!map.overlaps_range(u64::MAX, 1));
-        assert!(!map.overlaps_range(0x0, 0x1000));
-        assert!(map.overlaps_range(0x0800, 0x1000));
-        assert!(map.overlaps_range(0x1000, 0x2000));
-        assert!(map.overlaps_range(0x1500, 0x0500));
-        assert!(map.overlaps_range(0x2800, 0x1000));
-        assert!(!map.overlaps_range(0x3000, 0x2000));
-        assert!(map.overlaps_range(0x3000, 0x2001));
-        assert!(map.overlaps_range(0x0, 0x1_0000));
-        assert!(!map.overlaps_range(0x8000, 0x1000));
+    fn readable_subranges_clip_intervals_to_the_queried_range() {
+        let map = ReadableVmaMap::from_coalesced(Arc::from([(0x1000, 0x3000), (0x5000, 0x8000)]));
         assert_eq!(
             map.readable_subranges(0x0, 0xA000),
             vec![(0x1000, 0x3000), (0x5000, 0x8000)]
@@ -167,6 +153,10 @@ mod tests {
             map.readable_subranges(0x2000, 0x4000),
             vec![(0x2000, 0x3000), (0x5000, 0x6000)]
         );
+        assert_eq!(map.readable_subranges(0x3000, 0x2000), Vec::new());
+        assert_eq!(map.readable_subranges(0x8000, 0x1000), Vec::new());
+        assert_eq!(map.readable_subranges(0x1000, 0), Vec::new());
+        assert_eq!(map.readable_subranges(u64::MAX, 1), Vec::new());
     }
 
     #[test]

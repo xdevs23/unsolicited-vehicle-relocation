@@ -4,7 +4,9 @@ use uvr_runtime_core::{PageMappingBatch, PageMappingRange};
 
 use crate::abi::PageGranule;
 use crate::arena::{PageState, XMemArena};
+use crate::arena_map::ScatterOutcome;
 use crate::error::XmemError;
+use crate::write_log::coalesce_va_ranges;
 
 const PAGE_64K_BYTES: u64 = PageGranule::Size64KiB.bytes();
 
@@ -78,7 +80,7 @@ impl XMemArena {
         pool_va: u64,
         pool_page_count: u32,
         batches: &[PageMappingBatch<'_>],
-    ) -> Result<(), XmemError> {
+    ) -> Result<ScatterOutcome, XmemError> {
         self.with_write_log_batch(|arena| {
             arena.apply_page_mapping_batches(pool_va, pool_page_count, batches)
         })
@@ -89,7 +91,8 @@ impl XMemArena {
         pool_va: u64,
         pool_page_count: u32,
         batches: &[PageMappingBatch<'_>],
-    ) -> Result<(), XmemError> {
+    ) -> Result<ScatterOutcome, XmemError> {
+        let mut outcome = ScatterOutcome::default();
         for batch in batches {
             if batch.destination_va == 0 || !batch.destination_va.is_multiple_of(PAGE_64K_BYTES) {
                 return Err(XmemError::InvalidArgument);
@@ -163,9 +166,12 @@ impl XMemArena {
             }
 
             if !vas.is_empty() {
-                self.map_physical_pages_scatter(&vas, Some(&pfns))?;
+                let scattered = self.map_physical_pages_scatter(&vas, Some(&pfns))?;
+                outcome.remapped_ranges.extend(scattered.remapped_ranges);
+                outcome.same_pfn_skipped_pages += scattered.same_pfn_skipped_pages;
             }
         }
-        Ok(())
+        coalesce_va_ranges(&mut outcome.remapped_ranges);
+        Ok(outcome)
     }
 }

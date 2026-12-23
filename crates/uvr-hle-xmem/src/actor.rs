@@ -4,6 +4,7 @@
 mod cmd;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_actor::{Actor, ActorHandle, ConsistentCell, Flow, Intake, ReplySender, spawn};
 use uvr_runtime_core::{CarrierHost, PageMappingBatch};
@@ -18,12 +19,24 @@ use crate::phys_read_plan::plan_virtual_read;
 
 struct XMemArenaActor {
     arena: XMemArena,
+    same_pfn_skipped_pages: Arc<AtomicU64>,
 }
 
 impl XMemArenaActor {
-    fn new() -> Self {
+    const fn new(same_pfn_skipped_pages: Arc<AtomicU64>) -> Self {
         Self {
             arena: XMemArena::new(),
+            same_pfn_skipped_pages,
+        }
+    }
+
+    fn flush_same_pfn_skips(&mut self) {
+        let skipped = std::mem::take(&mut self.arena.same_pfn_skipped_pages);
+        if skipped > 0 {
+            let earlier = self
+                .same_pfn_skipped_pages
+                .fetch_add(skipped, Ordering::Relaxed);
+            debug_assert!(earlier <= u64::MAX - skipped);
         }
     }
 
@@ -149,12 +162,17 @@ impl XMemArenaActor {
                 page_count,
                 pfns,
                 reply,
-            } => reply.send(
-                self.arena
-                    .map_physical_pages(va, page_count, pfns.as_deref()),
-            ),
+            } => {
+                let mapped = self
+                    .arena
+                    .map_physical_pages(va, page_count, pfns.as_deref());
+                self.flush_same_pfn_skips();
+                reply.send(mapped.map(|_| ()));
+            }
             XMemPhysicalCommand::MapPhysicalPagesScatter { vas, pfns, reply } => {
-                reply.send(self.arena.map_physical_pages_scatter(&vas, pfns.as_deref()));
+                let mapped = self.arena.map_physical_pages_scatter(&vas, pfns.as_deref());
+                self.flush_same_pfn_skips();
+                reply.send(mapped.map(|_| ()));
             }
             XMemPhysicalCommand::CopyPageMappings {
                 pool_va,
@@ -169,10 +187,11 @@ impl XMemArenaActor {
                         ranges: &batch.ranges,
                     })
                     .collect();
-                reply.send(
-                    self.arena
-                        .copy_page_mappings(pool_va, pool_page_count, &borrowed),
-                );
+                let copied = self
+                    .arena
+                    .copy_page_mappings(pool_va, pool_page_count, &borrowed);
+                self.flush_same_pfn_skips();
+                reply.send(copied.map(|outcome| outcome.remapped_ranges));
             }
             XMemPhysicalCommand::RecordPhysicalPageWrites {
                 pfns,
@@ -241,27 +260,37 @@ impl Actor for XMemArenaActor {
     }
 }
 
-fn spawn_xmem_actor() -> Result<ActorHandle<XMemCommand>, XmemError> {
-    spawn("uvr-xmem", Intake::unbounded(), XMemArenaActor::new())
-        .map_err(|source| XmemError::ActorSpawnFailed { source })
+fn spawn_xmem_actor(
+    same_pfn_skipped_pages: &Arc<AtomicU64>,
+) -> Result<ActorHandle<XMemCommand>, XmemError> {
+    spawn(
+        "uvr-xmem",
+        Intake::unbounded(),
+        XMemArenaActor::new(Arc::clone(same_pfn_skipped_pages)),
+    )
+    .map_err(|source| XmemError::ActorSpawnFailed { source })
 }
 
 pub(crate) struct XMemArenaInner {
     actor: ConsistentCell<Option<ActorHandle<XMemCommand>>>,
     carrier_host: ConsistentCell<Option<Arc<dyn CarrierHost>>>,
+    same_pfn_skipped_pages: Arc<AtomicU64>,
 }
 
 impl XMemArenaInner {
     pub(crate) fn try_new() -> Result<Self, XmemError> {
-        let actor = spawn_xmem_actor()?;
+        let same_pfn_skipped_pages = Arc::default();
+        let actor = spawn_xmem_actor(&same_pfn_skipped_pages)?;
         Ok(Self {
             actor: ConsistentCell::new(Some(actor)),
             carrier_host: ConsistentCell::new(None),
+            same_pfn_skipped_pages,
         })
     }
 
     pub(crate) fn new() -> Self {
-        let actor = match spawn_xmem_actor() {
+        let same_pfn_skipped_pages = Arc::default();
+        let actor = match spawn_xmem_actor(&same_pfn_skipped_pages) {
             Ok(handle) => Some(handle),
             Err(err) => {
                 eprintln!("uvr-hle-xmem: {err}");
@@ -271,6 +300,7 @@ impl XMemArenaInner {
         Self {
             actor: ConsistentCell::new(actor),
             carrier_host: ConsistentCell::new(None),
+            same_pfn_skipped_pages,
         }
     }
 
@@ -282,11 +312,15 @@ impl XMemArenaInner {
             if let Some(handle) = current {
                 return (Some(handle.clone()), Ok(handle.clone()));
             }
-            match spawn_xmem_actor() {
+            match spawn_xmem_actor(&self.same_pfn_skipped_pages) {
                 Ok(handle) => (Some(handle.clone()), Ok(handle)),
                 Err(err) => (None, Err(err)),
             }
         })
+    }
+
+    pub(crate) fn take_same_pfn_skipped_pages(&self) -> u64 {
+        self.same_pfn_skipped_pages.swap(0, Ordering::Relaxed)
     }
 
     pub(crate) fn set_carrier_host(&self, host: Arc<dyn CarrierHost>) {

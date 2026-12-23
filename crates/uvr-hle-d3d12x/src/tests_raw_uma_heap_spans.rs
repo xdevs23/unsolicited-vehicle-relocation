@@ -28,7 +28,7 @@ use crate::tests_uma_dirty_track::CountingLivePageStore;
 use crate::uma_mirror::{UmaStagingView, snapshot_uma_staging};
 
 #[test]
-fn oversized_and_unalignable_raw_uma_slots_are_skipped_without_snapshot() {
+fn oversized_and_unalignable_raw_uma_slots_are_skipped_without_guest_reads() {
     let (_, gpu_dev) = make_mock_device();
     let dev_handle = 1u64;
     let heap_handle = 2u64;
@@ -112,7 +112,7 @@ fn oversized_and_unalignable_raw_uma_slots_are_skipped_without_snapshot() {
 
     submit_list_live(&module, queue, cmd);
     assert_eq!(mock.snapshot().created_buffers, 0);
-    assert_eq!(store.snapshot_calls(), 0);
+    assert_eq!(store.snapshot_calls(), 1);
     assert_eq!(store.counts().0, 0);
 
     for obj in [cmd, alloc, queue, pso, res_heap, dev_obj] {
@@ -123,7 +123,7 @@ fn oversized_and_unalignable_raw_uma_slots_are_skipped_without_snapshot() {
 }
 
 #[test]
-fn small_batch_raw_uma_heap_materialization_probes_endpoints_without_snapshot() {
+fn raw_uma_heap_materialization_takes_one_snapshot_per_submit() {
     let (module, mock, dev) = setup_module();
     let base_va = 0x0000_2500_0000_0000u64;
     let store = Arc::new(CountingLivePageStore::new(
@@ -159,13 +159,13 @@ fn small_batch_raw_uma_heap_materialization_probes_endpoints_without_snapshot() 
 
     submit_list_live(&module, queue, cmd);
     assert_eq!(mock.snapshot().created_buffers, 1);
-    assert_eq!(store.snapshot_calls(), 0);
+    assert_eq!(store.snapshot_calls(), 1);
     assert!(store.counts().0 > 0);
 
     mock.set_completed_point(1);
     submit_list_live(&module, queue, cmd);
     assert_eq!(mock.snapshot().created_buffers, 1);
-    assert_eq!(store.snapshot_calls(), 0);
+    assert_eq!(store.snapshot_calls(), 2);
 
     for obj in [cmd, alloc, queue, pso, res_heap, dev] {
         module.release_com(obj.iface_id, obj.handle);

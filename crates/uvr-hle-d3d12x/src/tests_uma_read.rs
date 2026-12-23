@@ -8,6 +8,7 @@ use uvr_runtime_core::{PageMappingBatch, PhysicalPageStore, RuntimeError};
 use crate::buffer_page_sync::BUFFER_SYNC_PAGE_LEN;
 #[cfg(target_os = "linux")]
 use crate::tests_guarded_pages::GuardedPages;
+use crate::tests_live_uma_fixture::remapped_by;
 use crate::uma_read::{read_live_uma_bounded, read_live_uma_bytes};
 
 struct TrackingPageStore {
@@ -80,9 +81,9 @@ impl PhysicalPageStore for TrackingPageStore {
         &self,
         _pool_va: u64,
         _pool_page_count: u32,
-        _batches: &[PageMappingBatch<'_>],
-    ) -> Result<(), RuntimeError> {
-        Ok(())
+        batches: &[PageMappingBatch<'_>],
+    ) -> Result<Vec<(u64, u64)>, RuntimeError> {
+        Ok(remapped_by(batches))
     }
 }
 

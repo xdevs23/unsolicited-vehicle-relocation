@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use uvr_gfx_core::ImageHandle;
 use uvr_runtime_core::PhysicalPageStore;
 
-use super::retire::{clear_all_decoded_slots, remove_resource_reverse_ref};
+use super::retire::{
+    clear_all_decoded_slots, clear_slot_secondary_indices, remove_resource_reverse_ref,
+};
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, descriptor_increment_size};
 use crate::descriptor_mem::{
     DescriptorSlotState, decode_raw_descriptor_bytes_with_va, read_heap_page,
@@ -16,7 +18,7 @@ use crate::raw_uma_heap_buffers::RawUmaHeapBufferPool;
 use crate::resource_image_upgrade::resource_needs_image_upgrade;
 use crate::state::{
     CbvSrvUavDescriptor, DescriptorHeapState, DeviceState, ImageSyncState, ResourceState,
-    evict_map_key, evict_set_key,
+    evict_set_key,
 };
 use crate::uma_image_sync::is_pending_uma_image_resource;
 use crate::va_map::GpuVaMap;
@@ -41,13 +43,6 @@ pub(super) fn resource_needs_materialization(res: &ResourceState) -> bool {
         && !res.backing_flags.backing_failed()
         && ((res.gpu_buffer.is_none() && res.gpu_image.is_none())
             || resource_needs_image_upgrade(res))
-}
-
-fn clear_slot_secondary_indices(heap: &mut DescriptorHeapState, slot_idx: u32) {
-    evict_map_key(&mut heap.uav_image_slots, &slot_idx);
-    evict_map_key(&mut heap.buffer_slots, &slot_idx);
-    evict_set_key(&mut heap.uncovered_raw_uma_slots, &slot_idx);
-    evict_set_key(&mut heap.pending_unmaterialized_slots, &slot_idx);
 }
 
 struct SlotScanCtx<'a> {
@@ -81,6 +76,11 @@ impl SlotScanCtx<'_> {
             }
         }
         clear_slot_secondary_indices(self.heap, slot_idx);
+        if let CbvSrvUavDescriptor::Buffer { is_uav: true, .. }
+        | CbvSrvUavDescriptor::RawUmaBuffer { is_uav: true, .. } = desc
+        {
+            self.heap.uav_buffer_slots.extend([slot_idx]);
+        }
         match desc {
             CbvSrvUavDescriptor::Buffer {
                 resource_handle,

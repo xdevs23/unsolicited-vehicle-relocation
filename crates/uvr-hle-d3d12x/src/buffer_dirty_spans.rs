@@ -7,6 +7,7 @@ use uvr_gfx_core::BufferHandle;
 use crate::buffer_page_sync::{
     BUFFER_SYNC_PAGE_SIZE, BufferPageDigestCommit, coalesce_page_ranges,
 };
+use crate::buffer_sync_state::BufferUnreadableCommit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArmedPageSpan {
@@ -35,12 +36,19 @@ pub(crate) struct BufferArmedCommit {
 pub(crate) struct BufferSyncCommits {
     pub digests: Vec<BufferPageDigestCommit>,
     pub armed: Vec<BufferArmedCommit>,
+    pub unreadable: Vec<BufferUnreadableCommit>,
+    pub possibly_gpu_written: Vec<(BufferHandle, Vec<(u64, u64)>)>,
+    pub used_global_va_table: bool,
 }
 
 impl BufferSyncCommits {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.digests.is_empty() && self.armed.is_empty()
+        self.digests.is_empty()
+            && self.armed.is_empty()
+            && self.unreadable.is_empty()
+            && self.possibly_gpu_written.is_empty()
+            && !self.used_global_va_table
     }
 }
 
@@ -298,7 +306,7 @@ pub(super) fn normalize_va_ranges(ranges: &mut Vec<(u64, u64)>) {
     coalesce_page_ranges(ranges);
 }
 
-pub(super) fn intersect_sorted_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+pub(crate) fn intersect_sorted_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let (Some(&first_a), Some(&first_b)) = (a.first(), b.first()) else {
         return Vec::new();
     };

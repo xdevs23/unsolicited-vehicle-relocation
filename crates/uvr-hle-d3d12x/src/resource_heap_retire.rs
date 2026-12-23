@@ -113,11 +113,8 @@ pub(crate) fn evict_destroyed_resource_from_heaps(
             continue;
         };
         evict_map_key(&mut heap.decoded_guest_slots, &slot_idx);
-        evict_map_key(&mut heap.uav_image_slots, &slot_idx);
-        evict_map_key(&mut heap.buffer_slots, &slot_idx);
-        evict_set_key(&mut heap.uncovered_raw_uma_slots, &slot_idx);
+        clear_slot_secondary_indices(heap, slot_idx);
         evict_set_key(&mut heap.pending_uma_image_resources, &resource_handle);
-        evict_set_key(&mut heap.pending_unmaterialized_slots, &slot_idx);
         if let Some(off) = usize::try_from(slot_idx)
             .ok()
             .and_then(|idx| idx.checked_mul(RESOURCE_SLOT_BYTES))
@@ -252,6 +249,14 @@ pub(super) fn remove_resource_reverse_ref(
     }
 }
 
+pub(super) fn clear_slot_secondary_indices(heap: &mut DescriptorHeapState, slot_idx: u32) {
+    evict_map_key(&mut heap.uav_image_slots, &slot_idx);
+    evict_set_key(&mut heap.uav_buffer_slots, &slot_idx);
+    evict_map_key(&mut heap.buffer_slots, &slot_idx);
+    evict_set_key(&mut heap.uncovered_raw_uma_slots, &slot_idx);
+    evict_set_key(&mut heap.pending_unmaterialized_slots, &slot_idx);
+}
+
 pub(super) fn clear_all_decoded_slots(
     heap_handle: u64,
     heap: &mut DescriptorHeapState,
@@ -267,6 +272,7 @@ pub(super) fn clear_all_decoded_slots(
         heap.dirty_resource_slots.extend([slot_idx]);
     }
     heap.uav_image_slots.clear();
+    heap.uav_buffer_slots.clear();
     heap.buffer_slots.clear();
     heap.uncovered_raw_uma_slots.clear();
     heap.pending_uma_image_resources.clear();

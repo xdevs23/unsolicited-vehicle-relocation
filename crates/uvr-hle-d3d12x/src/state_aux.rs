@@ -12,7 +12,7 @@ use uvr_gfx_core::{
 use uvr_guest_mem::GuestBuffer;
 
 use crate::abi::{D3D12DescriptorHeapDesc, D3D12QueryHeapDesc};
-use crate::buffer_dirty_track::{ArmedPageSpan, RemappedPageSpan};
+pub use crate::buffer_sync_state::BufferSyncState;
 use crate::error::D3D12XError;
 use crate::fast_views::FenceAtomicState;
 use crate::rootsig::RootSignatureModel;
@@ -146,6 +146,7 @@ pub struct DescriptorHeapState {
     pub decoded_guest_slots: HashMap<u32, CbvSrvUavDescriptor>,
     pub explicit_null_slots: HashSet<u32>,
     pub uav_image_slots: HashMap<u32, u64>,
+    pub uav_buffer_slots: HashSet<u32>,
     pub buffer_slots: HashMap<u32, (u64, u64, u64)>,
     pub uncovered_raw_uma_slots: HashSet<u32>,
     pub pending_uma_image_resources: HashSet<u64>,
@@ -332,15 +333,6 @@ pub fn alloc_guest_arena(
         return Err(D3D12XError::OutOfMemory);
     }
     Ok(buf)
-}
-
-#[derive(Default)]
-pub struct BufferSyncState {
-    pub dirty_generation: u64,
-    pub remap_seq: u64,
-    pub remapped_runs: Vec<RemappedPageSpan>,
-    pub page_digests: Arc<HashMap<u64, [u8; 32]>>,
-    pub armed_runs: Arc<Vec<ArmedPageSpan>>,
 }
 
 #[derive(Default, Clone, Copy)]

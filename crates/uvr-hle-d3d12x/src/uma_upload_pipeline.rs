@@ -6,7 +6,7 @@ use uvr_actor::fork_join;
 use uvr_gfx_core::{
     BufferHandle, GraphicsDevice, MemoryPressure, QueueRole, RecordedGpuOp, SubmissionTicket,
 };
-use uvr_runtime_core::{PhysicalPageStore, SurfaceLayoutCalculator, UmaUploadSource};
+use uvr_runtime_core::{SubmitStage, SurfaceLayoutCalculator, UmaUploadSource};
 
 use crate::abi::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 use crate::error::D3D12XError;
@@ -21,6 +21,7 @@ use crate::uma_image_sync::{
     ImageDigestCommit, ImageUnreadableCommit, PendingImageUpload, UmaImageCandidate,
 };
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingSnapshot, pack_uma_staging};
+use crate::uma_readability::LiveUmaReadabilityMap;
 use crate::uma_staging_pool::{
     UmaChunkStagingSlot, create_uma_staging_buffer, destroy_uma_staging_buffer,
 };
@@ -77,20 +78,20 @@ pub(crate) fn is_memory_pressure_elevated(gpu_dev: &dyn GraphicsDevice) -> bool 
 }
 
 fn pack_chunk(
+    req: &ChunkUploadRequest<'_>,
     chunk: &PreparedImageChunk,
-    fallback_role: QueueRole,
-    layout_calc: Option<&dyn SurfaceLayoutCalculator>,
-    page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<PackedChunk, D3D12XError> {
-    let upload_role = chunk_upload_role(&chunk.candidates, fallback_role);
+    let upload_role = chunk_upload_role(&chunk.candidates, req.fallback_role);
     let mut bytes = Vec::new();
-    let packed = pack_uma_image_candidates_prepared(
-        &chunk.candidates,
-        &chunk.layouts,
-        layout_calc,
-        page_store,
-        &mut bytes,
-    )?;
+    let packed = req.readability.profile().time(SubmitStage::ReadHash, || {
+        pack_uma_image_candidates_prepared(
+            &chunk.candidates,
+            &chunk.layouts,
+            req.layout_calc,
+            req.readability.page_store(),
+            &mut bytes,
+        )
+    })?;
     Ok(PackedChunk {
         upload_role,
         bytes,
@@ -297,7 +298,7 @@ pub(crate) struct ChunkUploadRequest<'a> {
     pub fallback_role: QueueRole,
     pub budget: u64,
     pub layout_calc: Option<&'a dyn SurfaceLayoutCalculator>,
-    pub page_store: Option<&'a dyn PhysicalPageStore>,
+    pub readability: &'a LiveUmaReadabilityMap<'a>,
 }
 
 pub(crate) fn run_pipelined_chunk_uploads(
@@ -319,14 +320,19 @@ pub(crate) fn run_pipelined_chunk_uploads(
         unreadable_commits: Vec::new(),
     };
 
+    let upload = |uploader: &mut ChunkUploader<'_>, packed| {
+        req.readability
+            .profile()
+            .time(SubmitStage::Upload, || uploader.upload_and_submit(packed))
+    };
     let mut pending: Option<PackedChunk> = None;
     for chunk in chunks {
         if let Some(prev) = pending.take() {
             let mut prev_slot = Some(prev);
             let (pack_res, upload_res) = match fork_join(
-                || pack_chunk(chunk, req.fallback_role, req.layout_calc, req.page_store),
+                || pack_chunk(req, chunk),
                 || match prev_slot.take() {
-                    Some(prev_chunk) => uploader.upload_and_submit(prev_chunk),
+                    Some(prev_chunk) => upload(&mut uploader, prev_chunk),
                     None => Ok(()),
                 },
             ) {
@@ -336,27 +342,21 @@ pub(crate) fn run_pipelined_chunk_uploads(
                         "uvr-hle-d3d12x: chunk upload fork_join failed, running serially: {err}"
                     );
                     let upload_res = match prev_slot.take() {
-                        Some(prev_chunk) => uploader.upload_and_submit(prev_chunk),
+                        Some(prev_chunk) => upload(&mut uploader, prev_chunk),
                         None => Ok(()),
                     };
-                    let pack_res =
-                        pack_chunk(chunk, req.fallback_role, req.layout_calc, req.page_store);
+                    let pack_res = pack_chunk(req, chunk);
                     (pack_res, upload_res)
                 }
             };
             upload_res?;
             pending = Some(pack_res?);
         } else {
-            pending = Some(pack_chunk(
-                chunk,
-                req.fallback_role,
-                req.layout_calc,
-                req.page_store,
-            )?);
+            pending = Some(pack_chunk(req, chunk)?);
         }
     }
     if let Some(last) = pending {
-        uploader.upload_and_submit(last)?;
+        upload(&mut uploader, last)?;
     }
     Ok(uploader.finish())
 }
@@ -366,12 +366,14 @@ fn run_uma_stage(
     dev_handle: u64,
     role: QueueRole,
     uma_snapshot: Option<UmaStagingSnapshot>,
+    readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<(UmaImagePreuploadResult, Option<UmaStagingPrep>), D3D12XError> {
     let Some(mut snap) = uma_snapshot else {
         return Ok((UmaImagePreuploadResult::default(), None));
     };
-    let preupload = preupload_overflow_uma_image_chunks(inner, dev_handle, role, &mut snap)?;
-    let uma_prep = pack_uma_staging(&inner.services, snap)?;
+    let preupload =
+        preupload_overflow_uma_image_chunks(inner, dev_handle, role, &mut snap, readability)?;
+    let uma_prep = pack_uma_staging(&inner.services, snap, readability)?;
     Ok((preupload, uma_prep))
 }
 
@@ -381,6 +383,7 @@ pub(crate) fn prepare_uma_and_flushes(
     role: QueueRole,
     uma_snapshot: Option<UmaStagingSnapshot>,
     flush_snapshot: &SourceFlushSnapshot,
+    readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<
     (
         UmaImagePreuploadResult,
@@ -389,7 +392,6 @@ pub(crate) fn prepare_uma_and_flushes(
     ),
     D3D12XError,
 > {
-    let page_store = inner.physical_page_store();
     let overlap = uma_snapshot
         .as_ref()
         .is_some_and(|snap| snap.image_candidates.len() > 1)
@@ -397,22 +399,23 @@ pub(crate) fn prepare_uma_and_flushes(
     if overlap {
         let mut uma_slot = uma_snapshot;
         let (flushes_res, uma_res) = match fork_join(
-            || resolve_source_flushes(flush_snapshot, page_store.as_deref()),
-            || run_uma_stage(inner, dev_handle, role, uma_slot.take()),
+            || resolve_source_flushes(flush_snapshot, readability),
+            || run_uma_stage(inner, dev_handle, role, uma_slot.take(), readability),
         ) {
             Ok(pair) => pair,
             Err(err) => {
                 eprintln!("uvr-hle-d3d12x: UMA/flush fork_join failed, running serially: {err}");
-                let uma_res = run_uma_stage(inner, dev_handle, role, uma_slot.take());
-                let flushes_res = resolve_source_flushes(flush_snapshot, page_store.as_deref());
+                let uma_res = run_uma_stage(inner, dev_handle, role, uma_slot.take(), readability);
+                let flushes_res = resolve_source_flushes(flush_snapshot, readability);
                 (flushes_res, uma_res)
             }
         };
         let (preupload, uma_prep) = uma_res?;
         Ok((preupload, uma_prep, flushes_res?))
     } else {
-        let (preupload, uma_prep) = run_uma_stage(inner, dev_handle, role, uma_snapshot)?;
-        let resolved_flushes = resolve_source_flushes(flush_snapshot, page_store.as_deref())?;
+        let (preupload, uma_prep) =
+            run_uma_stage(inner, dev_handle, role, uma_snapshot, readability)?;
+        let resolved_flushes = resolve_source_flushes(flush_snapshot, readability)?;
         Ok((preupload, uma_prep, resolved_flushes))
     }
 }

@@ -2,8 +2,8 @@
 
 use uvr_actor::ReplySender;
 use uvr_runtime_core::{
-    AliasedVirtualRangesVersioned, MemoryProtect, MemoryRegionInfo, PageMappingRange,
-    WrittenVirtualRanges,
+    AliasedVirtualRangesVersioned, MappedVirtualRanges, MemoryProtect, MemoryRegionInfo,
+    PageMappingRange, WrittenVirtualRanges,
 };
 
 use crate::abi::{MemoryBasicInformation, PageGranule, WorkingSetStatistics};
@@ -132,7 +132,7 @@ pub(crate) enum XMemPhysicalCommand {
         pool_va: u64,
         pool_page_count: u32,
         batches: Vec<OwnedPageMappingBatch>,
-        reply: ReplySender<Result<(), XmemError>>,
+        reply: ReplySender<Result<Vec<(u64, u64)>, XmemError>>,
     },
     RecordPhysicalPageWrites {
         pfns: Vec<u64>,
@@ -166,7 +166,7 @@ pub(crate) enum XMemQueryCommand {
         reply: ReplySender<Result<Option<Vec<VirtualReadChunk>>, XmemError>>,
     },
     SnapshotMappedVirtualRanges {
-        reply: ReplySender<Result<Vec<(u64, u64)>, XmemError>>,
+        reply: ReplySender<Result<MappedVirtualRanges, XmemError>>,
     },
     WrittenVirtualRangesSince {
         cursor: u64,

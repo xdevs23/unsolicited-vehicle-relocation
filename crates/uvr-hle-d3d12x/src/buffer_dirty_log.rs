@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_runtime_core::WrittenVirtualRanges;
 
@@ -22,6 +24,7 @@ pub(super) struct DirtyTrackLogState {
     pub(super) xmem_cursor: u64,
     pub(super) current_epoch: u64,
     pub(super) min_retained_epoch: u64,
+    dirty_log_evictions: Arc<AtomicU64>,
     pub(super) epochs: VecDeque<DirtyEpochEntry>,
     pub(super) total_intervals: usize,
     pub(super) armed_os_ranges: Vec<(u64, u64)>,
@@ -36,6 +39,13 @@ fn filter_coalesced_ranges(raw_ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
 }
 
 impl DirtyTrackLogState {
+    pub(super) fn counting_evictions_in(dirty_log_evictions: Arc<AtomicU64>) -> Self {
+        Self {
+            dirty_log_evictions,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn record_coalesced_ranges(&mut self, merged: Vec<(u64, u64)>) {
         if merged.is_empty() {
             return;
@@ -62,6 +72,8 @@ impl DirtyTrackLogState {
             };
             self.total_intervals = self.total_intervals.saturating_sub(evicted.ranges.len());
             self.min_retained_epoch = self.min_retained_epoch.max(evicted.epoch);
+            let earlier = self.dirty_log_evictions.fetch_add(1, Ordering::Relaxed);
+            debug_assert!(earlier < u64::MAX);
         }
     }
 

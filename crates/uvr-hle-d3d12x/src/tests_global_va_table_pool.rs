@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
+
+use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::BufferHandle;
 use uvr_guest_mem::GuestBuffer;
-use uvr_runtime_core::ComDispatcher;
+use uvr_runtime_core::{ComDispatcher, PhysicalPageStore, PhysicalPageStoreConsumer};
 
 use super::fixture::{
     execute_dispatch, find_set5_binding, register_uma_buffer, setup_dispatch_fixture,
     split_u64_dwords,
 };
+use crate::abi::D3D12_COMMAND_LIST_TYPE_COMPUTE;
 use crate::error::HRESULT_S_OK;
+use crate::queue_page_mappings::{D3D12PageMappingBatchRaw, D3D12PageMappingRangeRaw};
+use crate::tests::render_present_tests::ok_slot;
+use crate::tests::{create_com_obj, make_proxy, ptr_u64};
+use crate::tests_page_mappings::MockPageStore;
+use crate::tests_raw_uma_bound_fixture::PageAlignedGuestBuffer;
+use crate::tests_srv_views::ok_live;
 
 fn alloc_guest_buf(len: usize, first_word: u32) -> GuestBuffer {
     let Ok(buf) = GuestBuffer::new_zeroed(len) else {
@@ -222,5 +232,154 @@ fn pointer_chased_uma_buffer_flushes_when_unseeded_or_dirty_and_skips_when_clean
     for obj in [h_chased, res_root] {
         f.module.release_com(obj.iface_id, obj.handle);
     }
+    f.release_all();
+}
+
+#[test]
+fn remap_restores_identical_bytes_that_table_addressed_shaders_may_have_overwritten() {
+    let f = setup_dispatch_fixture(false);
+    f.module
+        .attach_physical_page_store(MockPageStore::new() as Arc<dyn PhysicalPageStore>);
+    let memory = PageAlignedGuestBuffer::new(32);
+    let va = memory.va().next_multiple_of(0x1_0000);
+    let offset = usize::try_from(va - memory.va()).unwrap_or(usize::MAX);
+    let contents = [0x6Du8; 4096];
+    assert!(memory.write_at(offset, &contents));
+    let buffer = register_uma_buffer(&f.module, f.dev, va, 4096);
+    let uploads = || {
+        let snap = f.gpu_state.snapshot();
+        snap.uploads
+            .iter()
+            .filter(|(_, _, bytes)| *bytes == contents)
+            .count()
+    };
+    let constants = split_u64_dwords(va);
+    for _ in 0..2 {
+        assert_eq!(execute_dispatch(&f, true, &constants), HRESULT_S_OK);
+        assert_eq!(uploads(), 1);
+    }
+
+    let copy_one_page = D3D12PageMappingRangeRaw {
+        range_type: 0,
+        pool_page_start: 0,
+        page_count: 1,
+    };
+    let batch = D3D12PageMappingBatchRaw {
+        destination: va,
+        range_count: 1,
+        pad0: 0,
+        ranges_ptr: ptr_u64(&raw const copy_one_page),
+    };
+    let remap = [1, ptr_u64(&raw const batch), 0x0000_7000_0000_0000, 1];
+    let outcome = f
+        .module
+        .invoke_com(f.queue.iface_id, f.queue.handle, 31, &remap);
+    assert_eq!(outcome.return_value, HRESULT_S_OK);
+    assert_eq!(execute_dispatch(&f, true, &constants), HRESULT_S_OK);
+    assert_eq!(uploads(), 2);
+
+    f.module.release_com(buffer.iface_id, buffer.handle);
+    f.release_all();
+}
+
+#[test]
+fn global_va_epoch_only_invalidates_remapped_digests_after_global_va_submit() {
+    let f = setup_dispatch_fixture(false);
+    f.module
+        .attach_physical_page_store(MockPageStore::new() as Arc<dyn PhysicalPageStore>);
+    let memory = PageAlignedGuestBuffer::new(32);
+    let va = memory.va().next_multiple_of(0x1_0000);
+    let offset = usize::try_from(va - memory.va()).unwrap_or(usize::MAX);
+    let contents = [0x5Cu8; 4096];
+    assert!(memory.write_at(offset, &contents));
+    let src_buf = register_uma_buffer(&f.module, f.dev, va, 4096);
+    let dst_mem = alloc_guest_buf(4096, 0);
+    let dst_buf = register_uma_buffer(&f.module, f.dev, dst_mem.addr(), 4096);
+    let constants = split_u64_dwords(va);
+    let uploads = || {
+        f.gpu_state
+            .snapshot()
+            .uploads
+            .iter()
+            .filter(|(_, _, bytes)| *bytes == contents)
+            .count()
+    };
+    let remap_va = || {
+        let copy_one_page = D3D12PageMappingRangeRaw {
+            range_type: 0,
+            pool_page_start: 0,
+            page_count: 1,
+        };
+        let batch = D3D12PageMappingBatchRaw {
+            destination: va,
+            range_count: 1,
+            pad0: 0,
+            ranges_ptr: ptr_u64(&raw const copy_one_page),
+        };
+        let remap = [1, ptr_u64(&raw const batch), 0x0000_7000_0000_0000, 1];
+        assert_eq!(
+            f.module
+                .invoke_com(f.queue.iface_id, f.queue.handle, 31, &remap)
+                .return_value,
+            HRESULT_S_OK
+        );
+    };
+    let copy_from_src = || {
+        let alloc_proxy = make_proxy(ComInterfaceId::D3D12CommandAllocator, f.alloc.handle);
+        let mut out = 0u64;
+        let cmd = create_com_obj(
+            &f.module,
+            f.dev,
+            12,
+            &[
+                0,
+                u64::from(D3D12_COMMAND_LIST_TYPE_COMPUTE),
+                ptr_u64(&raw const alloc_proxy),
+                0,
+                0,
+                ptr_u64(&raw mut out),
+            ],
+        );
+        let dst_p = make_proxy(ComInterfaceId::D3D12Resource, dst_buf.handle);
+        let src_p = make_proxy(ComInterfaceId::D3D12Resource, src_buf.handle);
+        ok_slot(
+            &f.module,
+            cmd,
+            15,
+            &[
+                ptr_u64(&raw const dst_p),
+                0,
+                ptr_u64(&raw const src_p),
+                0,
+                4096,
+            ],
+        );
+        ok_slot(&f.module, cmd, 9, &[]);
+        let cmd_p = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, cmd.handle);
+        let lists = [ptr_u64(&raw const cmd_p)];
+        ok_live(&f.module, f.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
+        f.module.release_com(cmd.iface_id, cmd.handle);
+    };
+
+    copy_from_src();
+    assert_eq!(uploads(), 1);
+
+    remap_va();
+    copy_from_src();
+    assert_eq!(uploads(), 1);
+
+    assert_eq!(execute_dispatch(&f, true, &constants), HRESULT_S_OK);
+    assert_eq!(uploads(), 1);
+
+    remap_va();
+    copy_from_src();
+    assert_eq!(uploads(), 2);
+
+    remap_va();
+    copy_from_src();
+    assert_eq!(uploads(), 2);
+
+    f.module.release_com(dst_buf.iface_id, dst_buf.handle);
+    f.module.release_com(src_buf.iface_id, src_buf.handle);
     f.release_all();
 }

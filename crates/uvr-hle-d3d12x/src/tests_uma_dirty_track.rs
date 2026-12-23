@@ -14,9 +14,10 @@ use uvr_actor::ConsistentCell;
 use uvr_gfx_core::{
     BufferHandle, ContentDigest, DeviceOpenRequest, DrawVariantKey, GraphicsBackend, GraphicsDevice,
 };
-use uvr_runtime_core::{PageMappingBatch, PhysicalPageStore, RuntimeError, WrittenVirtualRanges};
+use uvr_runtime_core::{
+    MappedVirtualRanges, PageMappingBatch, PhysicalPageStore, RuntimeError, WrittenVirtualRanges,
+};
 
-#[cfg(target_os = "linux")]
 use crate::buffer_dirty_track::UmaDirtyTracker;
 use crate::buffer_dirty_track::{
     ArmedPageSpan, BufferSyncCommits, RunCoverage, split_run_by_armed, update_armed_spans,
@@ -34,6 +35,7 @@ use crate::state::{DeviceState, ObjectTables, RecordedCmdOp};
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 #[cfg(target_os = "linux")]
 use crate::tests_guarded_pages::GuardedPages;
+use crate::tests_live_uma_fixture::{remapped_by, with_readability};
 use crate::tests_raw_uma_heap_buffers::{make_dispatch_op, make_resource_heap};
 
 pub(crate) fn buffer_handle(raw: u64) -> BufferHandle {
@@ -63,7 +65,7 @@ struct CountingExternalStoreState {
     cursor: u64,
     writes: Vec<(u64, u64, u64)>,
     aliased: Vec<(u64, u64)>,
-    mapped_ranges: Option<Vec<(u64, u64)>>,
+    mapped_ranges: Option<MappedVirtualRanges>,
     read_calls: usize,
     bytes_read: usize,
     snapshot_calls: usize,
@@ -94,7 +96,12 @@ impl CountingLivePageStore {
     pub(crate) fn set_mapped_ranges(&self, ranges: Vec<(u64, u64)>) {
         self.state.modify(|cur| {
             let mut next = cur.clone();
-            next.mapped_ranges = Some(ranges);
+            let arc: Arc<[(u64, u64)]> = ranges.into();
+            next.mapped_ranges = Some(MappedVirtualRanges {
+                map_version: cur.mapped_ranges.as_ref().map_or(1, |m| m.map_version + 1),
+                reserved_ranges: Arc::clone(&arc),
+                ranges: arc,
+            });
             (next, ())
         });
     }
@@ -199,7 +206,7 @@ impl PhysicalPageStore for CountingLivePageStore {
         Ok(Some(self.state.read().aliased.clone()))
     }
 
-    fn snapshot_mapped_virtual_ranges(&self) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
+    fn snapshot_mapped_virtual_ranges(&self) -> Result<Option<MappedVirtualRanges>, RuntimeError> {
         let ranges = self.state.modify(|cur| {
             let mut next = cur.clone();
             next.snapshot_calls += 1;
@@ -213,9 +220,9 @@ impl PhysicalPageStore for CountingLivePageStore {
         &self,
         _pool_va: u64,
         _pool_page_count: u32,
-        _batches: &[PageMappingBatch<'_>],
-    ) -> Result<(), RuntimeError> {
-        Ok(())
+        batches: &[PageMappingBatch<'_>],
+    ) -> Result<Vec<(u64, u64)>, RuntimeError> {
+        Ok(remapped_by(batches))
     }
 }
 
@@ -226,17 +233,14 @@ pub(crate) fn resolve_and_commit(
     store: Option<&dyn PhysicalPageStore>,
 ) -> Vec<(BufferHandle, u64, Vec<u8>)> {
     let mut cache = DescriptorTableCache::new(tables, dev_handle);
-    let snap = snapshot_source_flushes(
-        tables,
-        dev_handle,
-        ops,
-        true,
-        &crate::raw_uma_bindings::PooledRawUmaBindings::default(),
-        &mut cache,
-    )
-    .unwrap_or_else(|err| panic!("snapshot_source_flushes failed: {err:?}"));
-    let resolved = resolve_source_flushes(&snap, store)
-        .unwrap_or_else(|err| panic!("resolve_source_flushes failed: {err:?}"));
+    let pooled = crate::raw_uma_bindings::PooledRawUmaBindings::default();
+    let resolved = with_readability(store, |map| {
+        let version = map.map_version();
+        let snap =
+            snapshot_source_flushes(tables, dev_handle, ops, true, &pooled, &mut cache, version)?;
+        resolve_source_flushes(&snap, map)
+    })
+    .unwrap_or_else(|err| panic!("resolve_source_flushes failed: {err:?}"));
     let flushes = resolved
         .flushes
         .into_iter()
@@ -248,6 +252,9 @@ pub(crate) fn resolve_and_commit(
         &BufferSyncCommits {
             digests: resolved.digest_commits,
             armed: resolved.armed_commits,
+            unreadable: resolved.unreadable_commits,
+            possibly_gpu_written: Vec::new(),
+            used_global_va_table: false,
         },
     );
     flushes
@@ -465,9 +472,9 @@ impl PhysicalPageStore for DefaultStore {
         &self,
         _pool_va: u64,
         _pool_page_count: u32,
-        _batches: &[PageMappingBatch<'_>],
-    ) -> Result<(), RuntimeError> {
-        Ok(())
+        batches: &[PageMappingBatch<'_>],
+    ) -> Result<Vec<(u64, u64)>, RuntimeError> {
+        Ok(remapped_by(batches))
     }
 }
 

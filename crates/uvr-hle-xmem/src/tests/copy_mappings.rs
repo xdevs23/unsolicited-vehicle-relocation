@@ -11,7 +11,7 @@ use crate::{XMemAddressSpace, XMemModule};
 
 use super::{len_u64, mut_ptr_u64, ptr_u64, read_u32_at, slice_from_va_mut, sym, write_u32_at};
 
-const PAGE_64K_U64: u64 = 64 * 1024;
+pub(super) const PAGE_64K_U64: u64 = 64 * 1024;
 const PAGE_64K_USIZE: usize = 64 * 1024;
 const PROT_GPU_NOACCESS: u32 = PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS;
 
@@ -32,7 +32,7 @@ fn allocate_64k_pfns(module: &XMemModule, count: usize) -> Vec<u64> {
     pfns
 }
 
-fn reserve_physical_region(module: &XMemModule, pages: u64, protect: u32) -> u64 {
+pub(super) fn reserve_physical_region(module: &XMemModule, pages: u64, protect: u32) -> u64 {
     let alloc = module.invoke(
         &sym("XMemVirtualAlloc"),
         &[
@@ -48,7 +48,7 @@ fn reserve_physical_region(module: &XMemModule, pages: u64, protect: u32) -> u64
     alloc.return_value
 }
 
-fn setup_mapped_pool(module: &XMemModule, pages: usize) -> (u64, Vec<u64>) {
+pub(super) fn setup_mapped_pool(module: &XMemModule, pages: usize) -> (u64, Vec<u64>) {
     let pfns = allocate_64k_pfns(module, pages);
     let pool_va = reserve_physical_region(module, len_u64(pages), PAGE_READWRITE);
     let mapped = module.invoke(
@@ -59,7 +59,7 @@ fn setup_mapped_pool(module: &XMemModule, pages: usize) -> (u64, Vec<u64>) {
     (pool_va, pfns)
 }
 
-fn free_regions_and_pfns(module: &XMemModule, vas: &[u64], pfns: &[u64]) {
+pub(super) fn free_regions_and_pfns(module: &XMemModule, vas: &[u64], pfns: &[u64]) {
     for &va in vas {
         assert_eq!(
             module.invoke(&sym("XMemFree"), &[va, 0]).status,

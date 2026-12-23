@@ -6,9 +6,9 @@ use std::sync::Arc;
 use uvr_gfx_core::{BufferHandle, GraphicsDevice, ImageHandle};
 
 use crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER;
-use crate::buffer_dirty_track::{overlaps_sorted, punch_out_armed_spans, update_remapped_spans};
+use crate::buffer_dirty_track::intersect_sorted_ranges;
 use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_SIZE, coalesce_page_ranges};
-use crate::state::{BufferSyncState, ObjectTables, evict_map_key};
+use crate::state::{ObjectTables, evict_map_key};
 use crate::uma_image_sync::{GPU_WRITABLE_IMAGE_FLAGS, mark_remapped_image};
 
 #[derive(Default)]
@@ -21,6 +21,14 @@ impl RemappedVaSpans {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.mapped.is_empty() && self.unmapped.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn overlapping(&self, remapped: &[(u64, u64)]) -> Self {
+        Self {
+            mapped: intersect_sorted_ranges(&self.mapped, remapped),
+            unmapped: intersect_sorted_ranges(&self.unmapped, remapped),
+        }
     }
 
     #[must_use]
@@ -59,82 +67,34 @@ fn overlapping_sync_page_range(
     (end_page > first_page).then_some((first_page, end_page))
 }
 
-fn invalidate_buffer_sync_pages(
-    sync: &mut BufferSyncState,
-    page_ranges: &[(u64, u64)],
-    dirty_tracker_active: bool,
-) {
-    if page_ranges.is_empty() {
-        return;
-    }
-    if !sync.page_digests.is_empty() {
-        let digest_len = u64::try_from(sync.page_digests.len()).unwrap_or(u64::MAX);
-        let total_pages: u64 = page_ranges
-            .iter()
-            .fold(0u64, |acc, &(s, e)| acc.saturating_add(e.saturating_sub(s)));
-        let has_any = if total_pages <= digest_len {
-            page_ranges
-                .iter()
-                .any(|&(s, e)| (s..e).any(|page| sync.page_digests.contains_key(&page)))
-        } else {
-            sync.page_digests
-                .keys()
-                .any(|&page| overlaps_sorted(page_ranges, page, page.saturating_add(1)))
-        };
-        if has_any {
-            let digests = Arc::make_mut(&mut sync.page_digests);
-            if total_pages <= digest_len {
-                for &(s, e) in page_ranges {
-                    for page in s..e {
-                        evict_map_key(digests, &page);
-                    }
-                }
-            } else {
-                digests
-                    .retain(|&page, _| !overlaps_sorted(page_ranges, page, page.saturating_add(1)));
-            }
-        }
-    }
-    if !dirty_tracker_active
-        && !sync.armed_runs.is_empty()
-        && sync
-            .armed_runs
-            .iter()
-            .any(|armed| overlaps_sorted(page_ranges, armed.start_page, armed.end_page))
-    {
-        punch_out_armed_spans(Arc::make_mut(&mut sync.armed_runs), page_ranges);
-    }
-    if let Some(next_seq) = sync.remap_seq.checked_add(1) {
-        sync.remap_seq = next_seq;
-        update_remapped_spans(&mut sync.remapped_runs, page_ranges, next_seq);
-    } else {
-        sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
-        sync.remap_seq = 0;
-        sync.remapped_runs.clear();
-    }
+#[derive(Default)]
+struct RemappedBufferPages {
+    mapped: Vec<(u64, u64)>,
+    unmapped: Vec<(u64, u64)>,
 }
 
 #[derive(Default)]
 struct OverlappingRemapTargets {
     mapped_images: Vec<u64>,
     unmapped_images: Vec<u64>,
-    buffer_page_ranges: HashMap<BufferHandle, Vec<(u64, u64)>>,
+    buffer_pages: HashMap<BufferHandle, RemappedBufferPages>,
 }
 
 impl OverlappingRemapTargets {
     fn record_buffer(
         &mut self,
         gpu_buffer: BufferHandle,
-        base_va: u64,
-        byte_size: u64,
-        span_start: u64,
-        span_end: u64,
+        (base_va, byte_size): (u64, u64),
+        (span_start, span_end): (u64, u64),
+        is_unmap: bool,
     ) {
         if let Some(pages) = overlapping_sync_page_range(base_va, byte_size, span_start, span_end) {
-            self.buffer_page_ranges
-                .entry(gpu_buffer)
-                .or_default()
-                .push(pages);
+            let remapped = self.buffer_pages.entry(gpu_buffer).or_default();
+            if is_unmap {
+                remapped.unmapped.push(pages);
+            } else {
+                remapped.mapped.push(pages);
+            }
         }
     }
 
@@ -160,10 +120,9 @@ impl OverlappingRemapTargets {
                             if let Some(gpu_buffer) = res.gpu_buffer.or(entry.buffer) {
                                 self.record_buffer(
                                     gpu_buffer,
-                                    entry.base_va,
-                                    entry.size,
-                                    span_start,
-                                    span_end,
+                                    (entry.base_va, entry.size),
+                                    (span_start, span_end),
+                                    is_unmap,
                                 );
                             }
                         } else if is_unmap {
@@ -174,10 +133,9 @@ impl OverlappingRemapTargets {
                     } else if let Some(gpu_buffer) = entry.buffer {
                         self.record_buffer(
                             gpu_buffer,
-                            entry.base_va,
-                            entry.size,
-                            span_start,
-                            span_end,
+                            (entry.base_va, entry.size),
+                            (span_start, span_end),
+                            is_unmap,
                         );
                     }
                 });
@@ -185,10 +143,9 @@ impl OverlappingRemapTargets {
                 .for_each_overlapping(span_start, span_end, |raw_span| {
                     self.record_buffer(
                         raw_span.buffer,
-                        raw_span.base_va,
-                        raw_span.byte_size,
-                        span_start,
-                        span_end,
+                        (raw_span.base_va, raw_span.byte_size),
+                        (span_start, span_end),
+                        is_unmap,
                     );
                 });
         }
@@ -286,10 +243,18 @@ pub(crate) fn invalidate_remapped_uma_resources_on_tables(
             targets.mapped_images,
             targets.unmapped_images,
         );
-        for (gpu_buffer, mut page_ranges) in targets.buffer_page_ranges {
-            coalesce_page_ranges(&mut page_ranges);
-            let sync = dev.buffer_sync.entry(gpu_buffer).or_default();
-            invalidate_buffer_sync_pages(sync, &page_ranges, dirty_tracker_active);
+        let global_va_write_epoch = dev.global_va_write_epoch;
+        for (gpu_buffer, mut pages) in targets.buffer_pages {
+            coalesce_page_ranges(&mut pages.unmapped);
+            dev.buffer_sync
+                .entry(gpu_buffer)
+                .or_default()
+                .invalidate_remapped_pages(
+                    &pages.mapped,
+                    &pages.unmapped,
+                    dirty_tracker_active,
+                    global_va_write_epoch,
+                );
         }
         (dirty_images, evicted)
     };

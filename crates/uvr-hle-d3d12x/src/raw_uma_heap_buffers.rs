@@ -26,7 +26,7 @@ use crate::raw_uma_bindings::plan_bound_slice_page_ranges;
 use crate::resource_heap_sync::collect_resource_heap_handles;
 use crate::state::{CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp, evict_map_key};
 use crate::uma_image_chunks::uma_image_chunk_budget_bytes;
-use crate::uma_read::probe_live_uma_ranges;
+use crate::uma_readability::{LiveUmaReadabilityMap, probe_live_uma_ranges};
 use crate::uma_upload_pipeline::is_memory_pressure_elevated;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +220,7 @@ pub(crate) fn destroy_raw_uma_heap_buffer(gpu_device: &dyn GraphicsDevice, buffe
 fn filter_and_probe_page_ranges(
     uncovered_slices: &BTreeSet<(u64, u64)>,
     max_buffer_size: u64,
-    page_store: Option<&dyn uvr_runtime_core::PhysicalPageStore>,
+    readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<Vec<(u64, u64)>, D3D12XError> {
     let mut page_ranges: Vec<(u64, u64)> = uncovered_slices
         .iter()
@@ -237,7 +237,7 @@ fn filter_and_probe_page_ranges(
     }
     page_ranges.sort_unstable();
     page_ranges.dedup();
-    let flags = probe_live_uma_ranges(&page_ranges, page_store, |&(page_start, page_end)| {
+    let flags = probe_live_uma_ranges(&page_ranges, readability, |&(page_start, page_end)| {
         (
             page_start,
             usize::try_from(page_end - page_start).unwrap_or(0),
@@ -328,6 +328,7 @@ pub(crate) fn materialize_resource_heap_raw_uma_spans(
     dev_handle: u64,
     recorded_ops: Arc<[RecordedCmdOp]>,
     bound_slices: Vec<(u64, u64)>,
+    readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<UncoveredHeapStaging, D3D12XError> {
     let Some(prep) =
         inner
@@ -342,16 +343,12 @@ pub(crate) fn materialize_resource_heap_raw_uma_spans(
         UncoveredHeapStaging::Skip
     };
     let (max_span_bytes, max_buffer_size) = raw_uma_span_limits(prep.gpu_device.capabilities());
-    let page_store = inner.physical_page_store();
-    let heap_readable = filter_and_probe_page_ranges(
-        &prep.uncovered_slices,
-        max_buffer_size,
-        page_store.as_deref(),
-    )?;
+    let heap_readable =
+        filter_and_probe_page_ranges(&prep.uncovered_slices, max_buffer_size, readability)?;
     let mut bound_readable = if prep.bound_slices.is_empty() {
         Vec::new()
     } else {
-        plan_bound_slice_page_ranges(&prep.bound_slices, max_buffer_size, page_store.as_deref())?
+        plan_bound_slice_page_ranges(&prep.bound_slices, max_buffer_size, readability)?
     };
     let mut evict_bound_cap = None;
     if !bound_readable.is_empty() {

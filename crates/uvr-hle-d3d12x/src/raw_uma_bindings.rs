@@ -3,7 +3,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use uvr_gfx_core::{BufferHandle, GpuCapabilities};
-use uvr_runtime_core::PhysicalPageStore;
 
 use crate::buffer_page_sync::BUFFER_SYNC_PAGE_SIZE;
 use crate::error::D3D12XError;
@@ -13,7 +12,7 @@ use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, RecordedDrawState, RootBindingView,
     RootViewSource, evict_map_key,
 };
-use crate::uma_read::probe_live_uma_ranges;
+use crate::uma_readability::{LiveUmaReadabilityMap, probe_live_uma_ranges};
 
 pub(crate) const ROOT_VIEW_WINDOW_BYTES: u64 = 64 * 1024;
 const TILE_BYTES: u64 = ROOT_VIEW_WINDOW_BYTES * 16;
@@ -185,10 +184,10 @@ fn shared_tile_for_slice(gpu_va: u64, size: u64) -> Option<(u64, u64)> {
 
 fn readable_page_ranges(
     ranges: BTreeSet<(u64, u64)>,
-    page_store: Option<&dyn PhysicalPageStore>,
+    readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<HashSet<(u64, u64)>, D3D12XError> {
     let ranges: Vec<(u64, u64)> = ranges.into_iter().collect();
-    let readable = probe_live_uma_ranges(&ranges, page_store, |&(start, end)| {
+    let readable = probe_live_uma_ranges(&ranges, readability, |&(start, end)| {
         (start, usize::try_from(end - start).unwrap_or(0))
     })?;
     Ok(ranges
@@ -201,19 +200,19 @@ fn readable_page_ranges(
 pub(crate) fn plan_bound_slice_page_ranges(
     slices: &[(u64, u64)],
     max_buffer_size: u64,
-    page_store: Option<&dyn PhysicalPageStore>,
+    readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<Vec<(u64, u64)>, D3D12XError> {
     let fits = |&(start, end): &(u64, u64)| end - start <= max_buffer_size;
     let tile_of = |&(gpu_va, size): &(u64, u64)| shared_tile_for_slice(gpu_va, size).filter(fits);
     let readable_tiles =
-        readable_page_ranges(slices.iter().filter_map(tile_of).collect(), page_store)?;
+        readable_page_ranges(slices.iter().filter_map(tile_of).collect(), readability)?;
     let exact: BTreeSet<(u64, u64)> = slices
         .iter()
         .filter(|slice| tile_of(slice).is_none_or(|tile| !readable_tiles.contains(&tile)))
         .filter_map(|&(gpu_va, size)| align_slice_to_pages(gpu_va, size))
         .filter(fits)
         .collect();
-    let readable_exact = readable_page_ranges(exact, page_store)?;
+    let readable_exact = readable_page_ranges(exact, readability)?;
     Ok(readable_tiles.into_iter().chain(readable_exact).collect())
 }
 
@@ -334,7 +333,7 @@ impl PooledRawUmaBindings {
 
     pub(crate) fn retain_readable(
         &mut self,
-        page_store: Option<&dyn PhysicalPageStore>,
+        readability: &LiveUmaReadabilityMap<'_>,
     ) -> Result<(), D3D12XError> {
         if self.is_empty() {
             return Ok(());
@@ -353,7 +352,7 @@ impl PooledRawUmaBindings {
         for &va in &root_keys {
             ranges.push((va, to_len(ROOT_VIEW_WINDOW_BYTES)));
         }
-        let readable = probe_live_uma_ranges(&ranges, page_store, |&range| range)?;
+        let readable = probe_live_uma_ranges(&ranges, readability, |&range| range)?;
         let mut flags = readable.into_iter();
         for key in desc_keys {
             if !flags.next().unwrap_or(false) {

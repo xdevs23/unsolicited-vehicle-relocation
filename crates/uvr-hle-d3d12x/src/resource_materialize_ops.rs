@@ -19,6 +19,7 @@ use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp,
     RecordedDrawState, RecordedIndirectTarget, RootBindingView, RootViewSource,
 };
+use crate::uma_readability::LiveUmaReadabilityMap;
 
 pub(crate) struct UnmaterializedOps {
     pub(crate) resource_handles: Vec<u64>,
@@ -318,6 +319,7 @@ pub(crate) fn materialize_recorded_ops_resources(
     dev_handle: u64,
     recorded_ops: Arc<[RecordedCmdOp]>,
     live_guest_mem: bool,
+    readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<UncoveredHeapStaging, D3D12XError> {
     let UnmaterializedOps {
         resource_handles: pending,
@@ -338,6 +340,7 @@ pub(crate) fn materialize_recorded_ops_resources(
             dev_handle,
             recorded_ops,
             uncovered_raw_slices,
+            readability,
         )
     } else {
         Ok(UncoveredHeapStaging::Collect)

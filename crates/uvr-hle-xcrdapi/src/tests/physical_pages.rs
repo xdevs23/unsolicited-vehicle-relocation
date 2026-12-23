@@ -170,8 +170,8 @@ impl PhysicalPageStore for MockPhysicalPageStore {
         _pool_va: u64,
         _pool_page_count: u32,
         _batches: &[PageMappingBatch<'_>],
-    ) -> Result<(), RuntimeError> {
-        Ok(())
+    ) -> Result<Vec<(u64, u64)>, RuntimeError> {
+        Ok(Vec::new())
     }
 }
 

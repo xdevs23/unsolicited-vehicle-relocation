@@ -9,6 +9,7 @@ use uvr_runtime_core::{DxMetricKind, IoMetricKind, MissingApiKind, ShaderCompile
 
 use crate::guest_clock::GuestClockTotals;
 use crate::monitor_audio::AudioTotals;
+use crate::monitor_submit::{SubmitCounters, SubmitTotals};
 use crate::monitor_uma::{UmaCounters, UmaTotals};
 
 #[derive(Debug, Clone, Copy)]
@@ -43,6 +44,7 @@ pub(crate) struct DxCounters {
     deferred_draw: AtomicU64,
     trace_dropped: AtomicU64,
     uma: UmaCounters,
+    submit_profile: SubmitCounters,
 }
 
 pub(crate) fn add_counter(counter: &AtomicU64, delta: u64) {
@@ -114,6 +116,14 @@ impl DxCounters {
                 self.uma.record_source_bytes(source, count);
                 return;
             }
+            DxMetricKind::SubmitStageMicros(stage) => {
+                self.submit_profile.record_stage_micros(stage, count);
+                return;
+            }
+            DxMetricKind::UmaSync(sync_counter) => {
+                self.submit_profile.record_sync_counter(sync_counter, count);
+                return;
+            }
             DxMetricKind::DirtyLogOverflow => {
                 self.uma.record_dirty_log_overflows(count);
                 return;
@@ -160,6 +170,7 @@ impl DxCounters {
             gpu_work_inflight: self.gpu_work_inflight.load(Ordering::Relaxed),
             deferred_draw: self.deferred_draw.load(Ordering::Relaxed),
             uma: self.uma.snapshot(),
+            submit_profile: self.submit_profile.snapshot(),
         }
     }
 }
@@ -189,6 +200,8 @@ pub(crate) struct DxTotals {
     pub(crate) deferred_draw: u64,
     #[serde(flatten)]
     pub(crate) uma: UmaTotals,
+    #[serde(flatten)]
+    pub(crate) submit_profile: SubmitTotals,
 }
 
 #[repr(align(64))]
@@ -359,8 +372,8 @@ pub(crate) fn assemble_metrics_snapshot(
     let rates = baseline.map_or(MetricRates::ZERO, |prev| {
         compute_rates(
             totals.t_ms.saturating_sub(prev.at_ms),
-            prev.dx,
-            totals.dx,
+            &prev.dx,
+            &totals.dx,
             prev.io,
             totals.io,
         )
@@ -429,8 +442,8 @@ impl MetricRates {
 
 const fn compute_rates(
     dt_ms: u64,
-    prev_dx: DxTotals,
-    dx: DxTotals,
+    prev_dx: &DxTotals,
+    dx: &DxTotals,
     prev_io: IoTotals,
     io: IoTotals,
 ) -> MetricRates {

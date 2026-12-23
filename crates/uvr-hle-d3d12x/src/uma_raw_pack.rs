@@ -2,13 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use uvr_runtime_core::PhysicalPageStore;
+use uvr_runtime_core::{PhysicalPageStore, SubmitStage};
 
 use crate::error::D3D12XError;
 use crate::parallel_work::run_indexed_parallel;
-use crate::uma_read::{
-    append_aligned_uma_slice, probe_live_uma_ranges, read_live_uma_bounded, read_live_uma_bytes,
-};
+use crate::uma_read::{LiveUmaSource, append_aligned_uma_slice, read_live_uma_bytes_from};
+use crate::uma_readability::{LiveUmaReadabilityMap, classify_live_uma_ranges};
 
 const NATURAL_SLICE_ALIGN: usize = 16;
 const NATURAL_SLICE_ALIGN_U64: u64 = 16;
@@ -31,6 +30,7 @@ struct RawUmaSpan {
     start: u64,
     end: u64,
     alignment: SpanAlignment,
+    source: LiveUmaSource,
     slices: Vec<(u64, u64)>,
 }
 
@@ -70,8 +70,10 @@ fn push_coalesced_span(
     size: u64,
     end: u64,
     alignment: SpanAlignment,
+    source: LiveUmaSource,
 ) {
     if let Some(last) = spans.last_mut()
+        && last.source == source
         && gpu_va <= last.end
         && isize::try_from(last.end.max(end) - last.start).is_ok()
     {
@@ -82,6 +84,7 @@ fn push_coalesced_span(
             start: gpu_va,
             end,
             alignment,
+            source,
             slices: vec![(gpu_va, size)],
         });
     }
@@ -92,7 +95,7 @@ fn coalesce_readable_raw_spans(
     vb_ib_raw_slices: &BTreeSet<(u64, u64)>,
     entry_align: usize,
     max_buffer_size: Option<u64>,
-    page_store: Option<&dyn PhysicalPageStore>,
+    readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<Vec<RawUmaSpan>, D3D12XError> {
     debug_assert!(entry_align.is_power_of_two());
     let align_u64 = u64::try_from(entry_align).map_err(|_| D3D12XError::OutOfMemory)?;
@@ -121,14 +124,15 @@ fn coalesce_readable_raw_spans(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let flags = probe_live_uma_ranges(&candidates, page_store, |cand| (cand.gpu_va, cand.len))?;
+    let sources =
+        classify_live_uma_ranges(&candidates, readability, |cand| (cand.gpu_va, cand.len))?;
     let mut aligned_spans: Vec<RawUmaSpan> = Vec::new();
     let mut unaligned_spans: Vec<RawUmaSpan> = Vec::new();
     let mut natural_spans: Vec<RawUmaSpan> = Vec::new();
-    for (cand, readable) in candidates.iter().zip(flags) {
-        if !readable {
+    for (cand, source) in candidates.iter().zip(sources) {
+        let Some(source) = source else {
             continue;
-        }
+        };
         match cand.alignment {
             SpanAlignment::Entry => {
                 if cand.gpu_va.is_multiple_of(align_u64) {
@@ -138,12 +142,14 @@ fn coalesce_readable_raw_spans(
                         cand.size,
                         cand.end,
                         SpanAlignment::Entry,
+                        source,
                     );
                 } else {
                     unaligned_spans.push(RawUmaSpan {
                         start: cand.gpu_va,
                         end: cand.end,
                         alignment: SpanAlignment::Entry,
+                        source,
                         slices: vec![(cand.gpu_va, cand.size)],
                     });
                 }
@@ -155,6 +161,7 @@ fn coalesce_readable_raw_spans(
                     cand.size,
                     cand.end,
                     SpanAlignment::Natural,
+                    source,
                 );
             }
         }
@@ -207,7 +214,7 @@ fn load_raw_uma_span(
     page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<LoadedUmaSpan, D3D12XError> {
     let len = usize::try_from(span.end - span.start).map_err(|_| D3D12XError::OutOfMemory)?;
-    if let Some(span_bytes) = read_live_uma_bytes(span.start, len, page_store)? {
+    if let Some(span_bytes) = read_live_uma_bytes_from(span.source, span.start, len, page_store)? {
         return Ok(LoadedUmaSpan::Coalesced(span_bytes));
     }
     if span.slices.len() <= 1 {
@@ -218,7 +225,9 @@ fn load_raw_uma_span(
         let Ok(slice_len) = usize::try_from(size) else {
             continue;
         };
-        if let Some(slice_bytes) = read_live_uma_bytes(gpu_va, slice_len, page_store)? {
+        if let Some(slice_bytes) =
+            read_live_uma_bytes_from(span.source, gpu_va, slice_len, page_store)?
+        {
             loaded.push(((gpu_va, size), slice_bytes));
         }
     }
@@ -230,7 +239,7 @@ pub(crate) fn pack_raw_uma_slices(
     vb_ib_raw_slices: &BTreeSet<(u64, u64)>,
     entry_align: usize,
     max_buffer_size: Option<u64>,
-    page_store: Option<&dyn PhysicalPageStore>,
+    readability: &LiveUmaReadabilityMap<'_>,
     bytes: &mut Vec<u8>,
 ) -> Result<HashMap<(u64, u64), u64>, D3D12XError> {
     let spans = coalesce_readable_raw_spans(
@@ -238,13 +247,32 @@ pub(crate) fn pack_raw_uma_slices(
         vb_ib_raw_slices,
         entry_align,
         max_buffer_size,
-        page_store,
+        readability,
     )?;
     if spans.is_empty() {
         return Ok(HashMap::new());
     }
+    let slice_count = raw_slices.len() + vb_ib_raw_slices.len();
+    readability.profile().time(SubmitStage::ReadHash, || {
+        load_and_append_raw_spans(
+            spans,
+            slice_count,
+            entry_align,
+            readability.page_store(),
+            bytes,
+        )
+    })
+}
+
+fn load_and_append_raw_spans(
+    spans: Vec<RawUmaSpan>,
+    slice_count: usize,
+    entry_align: usize,
+    page_store: Option<&dyn PhysicalPageStore>,
+    bytes: &mut Vec<u8>,
+) -> Result<HashMap<(u64, u64), u64>, D3D12XError> {
     let loaded_spans = run_indexed_parallel(&spans, |span| load_raw_uma_span(span, page_store))?;
-    let mut offsets = HashMap::with_capacity(raw_slices.len() + vb_ib_raw_slices.len());
+    let mut offsets = HashMap::with_capacity(slice_count);
     for (span, loaded) in spans.into_iter().zip(loaded_spans) {
         match loaded {
             LoadedUmaSpan::Coalesced(span_bytes) => {
@@ -331,7 +359,7 @@ fn group_bounded_uma_vas(
 fn load_bounded_va_group(
     vas: &[u64],
     max_view_u64: u64,
-    page_store: Option<&dyn PhysicalPageStore>,
+    readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<LoadedBoundedVaGroup, D3D12XError> {
     let mut chunks = Vec::new();
     let mut unreadable_vas = Vec::new();
@@ -341,7 +369,7 @@ fn load_bounded_va_group(
         let span_end = last_va.saturating_add(max_view_u64);
         let span_len =
             usize::try_from(span_end - span_start).map_err(|_| D3D12XError::OutOfMemory)?;
-        let Some(span_bytes) = read_live_uma_bounded(span_start, span_len, page_store)? else {
+        let Some(span_bytes) = readability.read_bounded(span_start, span_len)? else {
             unreadable_vas.push(span_start);
             remaining = rest;
             continue;
@@ -376,7 +404,7 @@ pub(crate) fn pack_bounded_uma_vas(
     max_view_bytes: usize,
     entry_align: usize,
     max_buffer_size: Option<u64>,
-    page_store: Option<&dyn PhysicalPageStore>,
+    readability: &LiveUmaReadabilityMap<'_>,
     bytes: &mut Vec<u8>,
 ) -> Result<PackedBoundedUmaVas, D3D12XError> {
     debug_assert!(entry_align.is_power_of_two());
@@ -398,7 +426,7 @@ pub(crate) fn pack_bounded_uma_vas(
     let max_span_len = max_buffer_size.map_or(max_isize_u64, |max| max.min(max_isize_u64));
     let groups = group_bounded_uma_vas(vas, max_view_u64, entry_align_u64, max_span_len);
     let loaded_groups = run_indexed_parallel(&groups, |group| {
-        load_bounded_va_group(&group.vas, max_view_u64, page_store)
+        load_bounded_va_group(&group.vas, max_view_u64, readability)
     })?;
     let mut offsets = HashMap::with_capacity(vas.len());
     let mut unreadable_vas = Vec::new();

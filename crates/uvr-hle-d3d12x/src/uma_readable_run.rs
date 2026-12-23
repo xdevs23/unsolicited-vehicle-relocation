@@ -6,8 +6,7 @@ use uvr_runtime_core::PhysicalPageStore;
 use crate::buffer_page_sync::BUFFER_SYNC_PAGE_SIZE;
 use crate::error::D3D12XError;
 use crate::uma_read::{LiveUmaSource, map_page_store_read_err, probe_live_uma_region};
-
-const PAGE_STORE_SNAPSHOT_MIN_PAGES: u64 = 64;
+use crate::uma_readability::LiveUmaReadabilityMap;
 
 pub(crate) fn probe_page_store_range(
     store: &dyn PhysicalPageStore,
@@ -136,112 +135,96 @@ fn scan_host_gap_pages(
     Ok(())
 }
 
-fn probe_runs_with_ps_map(
-    addr: u64,
-    len_u64: u64,
-    end: u64,
-    page_count: u64,
-    ps_map: &ReadableVmaMap,
-    host_map: Option<&ReadableVmaMap>,
-) -> Result<Vec<ReadableRun>, D3D12XError> {
-    if ps_map.contains_range(addr, len_u64) {
-        return Ok(vec![ReadableRun {
-            source: LiveUmaSource::PageStore,
-            skipped_pages: 0,
-            pages: page_count,
-        }]);
+fn append_host_runs(
+    readability: &LiveUmaReadabilityMap<'_>,
+    bounds: RunBounds,
+    first_page: u64,
+    end_page: u64,
+    out: &mut Vec<ReadableRun>,
+) -> Result<(), D3D12XError> {
+    if end_page <= first_page {
+        return Ok(());
     }
-    let bounds = RunBounds {
-        base_addr: addr,
-        total_end: end,
-        page_count,
+    let Some(host_map) = readability.host_vma_map() else {
+        return scan_host_gap_pages(
+            bounds.base_addr,
+            bounds.total_end,
+            first_page,
+            end_page,
+            out,
+        );
     };
-    let mut ps_runs = Vec::new();
+    let page_addr = |page: u64| {
+        bounds
+            .base_addr
+            .saturating_add(page.saturating_mul(BUFFER_SYNC_PAGE_SIZE))
+            .min(bounds.total_end)
+    };
     append_vma_runs(
-        ps_map,
+        host_map,
         bounds,
-        (addr, end),
-        LiveUmaSource::PageStore,
-        &mut ps_runs,
+        (page_addr(first_page), page_addr(end_page)),
+        LiveUmaSource::HostProcess,
+        out,
     );
-    let mut combined = Vec::with_capacity(ps_runs.len());
+    Ok(())
+}
+
+fn probe_runs_with_page_store_map(
+    page_store_map: &ReadableVmaMap,
+    readability: &LiveUmaReadabilityMap<'_>,
+    bounds: RunBounds,
+) -> Result<Vec<ReadableRun>, D3D12XError> {
+    let mut page_store_runs = Vec::new();
+    append_vma_runs(
+        page_store_map,
+        bounds,
+        (bounds.base_addr, bounds.total_end),
+        LiveUmaSource::PageStore,
+        &mut page_store_runs,
+    );
+    let mut combined = Vec::with_capacity(page_store_runs.len());
     let mut cursor_page = 0u64;
-    for run in ps_runs {
-        if run.skipped_pages > cursor_page {
-            let gap_start = addr.saturating_add(cursor_page.saturating_mul(BUFFER_SYNC_PAGE_SIZE));
-            let gap_end = addr
-                .saturating_add(run.skipped_pages.saturating_mul(BUFFER_SYNC_PAGE_SIZE))
-                .min(end);
-            if let Some(hmap) = host_map {
-                append_vma_runs(
-                    hmap,
-                    bounds,
-                    (gap_start, gap_end),
-                    LiveUmaSource::HostProcess,
-                    &mut combined,
-                );
-            } else {
-                scan_host_gap_pages(addr, end, cursor_page, run.skipped_pages, &mut combined)?;
-            }
-        }
+    for run in page_store_runs {
+        append_host_runs(
+            readability,
+            bounds,
+            cursor_page,
+            run.skipped_pages,
+            &mut combined,
+        )?;
         push_run(&mut combined, run.source, run.skipped_pages, run.pages);
         cursor_page = run.skipped_pages.saturating_add(run.pages);
     }
-    if cursor_page < page_count {
-        let gap_start = addr.saturating_add(cursor_page.saturating_mul(BUFFER_SYNC_PAGE_SIZE));
-        if let Some(hmap) = host_map {
-            append_vma_runs(
-                hmap,
-                bounds,
-                (gap_start, end),
-                LiveUmaSource::HostProcess,
-                &mut combined,
-            );
-        } else {
-            scan_host_gap_pages(addr, end, cursor_page, page_count, &mut combined)?;
-        }
-    }
+    append_host_runs(
+        readability,
+        bounds,
+        cursor_page,
+        bounds.page_count,
+        &mut combined,
+    )?;
     Ok(combined)
 }
 
-fn scan_pages_individually(
-    addr: u64,
-    end: u64,
-    page_count: u64,
-    page_store: Option<&dyn PhysicalPageStore>,
-    host_map: Option<&ReadableVmaMap>,
+fn probe_runs_with_page_store_reads(
+    store: &dyn PhysicalPageStore,
+    readability: &LiveUmaReadabilityMap<'_>,
+    bounds: RunBounds,
 ) -> Result<Vec<ReadableRun>, D3D12XError> {
     let mut runs = Vec::new();
-    for page in 0..page_count {
-        let p_start = addr
-            .checked_add(
-                page.checked_mul(BUFFER_SYNC_PAGE_SIZE)
-                    .ok_or(D3D12XError::InvalidArgument)?,
-            )
+    for page in 0..bounds.page_count {
+        let start = page
+            .checked_mul(BUFFER_SYNC_PAGE_SIZE)
+            .and_then(|offset| bounds.base_addr.checked_add(offset))
             .ok_or(D3D12XError::InvalidArgument)?;
-        let p_end = p_start.saturating_add(BUFFER_SYNC_PAGE_SIZE).min(end);
-        let p_len_u64 = p_end.saturating_sub(p_start);
-        if p_len_u64 == 0 {
-            continue;
-        }
-        let p_len = usize::try_from(p_len_u64).map_err(|_| D3D12XError::OutOfMemory)?;
-        let ps_hit = if let Some(store) = page_store {
-            probe_page_store_range(store, p_start, p_len)?
-        } else {
-            None
-        };
-        let source = match ps_hit {
-            Some(true) => Some(LiveUmaSource::PageStore),
-            Some(false) => None,
-            None => match host_map {
-                Some(hmap) => hmap
-                    .contains_range(p_start, p_len_u64)
-                    .then_some(LiveUmaSource::HostProcess),
-                None => probe_live_uma_region(p_start, p_len, None)?,
-            },
-        };
-        if let Some(src) = source {
-            push_run(&mut runs, src, page, 1);
+        let end = start
+            .saturating_add(BUFFER_SYNC_PAGE_SIZE)
+            .min(bounds.total_end);
+        let len = usize::try_from(end - start).map_err(|_| D3D12XError::OutOfMemory)?;
+        match probe_page_store_range(store, start, len)? {
+            Some(true) => push_run(&mut runs, LiveUmaSource::PageStore, page, 1),
+            Some(false) => {}
+            None => append_host_runs(readability, bounds, page, page + 1, &mut runs)?,
         }
     }
     Ok(runs)
@@ -250,22 +233,30 @@ fn scan_pages_individually(
 pub(crate) fn probe_whole_run(
     addr: u64,
     len: usize,
-    page_store: Option<&dyn PhysicalPageStore>,
+    readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<Option<ReadableRun>, D3D12XError> {
     let pages = page_count_of(len)?;
-    Ok(
-        probe_live_uma_region(addr, len, page_store)?.map(|source| ReadableRun {
-            source,
-            skipped_pages: 0,
-            pages,
-        }),
-    )
+    let last_addr = u64::try_from(len)
+        .ok()
+        .and_then(|len| addr.checked_add(len.checked_sub(1)?));
+    let source = match (readability.page_store_map(), last_addr) {
+        (Some(mapped), Some(last_addr)) if mapped.contains_range(addr, 1) => mapped
+            .contains_range(last_addr, 1)
+            .then_some(LiveUmaSource::PageStore),
+        (Some(_), _) => probe_live_uma_region(addr, len, None)?,
+        (None, _) => probe_live_uma_region(addr, len, readability.page_store())?,
+    };
+    Ok(source.map(|source| ReadableRun {
+        source,
+        skipped_pages: 0,
+        pages,
+    }))
 }
 
 pub(crate) fn probe_readable_runs(
     addr: u64,
     len: usize,
-    page_store: Option<&dyn PhysicalPageStore>,
+    readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<Vec<ReadableRun>, D3D12XError> {
     if len == 0 {
         return Ok(Vec::new());
@@ -277,50 +268,24 @@ pub(crate) fn probe_readable_runs(
         };
     }
     let page_count = page_count_of(len)?;
-    if page_count == 1 {
-        return Ok(probe_live_uma_region(addr, len, page_store)?
-            .map(|source| ReadableRun {
-                source,
-                skipped_pages: 0,
-                pages: 1,
-            })
-            .into_iter()
-            .collect());
-    }
     let len_u64 = u64::try_from(len).map_err(|_| D3D12XError::OutOfMemory)?;
-    let Some(end) = addr.checked_add(len_u64) else {
+    let Some(total_end) = addr.checked_add(len_u64) else {
         return Ok(Vec::new());
     };
-    let host_map = ReadableVmaMap::snapshot_current_process();
-    if page_store.is_none() {
-        if let Some(hmap) = host_map.as_ref() {
-            let bounds = RunBounds {
-                base_addr: addr,
-                total_end: end,
-                page_count,
-            };
-            let mut runs = Vec::new();
-            append_vma_runs(
-                hmap,
-                bounds,
-                (addr, end),
-                LiveUmaSource::HostProcess,
-                &mut runs,
-            );
-            return Ok(runs);
-        }
-        return scan_pages_individually(addr, end, page_count, None, None);
+    let bounds = RunBounds {
+        base_addr: addr,
+        total_end,
+        page_count,
+    };
+    if let Some(page_store_map) = readability.page_store_map() {
+        return probe_runs_with_page_store_map(page_store_map, readability, bounds);
     }
-    if page_count > PAGE_STORE_SNAPSHOT_MIN_PAGES
-        && let Some(store) = page_store
-        && let Some(intervals) = store
-            .snapshot_mapped_virtual_ranges()
-            .map_err(|_| D3D12XError::RuntimeFault)?
-    {
-        let ps_map = ReadableVmaMap::from_intervals(intervals);
-        return probe_runs_with_ps_map(addr, len_u64, end, page_count, &ps_map, host_map.as_ref());
+    if let Some(store) = readability.page_store() {
+        return probe_runs_with_page_store_reads(store, readability, bounds);
     }
-    scan_pages_individually(addr, end, page_count, page_store, host_map.as_ref())
+    let mut runs = Vec::new();
+    append_host_runs(readability, bounds, 0, page_count, &mut runs)?;
+    Ok(runs)
 }
 
 #[cfg(test)]

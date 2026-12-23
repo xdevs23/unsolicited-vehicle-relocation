@@ -19,13 +19,14 @@ use super::alias::AliasSync;
 use super::plan::{LiveUmaRunInput, PlanLiveUmaStep, PlannedSubRun, plan_live_uma_start};
 #[cfg(target_os = "linux")]
 use super::{ArmedPageSpan, DirtyTrackLogState, UmaDirtyTracker, update_armed_spans};
-#[cfg(target_os = "linux")]
 use crate::buffer_page_sync::{
     BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun, BufferRunData, SourceFlushSnapshot,
     resolve_source_flushes,
 };
 #[cfg(target_os = "linux")]
 use crate::tests_guarded_pages::GuardedPages;
+#[cfg(target_os = "linux")]
+use crate::tests_live_uma_fixture::with_readability;
 #[cfg(target_os = "linux")]
 use crate::tests_uma_dirty_track::{buffer_handle, make_mock_device};
 
@@ -52,6 +53,7 @@ fn build_candidates(
                 byte_size,
                 dirty_generation: 1,
                 remap_seq: 0,
+                global_va_write_epoch: 0,
                 prev_digests: None,
                 armed_runs: Some(Arc::new(armed)),
                 runs: vec![BufferPageRun {
@@ -289,7 +291,7 @@ fn wide_window_map_fixed_remap_falls_back_only_on_remapped_buffer() {
         candidates: build_candidates(&gpu_dev, &specs, &armed_map),
         dirty_tracker: Some(Arc::clone(&tracker)),
     };
-    let res1 = resolve_source_flushes(&snap1, None)
+    let res1 = with_readability(None, |map| resolve_source_flushes(&snap1, map))
         .unwrap_or_else(|err| panic!("initial resolve failed: {err:?}"));
     apply_armed_commits(&mut armed_map, &res1.armed_commits);
     assert_eq!(res1.flushes.len(), 3);
@@ -311,7 +313,7 @@ fn wide_window_map_fixed_remap_falls_back_only_on_remapped_buffer() {
         candidates: build_candidates(&gpu_dev, &specs, &armed_map),
         dirty_tracker: Some(Arc::clone(&tracker)),
     };
-    let res2 = resolve_source_flushes(&snap2, None)
+    let res2 = with_readability(None, |map| resolve_source_flushes(&snap2, map))
         .unwrap_or_else(|err| panic!("post-remap resolve failed: {err:?}"));
     apply_armed_commits(&mut armed_map, &res2.armed_commits);
 
@@ -337,7 +339,7 @@ fn wide_window_map_fixed_remap_falls_back_only_on_remapped_buffer() {
         candidates: build_candidates(&gpu_dev, &specs, &armed_map),
         dirty_tracker: Some(Arc::clone(&tracker)),
     };
-    let res3 = resolve_source_flushes(&snap3, None)
+    let res3 = with_readability(None, |map| resolve_source_flushes(&snap3, map))
         .unwrap_or_else(|err| panic!("post-rearm clean resolve failed: {err:?}"));
     assert_eq!(res3.flushes.len(), 0);
 
@@ -348,7 +350,7 @@ fn wide_window_map_fixed_remap_falls_back_only_on_remapped_buffer() {
         candidates: build_candidates(&gpu_dev, &specs, &armed_map),
         dirty_tracker: Some(tracker),
     };
-    let res4 = resolve_source_flushes(&snap4, None)
+    let res4 = with_readability(None, |map| resolve_source_flushes(&snap4, map))
         .unwrap_or_else(|err| panic!("post-rearm dirty resolve failed: {err:?}"));
     assert_eq!(res4.flushes.len(), 1);
     assert_eq!(res4.flushes[0].1, b1);

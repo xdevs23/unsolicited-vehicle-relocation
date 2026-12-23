@@ -28,11 +28,11 @@ use self::plan::{
 };
 pub(crate) use self::plan::{PlannedSubRun, plan_live_uma_sub_runs};
 use self::scan::{ScanVaRangeStep, scan_va_range_since_finish, scan_va_range_since_start};
-use self::spans::intersect_sorted_ranges;
 pub use self::spans::{ArmedPageSpan, RemappedPageSpan};
 pub(crate) use self::spans::{
-    BufferArmedCommit, BufferSyncCommits, RunCoverage, is_page_remapped_since, overlaps_sorted,
-    punch_out_armed_spans, split_run_by_armed, update_armed_spans, update_remapped_spans,
+    BufferArmedCommit, BufferSyncCommits, RunCoverage, intersect_sorted_ranges,
+    is_page_remapped_since, overlaps_sorted, punch_out_armed_spans, split_run_by_armed,
+    update_armed_spans, update_remapped_spans,
 };
 use crate::buffer_page_sync::coalesce_page_ranges;
 use crate::error::D3D12XError;
@@ -105,10 +105,10 @@ struct UmaDirtyTrackerActor {
 }
 
 impl UmaDirtyTrackerActor {
-    fn new(page_tracker: Arc<PageDirtyTracker>) -> Self {
+    fn new(page_tracker: Arc<PageDirtyTracker>, dirty_log_evictions: Arc<AtomicU64>) -> Self {
         Self {
             page_tracker,
-            log: DirtyTrackLogState::default(),
+            log: DirtyTrackLogState::counting_evictions_in(dirty_log_evictions),
         }
     }
 
@@ -245,6 +245,7 @@ pub(crate) struct UmaDirtyTracker {
     page_tracker: Option<Arc<PageDirtyTracker>>,
     actor: OnceInit<Option<ActorHandle<DirtyTrackerCmd>>>,
     write_log_overflows: AtomicU64,
+    dirty_log_evictions: Arc<AtomicU64>,
 }
 
 impl UmaDirtyTracker {
@@ -254,11 +255,16 @@ impl UmaDirtyTracker {
             page_tracker: shared_page_tracker(),
             actor: OnceInit::new(),
             write_log_overflows: AtomicU64::new(0),
+            dirty_log_evictions: Arc::default(),
         }
     }
 
     pub(crate) fn take_write_log_overflows(&self) -> u64 {
         self.write_log_overflows.swap(0, Ordering::Relaxed)
+    }
+
+    pub(crate) fn take_dirty_log_evictions(&self) -> u64 {
+        self.dirty_log_evictions.swap(0, Ordering::Relaxed)
     }
 
     fn sync_page_store(
@@ -286,7 +292,10 @@ impl UmaDirtyTracker {
                 match spawn(
                     "uvr-uma-dirty",
                     Intake::unbounded(),
-                    UmaDirtyTrackerActor::new(Arc::clone(page_tracker)),
+                    UmaDirtyTrackerActor::new(
+                        Arc::clone(page_tracker),
+                        Arc::clone(&self.dirty_log_evictions),
+                    ),
                 ) {
                     Ok(handle) => Some(handle),
                     Err(err) => {

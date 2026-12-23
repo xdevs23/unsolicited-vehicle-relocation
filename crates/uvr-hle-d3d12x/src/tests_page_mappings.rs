@@ -21,6 +21,7 @@ use crate::queue_page_mappings::{D3D12PageMappingBatchRaw, D3D12PageMappingRange
 use crate::resource_materialize::ensure_resource_backing_gpu;
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
+use crate::tests_live_uma_fixture::remapped_by;
 use crate::tests_uma_image_sync_state::{
     SyncStateHarness, create_placed_tex, execute_cmd, guest_buf, placed_tex_desc, release_all,
     reset_cmd, setup_sync_harness, take_ops,
@@ -116,7 +117,7 @@ impl PhysicalPageStore for MockPageStore {
         pool_va: u64,
         pool_page_count: u32,
         batches: &[PageMappingBatch<'_>],
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<Vec<(u64, u64)>, RuntimeError> {
         let recorded_batches: Vec<_> = batches
             .iter()
             .map(|b| (b.destination_va, b.ranges.to_vec()))
@@ -140,7 +141,7 @@ impl PhysicalPageStore for MockPageStore {
                 status: ApiStatus::InvalidArgument,
             });
         }
-        Ok(())
+        Ok(remapped_by(batches))
     }
 }
 

@@ -3,9 +3,11 @@
 mod carrier_affinity;
 mod copy_mappings;
 mod hardening;
+mod mapped_intervals;
 mod page_store;
 mod physical;
 mod placeholder;
+mod same_pfn_remap;
 mod semantics;
 mod write_log;
 

@@ -260,6 +260,7 @@ impl D3D12TablesActor {
                 recorded_ops,
                 live_guest_mem,
                 uncovered_heap_staging,
+                map_version,
                 reply,
             } => {
                 reply.send(snapshot_submit_prep_on_tables(
@@ -269,6 +270,7 @@ impl D3D12TablesActor {
                     &recorded_ops,
                     live_guest_mem,
                     uncovered_heap_staging,
+                    map_version,
                 ));
             }
             SubmitTablesMsg::SelectUmaStagingAlloc {

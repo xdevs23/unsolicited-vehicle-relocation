@@ -1,19 +1,12 @@
 // SPDX-License-Identifier: MIT
 
 #[cfg(target_os = "linux")]
-use std::collections::HashSet;
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
-
-#[cfg(target_os = "linux")]
-use uvr_actor::reply_channel;
-
-#[cfg(target_os = "linux")]
-use uvr_gfx_core::{ContentDigest, DrawVariantKey};
+use std::{collections::HashSet, sync::Arc};
 
 #[cfg(target_os = "linux")]
 use super::{CountingLivePageStore, buffer_handle, make_mock_device, resolve_and_commit};
 use crate::abi::XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS;
+use crate::tests_live_uma_fixture::with_readability;
 #[cfg(target_os = "linux")]
 use crate::{
     buffer_dirty_track::{ArmedPageSpan, UmaDirtyTracker},
@@ -32,6 +25,10 @@ use crate::{
     tests_guarded_pages::{GuardedPages, SharedMemfdAlias},
     tests_raw_uma_heap_buffers::{make_dispatch_op, make_resource_heap},
 };
+#[cfg(target_os = "linux")]
+use uvr_actor::reply_channel;
+#[cfg(target_os = "linux")]
+use uvr_gfx_core::{ContentDigest, DrawVariantKey};
 
 #[cfg(target_os = "linux")]
 fn u64_from_usize(v: usize) -> u64 {
@@ -199,6 +196,7 @@ fn make_live_cand(
         byte_size: 2048,
         dirty_generation: 1,
         remap_seq: 0,
+        global_va_write_epoch: 0,
         prev_digests,
         armed_runs: Some(Arc::new(armed)),
         runs: vec![BufferPageRun {
@@ -379,7 +377,7 @@ fn failed_arm_and_overflow_rearm_preserve_coresident_dirty_bits() {
         candidates: overflow_cands,
         dirty_tracker: Some(Arc::clone(&tracker2)),
     };
-    let res_a = resolve_source_flushes(&snap_a, None)
+    let res_a = with_readability(None, |map| resolve_source_flushes(&snap_a, map))
         .unwrap_or_else(|err| panic!("overflow re-arm resolve failed: {err:?}"));
     assert_eq!(res_a.flushes.len(), 5);
 
@@ -397,7 +395,7 @@ fn failed_arm_and_overflow_rearm_preserve_coresident_dirty_bits() {
         )],
         dirty_tracker: Some(tracker2),
     };
-    let res_b = resolve_source_flushes(&snap_b, None)
+    let res_b = with_readability(None, |map| resolve_source_flushes(&snap_b, map))
         .unwrap_or_else(|err| panic!("co-resident buf_b resolve failed: {err:?}"));
     assert_eq!(res_b.flushes.len(), 1);
     assert_eq!(res_b.flushes[0].3[32], 0xEE);
@@ -453,12 +451,12 @@ fn concurrent_planners_sharing_uma_dirty_tracker_never_lose_dirty_bits() {
             let t_b = s.spawn(move || {
                 ready_tx.send(());
                 assert!(go_rx.recv().is_ok());
-                resolve_source_flushes(&snap_b, None)
+                with_readability(None, |map| resolve_source_flushes(&snap_b, map))
                     .unwrap_or_else(|err| panic!("thread B resolve failed: {err:?}"))
             });
             assert!(ready_rx.recv().is_ok());
             go_tx.send(());
-            let res_a = resolve_source_flushes(&snap_a, None)
+            let res_a = with_readability(None, |map| resolve_source_flushes(&snap_a, map))
                 .unwrap_or_else(|err| panic!("thread A resolve failed: {err:?}"));
             let res_b = t_b
                 .join()

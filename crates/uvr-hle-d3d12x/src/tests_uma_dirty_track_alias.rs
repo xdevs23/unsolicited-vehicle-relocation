@@ -9,8 +9,8 @@ mod linux_x86_64 {
     use uvr_gfx_core::{ContentDigest, DrawVariantKey};
     use uvr_hle_xmem::{XMemAddressSpace, XMemModule};
     use uvr_runtime_core::{
-        AliasedVirtualRangesVersioned, ApiModule, ApiStatus, PageMappingBatch, PhysicalPageStore,
-        RuntimeError, SymbolKey, WrittenVirtualRanges,
+        AliasedVirtualRangesVersioned, ApiModule, ApiStatus, MappedVirtualRanges, PageMappingBatch,
+        PhysicalPageStore, RuntimeError, SymbolKey, WrittenVirtualRanges,
     };
 
     use crate::abi::XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS;
@@ -104,7 +104,9 @@ mod linux_x86_64 {
             self.inner.read_virtual_range(va, out)
         }
 
-        fn snapshot_mapped_virtual_ranges(&self) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
+        fn snapshot_mapped_virtual_ranges(
+            &self,
+        ) -> Result<Option<MappedVirtualRanges>, RuntimeError> {
             self.inner.snapshot_mapped_virtual_ranges()
         }
 
@@ -151,7 +153,7 @@ mod linux_x86_64 {
             pool_va: u64,
             pool_page_count: u32,
             batches: &[PageMappingBatch<'_>],
-        ) -> Result<(), RuntimeError> {
+        ) -> Result<Vec<(u64, u64)>, RuntimeError> {
             self.inner
                 .copy_page_mappings(pool_va, pool_page_count, batches)
         }

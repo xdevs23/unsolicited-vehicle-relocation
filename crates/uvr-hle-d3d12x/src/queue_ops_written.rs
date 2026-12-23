@@ -17,15 +17,42 @@ pub(crate) struct TranslatedOps {
     pub ops: Vec<RecordedGpuOp>,
     pub written_images: Vec<ImageHandle>,
     pub written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
+    pub possibly_written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
+    pub used_global_va_table: bool,
     pub query_value_writes: Vec<(usize, PendingValueWrite)>,
     pub deferred_draws: u64,
+}
+
+#[derive(Default)]
+struct BufferPageSet(HashMap<BufferHandle, Vec<(u64, u64)>>);
+
+impl BufferPageSet {
+    fn push_bytes(&mut self, buf: BufferHandle, offset: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let start_page = offset / BUFFER_SYNC_PAGE_SIZE;
+        let end_page = offset.saturating_add(size).div_ceil(BUFFER_SYNC_PAGE_SIZE);
+        self.0.entry(buf).or_default().push((start_page, end_page));
+    }
+
+    fn into_coalesced(self) -> Vec<(BufferHandle, Vec<(u64, u64)>)> {
+        self.0
+            .into_iter()
+            .map(|(buf, mut ranges)| {
+                coalesce_page_ranges(&mut ranges);
+                (buf, ranges)
+            })
+            .collect()
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct WrittenResources {
     seen_images: HashSet<ImageHandle>,
     images: Vec<ImageHandle>,
-    buffer_pages: HashMap<BufferHandle, Vec<(u64, u64)>>,
+    buffer_pages: BufferPageSet,
+    possible_buffer_pages: BufferPageSet,
     query_value_writes: Vec<(usize, PendingValueWrite)>,
     used_resource_heaps: HashSet<u64>,
 }
@@ -38,16 +65,31 @@ impl WrittenResources {
     }
 
     pub(crate) fn push_buffer_range(&mut self, buf: BufferHandle, offset: u64, size: u64) {
-        if size == 0 {
-            return;
+        self.buffer_pages.push_bytes(buf, offset, size);
+    }
+
+    pub(crate) fn push_possible_buffer_range(&mut self, buf: BufferHandle, offset: u64, size: u64) {
+        self.possible_buffer_pages.push_bytes(buf, offset, size);
+    }
+
+    fn push_possible_resource_write(
+        &mut self,
+        tables: &ObjectTables,
+        resource_handle: u64,
+        offset: u64,
+        size: u64,
+    ) {
+        if let Some(res) = tables.resources.get(&resource_handle)
+            && let Some(buf) = res.gpu_buffer
+        {
+            let remaining = res.byte_size.saturating_sub(offset);
+            let written = if size == 0 {
+                remaining
+            } else {
+                size.min(remaining)
+            };
+            self.possible_buffer_pages.push_bytes(buf, offset, written);
         }
-        let end_byte = offset.saturating_add(size);
-        let start_page = offset / BUFFER_SYNC_PAGE_SIZE;
-        let end_page = (end_byte - 1) / BUFFER_SYNC_PAGE_SIZE + 1;
-        self.buffer_pages
-            .entry(buf)
-            .or_default()
-            .push((start_page, end_page));
     }
 
     pub(crate) fn push_query_value_write(&mut self, op_index: usize, write: PendingValueWrite) {
@@ -84,6 +126,33 @@ impl WrittenResources {
                         self.push_image(img);
                     }
                 }
+                for slot_idx in &heap.uav_buffer_slots {
+                    match heap.decoded_guest_slots.get(slot_idx) {
+                        Some(&CbvSrvUavDescriptor::Buffer {
+                            resource_handle,
+                            offset,
+                            size,
+                            ..
+                        }) => {
+                            self.push_possible_resource_write(
+                                tables,
+                                resource_handle,
+                                offset,
+                                size,
+                            );
+                        }
+                        Some(&CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size, .. }) => {
+                            if let Some((buf, offset)) = tables
+                                .devices
+                                .get(&dev_handle)
+                                .and_then(|dev| dev.raw_uma_heap_buffers.resolve(gpu_va, size))
+                            {
+                                self.possible_buffer_pages.push_bytes(buf, offset, size);
+                            }
+                        }
+                        Some(CbvSrvUavDescriptor::Image { .. }) | None => {}
+                    }
+                }
             }
         }
     }
@@ -92,19 +161,14 @@ impl WrittenResources {
         self,
         ops: Vec<RecordedGpuOp>,
         deferred_draws: u64,
+        used_global_va_table: bool,
     ) -> TranslatedOps {
-        let written_buffer_pages = self
-            .buffer_pages
-            .into_iter()
-            .map(|(buf, mut ranges)| {
-                coalesce_page_ranges(&mut ranges);
-                (buf, ranges)
-            })
-            .collect();
         TranslatedOps {
             ops,
             written_images: self.images,
-            written_buffer_pages,
+            written_buffer_pages: self.buffer_pages.into_coalesced(),
+            possibly_written_buffer_pages: self.possible_buffer_pages.into_coalesced(),
+            used_global_va_table,
             query_value_writes: self.query_value_writes,
             deferred_draws,
         }
@@ -121,11 +185,18 @@ pub(crate) fn collect_uav_writes(
     written: &mut WrittenResources,
 ) {
     for view in bindings.root_views {
-        if view.kind == RootViewKind::Uav
-            && let RootViewSource::RawUma { gpu_va } = view.source
-            && let Some((buf, offset, range)) = pooled_raw_uma.resolve_root_view(gpu_va)
-        {
-            written.push_buffer_range(buf, offset, range);
+        if view.kind != RootViewKind::Uav {
+            continue;
+        }
+        match view.source {
+            RootViewSource::RawUma { gpu_va } => {
+                if let Some((buf, offset, range)) = pooled_raw_uma.resolve_root_view(gpu_va) {
+                    written.push_buffer_range(buf, offset, range);
+                }
+            }
+            RootViewSource::Resource { handle, offset } => {
+                written.push_possible_resource_write(tables, handle, offset, 0);
+            }
         }
     }
     desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| match desc {
@@ -152,6 +223,13 @@ pub(crate) fn collect_uav_writes(
                 written.push_buffer_range(buf, offset, size);
             }
         }
+        CbvSrvUavDescriptor::Buffer {
+            resource_handle,
+            offset,
+            size,
+            is_uav: true,
+            ..
+        } => written.push_possible_resource_write(tables, resource_handle, offset, size),
         _ => {}
     });
     written.record_resource_heap(tables, dev_handle, bindings);

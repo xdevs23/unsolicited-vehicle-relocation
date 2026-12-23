@@ -336,6 +336,7 @@ pub(crate) enum SubmitTablesMsg {
         recorded_ops: Arc<[RecordedCmdOp]>,
         live_guest_mem: bool,
         uncovered_heap_staging: UncoveredHeapStaging,
+        map_version: Option<u64>,
         reply: ReplySender<Result<SubmitSnapshotOutput, D3D12XError>>,
     },
     SelectUmaStagingAlloc {

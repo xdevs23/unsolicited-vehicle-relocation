@@ -66,6 +66,8 @@ impl XMemArena {
             })
             .reservation
             .aligned_base;
+        self.mapped_intervals.insert(base, end);
+        self.mapped_intervals.insert_reserved(base, end);
         self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_add(alloc_size);
         self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_add(alloc_size);
         Ok(inserted_base)
@@ -74,6 +76,10 @@ impl XMemArena {
     pub(crate) fn take_heap(&mut self, address: u64) -> Option<HeapAllocation> {
         let alloc = self.heap_allocs.remove(&address)?;
         let size = alloc.reservation.usable_size;
+        self.mapped_intervals
+            .remove(address, address.saturating_add(size));
+        self.mapped_intervals
+            .remove_reserved(address, address.saturating_add(size));
         self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_sub(size);
         self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_sub(size);
         Some(alloc)
@@ -82,6 +88,10 @@ impl XMemArena {
     pub(crate) fn restore_heap(&mut self, alloc: HeapAllocation) {
         let base = alloc.reservation.aligned_base;
         let size = alloc.reservation.usable_size;
+        self.mapped_intervals
+            .insert(base, base.saturating_add(size));
+        self.mapped_intervals
+            .insert_reserved(base, base.saturating_add(size));
         self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_add(size);
         self.committed_virtual_bytes = self.committed_virtual_bytes.saturating_add(size);
         if self.heap_allocs.insert(base, alloc).is_some() {

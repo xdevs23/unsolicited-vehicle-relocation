@@ -33,6 +33,7 @@ use crate::state::{
 };
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::render_present_tests::ok_slot;
+use crate::tests_live_uma_fixture::with_readability;
 use crate::tests_resource_heap_sync::{
     HEAP_MARKER, bind_heap_on_cmd, create_comp_pso, create_live_resource_heap,
     create_queue_alloc_cmd, setup_module, submit_list_live, write_cbv_live,
@@ -86,6 +87,7 @@ pub(crate) fn make_resource_heap(dev_handle: u64, num_descriptors: u32) -> Descr
         decoded_guest_slots: HashMap::new(),
         explicit_null_slots: HashSet::new(),
         uav_image_slots: HashMap::new(),
+        uav_buffer_slots: HashSet::new(),
         buffer_slots: HashMap::new(),
         uncovered_raw_uma_slots: HashSet::new(),
         pending_uma_image_resources: HashSet::new(),
@@ -278,9 +280,10 @@ fn dirty_page_sync_commits_digests_and_uploads_only_modified_page() {
         true,
         &crate::raw_uma_bindings::PooledRawUmaBindings::default(),
         &mut desc_cache,
+        None,
     )
     .unwrap_or_else(|err| panic!("first snapshot_source_flushes failed: {err:?}"));
-    let resolved1 = resolve_source_flushes(&snap1, None)
+    let resolved1 = with_readability(None, |map| resolve_source_flushes(&snap1, map))
         .unwrap_or_else(|err| panic!("first resolve_source_flushes failed: {err:?}"));
     assert_eq!(resolved1.flushes.len(), 1);
     assert_eq!(resolved1.flushes[0].1, span_buf);
@@ -298,9 +301,10 @@ fn dirty_page_sync_commits_digests_and_uploads_only_modified_page() {
         true,
         &crate::raw_uma_bindings::PooledRawUmaBindings::default(),
         &mut desc_cache,
+        None,
     )
     .unwrap_or_else(|err| panic!("second snapshot_source_flushes failed: {err:?}"));
-    let resolved2 = resolve_source_flushes(&snap2, None)
+    let resolved2 = with_readability(None, |map| resolve_source_flushes(&snap2, map))
         .unwrap_or_else(|err| panic!("second resolve_source_flushes failed: {err:?}"));
     assert!(resolved2.flushes.is_empty());
     assert!(resolved2.digest_commits.is_empty());
@@ -316,9 +320,10 @@ fn dirty_page_sync_commits_digests_and_uploads_only_modified_page() {
         true,
         &crate::raw_uma_bindings::PooledRawUmaBindings::default(),
         &mut desc_cache,
+        None,
     )
     .unwrap_or_else(|err| panic!("third snapshot_source_flushes failed: {err:?}"));
-    let resolved3 = resolve_source_flushes(&snap3, None)
+    let resolved3 = with_readability(None, |map| resolve_source_flushes(&snap3, map))
         .unwrap_or_else(|err| panic!("third resolve_source_flushes failed: {err:?}"));
     assert_eq!(resolved3.flushes.len(), 1);
     assert_eq!(resolved3.flushes[0].1, span_buf);

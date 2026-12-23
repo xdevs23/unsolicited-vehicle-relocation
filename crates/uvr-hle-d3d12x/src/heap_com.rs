@@ -148,6 +148,7 @@ fn new_descriptor_heap_state(
         decoded_guest_slots: HashMap::new(),
         explicit_null_slots: HashSet::new(),
         uav_image_slots: HashMap::new(),
+        uav_buffer_slots: HashSet::new(),
         buffer_slots: HashMap::new(),
         uncovered_raw_uma_slots: HashSet::new(),
         pending_uma_image_resources: HashSet::new(),

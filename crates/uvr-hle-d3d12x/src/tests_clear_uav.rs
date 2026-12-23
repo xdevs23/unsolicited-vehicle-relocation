@@ -160,6 +160,7 @@ fn assert_fill_flush_is_baseline_only(
         false,
         &crate::raw_uma_bindings::PooledRawUmaBindings::default(),
         &mut cache,
+        None,
     ) else {
         panic!("snapshot source flushes");
     };

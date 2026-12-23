@@ -4,12 +4,12 @@ use uvr_runtime_core::{MemoryProtect, MemoryRegionInfo};
 
 use crate::abi::{
     MEM_COMMIT, MEM_FREE, MEM_PRIVATE, MEM_RESERVE, MemoryBasicInformation, PAGE_NOACCESS,
-    PAGE_READWRITE, WorkingSetStatistics, align_down, memory_protect_to_linux_prot,
+    PAGE_READWRITE, WorkingSetStatistics, align_down,
 };
-use crate::arena::{PageState, VirtualRegion, XMemArena};
+use crate::arena::{VirtualRegion, XMemArena};
 use crate::error::XmemError;
 use crate::pressure::HostMemorySnapshot;
-use crate::sys::{PROT_READ, host_page_size};
+use crate::sys::host_page_size;
 
 impl XMemArena {
     fn build_virtual_mbi(
@@ -204,58 +204,5 @@ impl XMemArena {
             reserved1: 0,
             reserved_tail: [0; 5],
         }
-    }
-
-    #[must_use]
-    pub fn mapped_virtual_ranges(&self) -> Vec<(u64, u64)> {
-        let mut ranges = Vec::with_capacity(self.heap_allocs.len() + self.regions.len());
-        for (&base, alloc) in &self.heap_allocs {
-            if let Some(end) = base.checked_add(alloc.reservation.usable_size)
-                && end > base
-            {
-                ranges.push((base, end));
-            }
-        }
-        for region in self.regions.values() {
-            let step = region.step_bytes;
-            if step == 0 {
-                continue;
-            }
-            let mut run_start: Option<u64> = None;
-            let mut run_end: u64 = 0;
-            for (idx, &page_state) in region.pages.iter().enumerate() {
-                let backed = match page_state {
-                    PageState::MappedPhysical { pfn, .. } => {
-                        self.slabs.io_target_for_mapped(pfn).is_some()
-                    }
-                    PageState::Committed {
-                        protect,
-                        raw_protect,
-                        ..
-                    } => (memory_protect_to_linux_prot(protect, raw_protect) & PROT_READ) != 0,
-                    PageState::Reserved => false,
-                };
-                if backed
-                    && let Some(page_va) = region.page_va(idx)
-                    && let Some(page_end) = page_va.checked_add(step)
-                {
-                    if run_start.is_some() && page_va == run_end {
-                        run_end = page_end;
-                    } else {
-                        if let Some(start) = run_start {
-                            ranges.push((start, run_end));
-                        }
-                        run_start = Some(page_va);
-                        run_end = page_end;
-                    }
-                } else if let Some(start) = run_start.take() {
-                    ranges.push((start, run_end));
-                }
-            }
-            if let Some(start) = run_start {
-                ranges.push((start, run_end));
-            }
-        }
-        ranges
     }
 }

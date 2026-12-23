@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_runtime_core::{DxMetricKind, UmaUploadSource};
+use uvr_runtime_core::{DxMetricKind, PhysicalPageStore, UmaSyncCounter, UmaUploadSource};
 
 use crate::buffer_dirty_track::UmaDirtyTracker;
 use crate::state::D3D12XInner;
+use crate::submit_profile::record_nonzero;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SubmitStagingBytes {
@@ -12,9 +13,23 @@ pub(crate) struct SubmitStagingBytes {
     pub(crate) images: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeapSpanUploadBytes {
+    pub no_digest: u64,
+    pub content_changed: u64,
+}
+
+impl HeapSpanUploadBytes {
+    pub const fn add_assign(&mut self, other: Self) {
+        self.no_digest = self.no_digest.saturating_add(other.no_digest);
+        self.content_changed = self.content_changed.saturating_add(other.content_changed);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushAttribution {
     Source(UmaUploadSource),
+    HeapSpan(HeapSpanUploadBytes),
     SubmitStaging(SubmitStagingBytes),
 }
 
@@ -23,6 +38,7 @@ pub(crate) struct UmaUploadTally {
     uploads: u64,
     bytes: u64,
     heap_spans: u64,
+    heap_span_bytes: HeapSpanUploadBytes,
     buffers: u64,
     lookup_tables: u64,
     staging: SubmitStagingBytes,
@@ -41,6 +57,22 @@ impl UmaUploadTally {
                 UmaUploadSource::Buffers => &mut self.buffers,
                 UmaUploadSource::LookupTables => &mut self.lookup_tables,
             },
+            FlushAttribution::HeapSpan(breakdown) => {
+                self.heap_spans = self.heap_spans.saturating_add(bytes);
+                let no_digest = if breakdown.no_digest < bytes {
+                    breakdown.no_digest
+                } else {
+                    bytes
+                };
+                let content_changed = bytes.saturating_sub(no_digest);
+                self.heap_span_bytes.no_digest =
+                    self.heap_span_bytes.no_digest.saturating_add(no_digest);
+                self.heap_span_bytes.content_changed = self
+                    .heap_span_bytes
+                    .content_changed
+                    .saturating_add(content_changed);
+                return;
+            }
             FlushAttribution::SubmitStaging(staged) => {
                 self.staging.root_views = self.staging.root_views.saturating_add(staged.root_views);
                 self.staging.images = self.staging.images.saturating_add(staged.images);
@@ -69,6 +101,16 @@ impl UmaUploadTally {
                 inner.record_dx_metric(DxMetricKind::UmaSourceBytes(source), bytes);
             }
         }
+        record_nonzero(
+            inner,
+            DxMetricKind::UmaSync(UmaSyncCounter::HeapSpanBytesNoDigest),
+            self.heap_span_bytes.no_digest,
+        );
+        record_nonzero(
+            inner,
+            DxMetricKind::UmaSync(UmaSyncCounter::HeapSpanBytesContentChanged),
+            self.heap_span_bytes.content_changed,
+        );
     }
 }
 
@@ -78,13 +120,25 @@ pub(crate) fn record_uma_upload(inner: &D3D12XInner, source: UmaUploadSource, by
     tally.record(inner);
 }
 
-pub(crate) fn record_dirty_tracker_state(inner: &D3D12XInner, tracker: Option<&UmaDirtyTracker>) {
+pub(crate) fn record_dirty_tracker_state(
+    inner: &D3D12XInner,
+    tracker: Option<&UmaDirtyTracker>,
+    page_store: Option<&dyn PhysicalPageStore>,
+) {
     let active = tracker.is_some_and(UmaDirtyTracker::is_available);
     inner.record_dx_metric(DxMetricKind::PageDirtyTrackerActive, u64::from(active));
     let overflows = tracker.map_or(0, UmaDirtyTracker::take_write_log_overflows);
-    if overflows > 0 {
-        inner.record_dx_metric(DxMetricKind::DirtyLogOverflow, overflows);
-    }
+    record_nonzero(inner, DxMetricKind::DirtyLogOverflow, overflows);
+    record_nonzero(
+        inner,
+        DxMetricKind::UmaSync(UmaSyncCounter::DirtyLogEvictions),
+        tracker.map_or(0, UmaDirtyTracker::take_dirty_log_evictions),
+    );
+    record_nonzero(
+        inner,
+        DxMetricKind::UmaSync(UmaSyncCounter::RemapSamePfnSkippedPages),
+        page_store.map_or(0, PhysicalPageStore::take_same_pfn_skipped_pages),
+    );
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ use crate::tests::mock_gfx::{
 };
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
+use crate::tests_live_uma_fixture::remapped_by;
 
 struct OrderingPageStore {
     marker: Arc<AtomicU32>,
@@ -61,8 +62,8 @@ impl PhysicalPageStore for OrderingPageStore {
         &self,
         _: u64,
         _: u32,
-        _: &[PageMappingBatch<'_>],
-    ) -> Result<(), RuntimeError> {
+        batches: &[PageMappingBatch<'_>],
+    ) -> Result<Vec<(u64, u64)>, RuntimeError> {
         let seen = self.marker.load(Ordering::Acquire);
         self.remap_invoked.store(true, Ordering::Release);
         self.observed_at_remap.modify(|current| {
@@ -70,7 +71,7 @@ impl PhysicalPageStore for OrderingPageStore {
             next.push(seen);
             (next, ())
         });
-        Ok(())
+        Ok(remapped_by(batches))
     }
 }
 

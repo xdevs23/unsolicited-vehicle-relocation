@@ -26,6 +26,8 @@ mod dispatch;
 #[forbid(unsafe_code)]
 mod error;
 #[forbid(unsafe_code)]
+mod mapped_intervals;
+#[forbid(unsafe_code)]
 mod phys_io;
 #[forbid(unsafe_code)]
 mod phys_read_plan;

@@ -14,6 +14,7 @@ use super::{
 };
 #[cfg(target_os = "linux")]
 use crate::tests_guarded_pages::GuardedPages;
+use crate::tests_live_uma_fixture::remapped_by;
 
 struct CountingPageStore {
     ranges: BTreeMap<u64, Vec<u8>>,
@@ -113,9 +114,9 @@ impl PhysicalPageStore for CountingPageStore {
         &self,
         _pool_va: u64,
         _pool_page_count: u32,
-        _batches: &[PageMappingBatch<'_>],
-    ) -> Result<(), RuntimeError> {
-        Ok(())
+        batches: &[PageMappingBatch<'_>],
+    ) -> Result<Vec<(u64, u64)>, RuntimeError> {
+        Ok(remapped_by(batches))
     }
 }
 
@@ -370,6 +371,7 @@ fn parallel_probing_across_many_mixed_candidates_matches_single_worker() {
         byte_size,
         dirty_generation: 1,
         remap_seq: 0,
+        global_va_write_epoch: 0,
         prev_digests: None,
         armed_runs: None,
         runs: vec![BufferPageRun {

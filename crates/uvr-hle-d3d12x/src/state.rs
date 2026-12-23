@@ -47,6 +47,7 @@ pub use crate::state_ops::{
     RecordedTouch, RootBindingView, RootViewKind, RootViewSource, RtvDescriptor,
     apply_root_constant_overlay,
 };
+pub use crate::uma_image_sync::ImageSyncState;
 use crate::uma_staging_pool::{UmaChunkStagingSlot, destroy_device_uma_staging};
 use crate::va_map::GpuVaMap;
 
@@ -136,6 +137,7 @@ pub struct DeviceState {
     pub(crate) quiet_presents_without_chunk_staging: usize,
     pub(crate) raw_uma_heap_buffers: RawUmaHeapBufferPool,
     pub(crate) global_va_table: GlobalVaTableState,
+    pub global_va_write_epoch: u64,
     pub(crate) buffer_stride_table: BufferStrideTableState,
     pub buffer_refcounts: HashMap<BufferHandle, usize>,
     pub buffer_sync: HashMap<BufferHandle, BufferSyncState>,
@@ -219,6 +221,7 @@ impl DeviceState {
             quiet_presents_without_chunk_staging: 0,
             raw_uma_heap_buffers: RawUmaHeapBufferPool::default(),
             global_va_table: GlobalVaTableState::default(),
+            global_va_write_epoch: 0,
             buffer_stride_table: BufferStrideTableState::default(),
             buffer_refcounts: HashMap::new(),
             buffer_sync: HashMap::new(),
@@ -286,16 +289,6 @@ pub struct HeapState {
     pub device_handle: u64,
     pub desc: D3D12HeapDesc,
     pub base_va: u64,
-}
-
-#[derive(Default)]
-pub struct ImageSyncState {
-    pub gpu_written: bool,
-    pub cpu_image_dirty: bool,
-    pub heap_unreadable_checked: bool,
-    pub dirty_generation: u64,
-    pub last_uma_image_digest: Option<[u8; 32]>,
-    pub last_subresource_digests: Option<Arc<[[u8; 32]]>>,
 }
 
 pub struct ResourceState {

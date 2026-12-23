@@ -23,6 +23,7 @@ use crate::guids::IID_ID3D12DEVICE;
 use crate::queue_flush::BufferSyncCommits;
 use crate::queue_submit_prepare::{GpuSubmission, PreparedExecution};
 use crate::state::{CommandQueueState, ObjectMeta, ObjectTables, insert_unique};
+use crate::submit_profile::SubmitProfile;
 use crate::tables_msg::SubmitCommitInput;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGpuState, MockGraphicsBackend, TicketWaitMode};
 use crate::tests::render_present_tests::ok_slot;
@@ -271,22 +272,18 @@ fn execute_prepared_submission_merges_flush_tickets_without_corrupting_consumed_
     let prepared = PreparedExecution {
         active_staging: None,
         obsolete_staging: None,
-        flushes: vec![
-            (
-                Arc::clone(&gpu_dev),
-                make_buffer_handle(5),
-                0,
-                vec![5; 16],
-                buffer_flush(),
-            ),
-            (
-                Arc::clone(&gpu_dev),
-                make_buffer_handle(6),
-                0,
-                vec![6; 16],
-                buffer_flush(),
-            ),
-        ],
+        flushes: [5u8, 6]
+            .map(|id| {
+                let buffer = make_buffer_handle(u64::from(id));
+                (
+                    Arc::clone(&gpu_dev),
+                    buffer,
+                    0,
+                    vec![id; 16],
+                    buffer_flush(),
+                )
+            })
+            .into(),
         preupload_tickets: Vec::new(),
         digest_commits: Vec::new(),
         unreadable_image_commits: Vec::new(),
@@ -310,7 +307,13 @@ fn execute_prepared_submission_merges_flush_tickets_without_corrupting_consumed_
         }),
     };
 
-    let res = execute_prepared_submission(&module.inner, q_gfx.handle, dev.handle, prepared);
+    let res = execute_prepared_submission(
+        &module.inner,
+        q_gfx.handle,
+        dev.handle,
+        prepared,
+        &SubmitProfile::default(),
+    );
     assert!(res.is_ok());
 
     submit_single_cmd(&module, q_gfx, cmd_gfx);
@@ -380,7 +383,16 @@ fn execute_prepared_submission_merges_preupload_tickets_into_submit_waits() {
         }),
     };
 
-    assert!(execute_prepared_submission(&module.inner, q_gfx.handle, dev.handle, prepared).is_ok());
+    assert!(
+        execute_prepared_submission(
+            &module.inner,
+            q_gfx.handle,
+            dev.handle,
+            prepared,
+            &SubmitProfile::default()
+        )
+        .is_ok()
+    );
     let submitted_waits = mock.snapshot().submitted_waits;
     assert_eq!(submitted_waits.len(), 1);
     assert_eq!(

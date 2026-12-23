@@ -221,16 +221,20 @@ impl PreparedPageMappingCopy {
         let copy_res = self
             .store
             .copy_page_mappings(self.pool_va, self.pool_pages, &typed_batches);
-        let invalidate_res = if self.spans.is_empty() {
+        let spans = match &copy_res {
+            Ok(remapped) => self.spans.overlapping(remapped),
+            Err(_) => self.spans,
+        };
+        let invalidate_res = if spans.is_empty() {
             Ok(None)
         } else {
             if let Some(dirty_tracker) = &self.dirty_tracker {
-                let all_spans = self.spans.combined_coalesced();
+                let all_spans = spans.combined_coalesced();
                 dirty_tracker.record_and_rearm_remapped_va_ranges(&all_spans);
             }
             inner
                 .tables
-                .invalidate_remapped_uma_resources(self.dev_handle, self.spans)
+                .invalidate_remapped_uma_resources(self.dev_handle, spans)
         };
         if let Ok(Some((gpu_dev, evicted))) = &invalidate_res {
             for &buf in evicted {

@@ -28,17 +28,17 @@ fn rate_f64(delta: u64, dt_ms: u64) -> f64 {
     u64_to_f64(delta) * 1_000.0 / u64_to_f64(dt_ms)
 }
 
-fn draw_total(dx: DxTotals) -> u64 {
+fn draw_total(dx: &DxTotals) -> u64 {
     dx.draw
         .saturating_add(dx.draw_indexed)
         .saturating_add(dx.execute_indirect)
 }
 
-fn dispatch_total(dx: DxTotals) -> u64 {
+fn dispatch_total(dx: &DxTotals) -> u64 {
     dx.dispatch.saturating_add(dx.dispatch_mesh)
 }
 
-fn dx_work_increased(prev: DxTotals, cur: DxTotals) -> bool {
+fn dx_work_increased(prev: &DxTotals, cur: &DxTotals) -> bool {
     cur.submit > prev.submit
         || cur.draw > prev.draw
         || cur.draw_indexed > prev.draw_indexed
@@ -116,7 +116,7 @@ impl HudRates {
     fn from_delta(
         prev: &RateBaseline,
         t_ms: u64,
-        dx: DxTotals,
+        dx: &DxTotals,
         io: IoTotals,
         present_delta: u64,
         last_present_at_ms: Option<u64>,
@@ -141,9 +141,9 @@ impl HudRates {
             fps,
             frame_ms,
             submits_per_s: rate_f64(dx.submit.saturating_sub(prev.dx.submit), dt_ms),
-            draws_per_s: rate_f64(draw_total(dx).saturating_sub(draw_total(prev.dx)), dt_ms),
+            draws_per_s: rate_f64(draw_total(dx).saturating_sub(draw_total(&prev.dx)), dt_ms),
             dispatches_per_s: rate_f64(
-                dispatch_total(dx).saturating_sub(dispatch_total(prev.dx)),
+                dispatch_total(dx).saturating_sub(dispatch_total(&prev.dx)),
                 dt_ms,
             ),
             uma_upload_bytes_per_s: rate_f64(
@@ -249,7 +249,7 @@ impl LiveMonitor {
             HudRates::from_delta(
                 &baseline,
                 snap.t_ms,
-                snap.dx,
+                &snap.dx,
                 snap.io,
                 present_delta,
                 sample.last_present_at_ms,
@@ -259,7 +259,7 @@ impl LiveMonitor {
         let shaders_compiled_increased =
             prev.is_some_and(|baseline| snap.dx.shader_compiled > baseline.dx.shader_compiled);
         let dx_work_active = snap.dx.gpu_work_inflight > 0
-            || prev.is_some_and(|baseline| dx_work_increased(baseline.dx, snap.dx));
+            || prev.is_some_and(|baseline| dx_work_increased(&baseline.dx, &snap.dx));
         let active_shader_compile =
             sample
                 .active_shader_compile

@@ -7,6 +7,7 @@ use uvr_runtime_core::PhysicalPageStore;
 
 use super::pack_raw_uma_slices;
 use crate::parallel_work::worker_count;
+use crate::tests_live_uma_fixture::with_readability;
 use crate::tests_page_mappings::MockPageStore;
 use crate::tests_uma_dirty_track::CountingLivePageStore;
 
@@ -62,14 +63,16 @@ fn pack_or_panic(
     page_store: Option<&dyn PhysicalPageStore>,
     packed_bytes: &mut Vec<u8>,
 ) -> HashMap<(u64, u64), u64> {
-    match pack_raw_uma_slices(
-        raw_slices,
-        vb_ib_slices,
-        align,
-        max_buffer_size,
-        page_store,
-        packed_bytes,
-    ) {
+    match with_readability(page_store, |map| {
+        pack_raw_uma_slices(
+            raw_slices,
+            vb_ib_slices,
+            align,
+            max_buffer_size,
+            map,
+            packed_bytes,
+        )
+    }) {
         Ok(map) => map,
         Err(err) => panic!("pack_raw_uma_slices failed: {err:?}"),
     }
@@ -259,7 +262,7 @@ fn raw_uma_pack_skips_slices_over_max_buffer_size_and_coalesces_valid_overlap() 
 }
 
 #[test]
-fn raw_uma_pack_probes_small_batch_without_snapshot_and_large_batch_with_snapshot() {
+fn raw_uma_pack_takes_one_snapshot_for_small_and_large_batches() {
     let base_va = 0x0000_2900_0000_0000u64;
     let slice_bytes = 256usize;
     let slice_bytes_u64 = expect_u64(slice_bytes);
@@ -286,7 +289,8 @@ fn raw_uma_pack_probes_small_batch_without_snapshot_and_large_batch_with_snapsho
     );
     assert_eq!(small_offsets.len(), 4);
     assert_eq!(small_packed, backing[..4 * slice_bytes]);
-    assert_eq!(store.snapshot_calls(), 0);
+    assert_eq!(store.snapshot_calls(), 1);
+    store.reset_counts();
 
     let large_slices: BTreeSet<(u64, u64)> = (0..large_count)
         .map(|i| (base_va + expect_u64(i * slice_bytes), slice_bytes_u64))

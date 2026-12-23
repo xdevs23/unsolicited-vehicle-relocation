@@ -4,6 +4,8 @@
 mod granular_tests;
 #[path = "tests_page_mapping_image_remap.rs"]
 mod image_remap_tests;
+#[path = "tests_page_mapping_shader_writes.rs"]
+mod shader_write_tests;
 
 use std::sync::Arc;
 
@@ -196,7 +198,7 @@ fn copy_page_mappings_error_still_invalidates_overlapping_buffer_and_image_sync(
 }
 
 #[test]
-fn copy_page_mappings_invalidates_placed_buffer_digests_for_remapped_va_only() {
+fn remapped_placed_buffer_uploads_only_when_the_new_page_has_different_bytes() {
     let hx = setup_sync_harness(true, None);
     let store = MockPageStore::new();
     let remapped_va = 0x0000_6000_0001_0000u64;
@@ -257,10 +259,8 @@ fn copy_page_mappings_invalidates_placed_buffer_digests_for_remapped_va_only() {
 
     draw_once();
     let snap3 = hx.mock.snapshot();
-    let new_after_remap = &snap3.uploads[count_after_first..];
-    assert_eq!(new_after_remap.len(), 1);
-    assert_eq!(new_after_remap[0].2, remapped_bytes_v1);
     let count_after_third = snap3.uploads.len();
+    assert_eq!(count_after_third, count_after_first);
 
     store.set_virtual_range(remapped_va, remapped_bytes_v2.clone());
     invoke_single_page_remap(&hx.module, hx.queue, remapped_va);
@@ -276,7 +276,7 @@ fn copy_page_mappings_invalidates_placed_buffer_digests_for_remapped_va_only() {
 }
 
 #[test]
-fn copy_page_mappings_invalidates_raw_uma_heap_buffer_digests_on_remap() {
+fn remapped_raw_uma_heap_buffer_uploads_only_when_the_new_page_has_different_bytes() {
     let (module, mock, dev) = setup_module();
     let store = MockPageStore::new();
     module.attach_physical_page_store(Arc::clone(&store) as Arc<dyn PhysicalPageStore>);
@@ -311,9 +311,18 @@ fn copy_page_mappings_invalidates_raw_uma_heap_buffer_digests_on_remap() {
 
     mock.set_completed_point(2);
     submit_list_live(&module, queue, cmd);
+    assert_eq!(mock.snapshot().uploads.len(), uploads_after_first);
+
+    assert!(raw_mem.write_at(raw_off, &[0xA5u8; 2 * 4096]));
+    invoke_single_page_remap(&module, queue, raw_va);
+    mock.set_completed_point(3);
+    submit_list_live(&module, queue, cmd);
     let snap_after_remap = mock.snapshot();
     assert_eq!(snap_after_remap.uploads.len(), uploads_after_first + 1);
-    assert_eq!(snap_after_remap.uploads[uploads_after_first].2.len(), 8192);
+    assert_eq!(
+        snap_after_remap.uploads[uploads_after_first].2,
+        [0xA5u8; 8192]
+    );
 
     for obj in [cmd, alloc, queue, pso, res_heap, dev] {
         module.release_com(obj.iface_id, obj.handle);

@@ -4,6 +4,7 @@ use crate::abi::{
     D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12ResourceDesc, effective_mip_levels,
     format_block_extent,
 };
+use crate::queue_flush::buffer_image_copy_bytes;
 use crate::queue_ops::{TranslateOpsCtx, WrittenResources};
 use crate::queue_ops_query::{CpuMirrorCopy, copy_cpu_mirror, translate_va_copy_or_query_op};
 use crate::resource_subresource::mip_dimensions;
@@ -151,6 +152,7 @@ fn translate_copy_resource(
                 .and_then(|r| r.gpu_buffer),
         )
     {
+        written.push_possible_buffer_range(dst_buf, 0, size);
         gpu_ops.push(RecordedGpuOp::CopyBuffer(BufferCopyOp {
             src: src_buf,
             src_offset: 0,
@@ -230,6 +232,7 @@ fn translate_copy_buffer_region(
     tctx: TranslateOpsCtx<'_>,
     copy: CpuMirrorCopy,
     gpu_ops: &mut Vec<RecordedGpuOp>,
+    written: &mut WrittenResources,
 ) {
     let (dst_resource, dst_offset, src_resource, src_offset, num_bytes) = (
         copy.dst_handle,
@@ -249,6 +252,7 @@ fn translate_copy_buffer_region(
             .get(&dst_resource)
             .and_then(|r| r.gpu_buffer),
     ) {
+        written.push_possible_buffer_range(dst, dst_offset, num_bytes);
         gpu_ops.push(RecordedGpuOp::CopyBuffer(BufferCopyOp {
             src,
             src_offset,
@@ -285,6 +289,7 @@ pub(crate) fn translate_copy_op(
                 num_bytes: *num_bytes,
             },
             gpu_ops,
+            written,
         ),
         RecordedCmdOp::CopyResource {
             dst_resource,
@@ -298,6 +303,13 @@ pub(crate) fn translate_copy_op(
         }
         RecordedCmdOp::CopyImageToBuffer(copy) => {
             if let Some(op) = translate_buffer_image_copy(tables, *copy) {
+                let remaining = tables
+                    .resources
+                    .get(&copy.buffer_resource)
+                    .map_or(0, |r| r.byte_size.saturating_sub(copy.buffer_offset));
+                let size =
+                    buffer_image_copy_bytes(tables, copy).map_or(remaining, |n| n.min(remaining));
+                written.push_possible_buffer_range(op.buffer, op.buffer_offset, size);
                 gpu_ops.push(RecordedGpuOp::CopyImageToBuffer(op));
             }
         }
@@ -395,6 +407,7 @@ pub(crate) fn translate_clear_or_barrier_op(
         } => {
             fill_cpu_mirror(tables, *resource, *offset, *size, *value);
             if let Some(buffer) = tables.resources.get(resource).and_then(|r| r.gpu_buffer) {
+                written.push_possible_buffer_range(buffer, *offset, *size);
                 gpu_ops.push(RecordedGpuOp::FillBuffer(FillBufferOp {
                     buffer,
                     offset: *offset,
@@ -441,3 +454,7 @@ pub(crate) fn translate_clear_or_barrier_op(
         _ => {}
     }
 }
+
+#[cfg(test)]
+#[path = "tests_gpu_buffer_write_remap.rs"]
+mod gpu_write_remap_tests;

@@ -80,6 +80,13 @@ pub struct PageMappingBatch<'a> {
     pub ranges: &'a [PageMappingRange],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedVirtualRanges {
+    pub map_version: u64,
+    pub ranges: Arc<[(u64, u64)]>,
+    pub reserved_ranges: Arc<[(u64, u64)]>,
+}
+
 pub type WrittenVirtualRanges = (u64, Option<Vec<(u64, u64)>>);
 pub type AliasedVirtualRangesVersioned = (u64, Option<Vec<(u64, u64)>>);
 
@@ -100,7 +107,7 @@ pub trait PhysicalPageStore: Send + Sync {
 
     fn read_virtual_range(&self, va: u64, out: &mut [u8]) -> Result<bool, RuntimeError>;
 
-    fn snapshot_mapped_virtual_ranges(&self) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
+    fn snapshot_mapped_virtual_ranges(&self) -> Result<Option<MappedVirtualRanges>, RuntimeError> {
         Ok(None)
     }
 
@@ -129,12 +136,16 @@ pub trait PhysicalPageStore: Send + Sync {
         Ok(None)
     }
 
+    fn take_same_pfn_skipped_pages(&self) -> u64 {
+        0
+    }
+
     fn copy_page_mappings(
         &self,
         pool_va: u64,
         pool_page_count: u32,
         batches: &[PageMappingBatch<'_>],
-    ) -> Result<(), RuntimeError>;
+    ) -> Result<Vec<(u64, u64)>, RuntimeError>;
 }
 
 pub struct PhysicalPageStoreSlot;

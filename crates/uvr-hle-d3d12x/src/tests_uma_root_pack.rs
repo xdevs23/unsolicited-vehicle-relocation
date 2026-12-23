@@ -10,9 +10,10 @@ use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_LEN, BUFFER_SYNC_PAGE_SIZE};
 use crate::parallel_work::worker_count;
 #[cfg(target_os = "linux")]
 use crate::tests_guarded_pages::GuardedPages;
+use crate::tests_live_uma_fixture::with_readability;
 use crate::tests_page_mappings::MockPageStore;
 use crate::tests_uma_dirty_track::CountingLivePageStore;
-use crate::uma_read::probe_live_uma_ranges;
+use crate::uma_readability::probe_live_uma_ranges;
 
 const TEST_MAX_VIEW_BYTES: usize = 4096 * 16;
 
@@ -31,14 +32,16 @@ fn pack_bounded_or_panic(
     page_store: Option<&dyn PhysicalPageStore>,
     bytes: &mut Vec<u8>,
 ) -> PackedBoundedUmaVas {
-    match pack_bounded_uma_vas(
-        vas,
-        max_view_bytes,
-        entry_align,
-        max_buffer_size,
-        page_store,
-        bytes,
-    ) {
+    match with_readability(page_store, |map| {
+        pack_bounded_uma_vas(
+            vas,
+            max_view_bytes,
+            entry_align,
+            max_buffer_size,
+            map,
+            bytes,
+        )
+    }) {
         Ok(packed) => packed,
         Err(err) => panic!("pack_bounded_uma_vas failed: {err:?}"),
     }
@@ -272,29 +275,55 @@ fn unaligned_root_views_start_aligned_copy_satisfying_entry_align() {
 }
 
 #[test]
-fn probe_live_uma_ranges_small_and_large_agree_on_partial_page_store() {
+fn range_spanning_page_store_and_host_memory_is_readable_in_small_and_large_batches() {
     let host_backing = make_patterned_guest_buffer(2 * BUFFER_SYNC_PAGE_LEN, 0x51);
     let va = host_backing.addr();
     let store = CountingLivePageStore::new(va, vec![0xAAu8; BUFFER_SYNC_PAGE_LEN]);
     store.set_mapped_ranges(vec![(va, va + BUFFER_SYNC_PAGE_SIZE)]);
 
     let small_items = [(va, BUFFER_SYNC_PAGE_LEN), (va, 2 * BUFFER_SYNC_PAGE_LEN)];
-    let small_flags = probe_live_uma_ranges(&small_items, Some(&store), |&item| item)
-        .unwrap_or_else(|err| panic!("small probe failed: {err:?}"));
-    assert_eq!(small_flags, vec![true, false]);
-    assert_eq!(store.snapshot_calls(), 0);
+    let small_flags = with_readability(Some(&store), |map| {
+        probe_live_uma_ranges(&small_items, map, |&item| item)
+    })
+    .unwrap_or_else(|err| panic!("small probe failed: {err:?}"));
+    assert_eq!(small_flags, vec![true, true]);
+    assert_eq!(store.snapshot_calls(), 1);
 
     let threshold = worker_count().get().saturating_mul(2).max(64);
     let mut large_items = Vec::with_capacity(threshold + 2);
     for idx in 0..threshold + 2 {
         large_items.push(small_items[idx % 2]);
     }
-    let large_flags = probe_live_uma_ranges(&large_items, Some(&store), |&item| item)
-        .unwrap_or_else(|err| panic!("large probe failed: {err:?}"));
-    assert_eq!(store.snapshot_calls(), 1);
+    let large_flags = with_readability(Some(&store), |map| {
+        probe_live_uma_ranges(&large_items, map, |&item| item)
+    })
+    .unwrap_or_else(|err| panic!("large probe failed: {err:?}"));
+    assert_eq!(store.snapshot_calls(), 2);
     for (idx, flag) in large_flags.into_iter().enumerate() {
         assert_eq!(flag, small_flags[idx % 2]);
     }
+}
+
+#[test]
+fn pack_bounded_uma_vas_skips_page_store_probes_using_readability_snapshot() {
+    let base = 0x0000_2F00_0000_0000u64;
+    let store = CountingLivePageStore::new(base, vec![0x5Au8; BUFFER_SYNC_PAGE_LEN]);
+    store.set_mapped_ranges(vec![(base, base + BUFFER_SYNC_PAGE_SIZE)]);
+    let host_backing = make_patterned_guest_buffer(BUFFER_SYNC_PAGE_LEN, 0x42);
+    let unmapped = base + 8 * BUFFER_SYNC_PAGE_SIZE;
+    let vas: BTreeSet<u64> = [base, host_backing.addr(), unmapped].into_iter().collect();
+    let mut bytes = Vec::new();
+    let packed = pack_bounded_or_panic(
+        &vas,
+        TEST_MAX_VIEW_BYTES,
+        256,
+        Some(134_217_728),
+        Some(&store),
+        &mut bytes,
+    );
+    assert_eq!(packed.offsets.len(), 2);
+    assert_eq!(packed.unreadable_vas, vec![unmapped]);
+    assert_eq!(store.counts(), (1, BUFFER_SYNC_PAGE_LEN));
 }
 
 #[cfg(target_os = "linux")]
@@ -309,19 +338,23 @@ fn probe_live_uma_ranges_small_and_large_agree_on_host_interior_prot_none_hole()
     disjoint_store.set_mapped_ranges(Vec::new());
 
     let small_items = [(base, page_size), (base, 3 * page_size)];
-    let small_flags = probe_live_uma_ranges(&small_items, Some(&disjoint_store), |&item| item)
-        .unwrap_or_else(|err| panic!("small host probe failed: {err:?}"));
+    let small_flags = with_readability(Some(&disjoint_store), |map| {
+        probe_live_uma_ranges(&small_items, map, |&item| item)
+    })
+    .unwrap_or_else(|err| panic!("small host probe failed: {err:?}"));
     assert_eq!(small_flags, vec![true, false]);
-    assert_eq!(disjoint_store.snapshot_calls(), 0);
+    assert_eq!(disjoint_store.snapshot_calls(), 1);
 
     let threshold = worker_count().get().saturating_mul(2).max(64);
     let mut large_items = Vec::with_capacity(threshold + 2);
     for idx in 0..threshold + 2 {
         large_items.push(small_items[idx % 2]);
     }
-    let large_flags = probe_live_uma_ranges(&large_items, Some(&disjoint_store), |&item| item)
-        .unwrap_or_else(|err| panic!("large host probe failed: {err:?}"));
-    assert_eq!(disjoint_store.snapshot_calls(), 1);
+    let large_flags = with_readability(Some(&disjoint_store), |map| {
+        probe_live_uma_ranges(&large_items, map, |&item| item)
+    })
+    .unwrap_or_else(|err| panic!("large host probe failed: {err:?}"));
+    assert_eq!(disjoint_store.snapshot_calls(), 2);
     for (idx, flag) in large_flags.into_iter().enumerate() {
         assert_eq!(flag, small_flags[idx % 2]);
     }

@@ -9,18 +9,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use uvr_gfx_core::{BufferHandle, GraphicsDevice};
-use uvr_runtime_core::{PhysicalPageStore, UmaUploadSource};
+use uvr_runtime_core::{SubmitStage, UmaUploadSource};
 
 use self::collect::{ArmedCandidateTrack, CollectedSyncWork, collect_sync_chunks};
-use self::resolve::{ResolvedChunk, adjacent_flush_bytes, resolve_chunk};
+use self::resolve::{ResolvedChunk, adjacent_flush_slot, resolve_chunk};
 use crate::buffer_dirty_track::{
-    ArmedPageSpan, BufferArmedCommit, BufferSyncCommits, UmaDirtyTracker, is_page_remapped_since,
-    overlaps_sorted, update_armed_spans, update_remapped_spans,
+    ArmedPageSpan, BufferArmedCommit, BufferSyncCommits, UmaDirtyTracker, update_armed_spans,
 };
+use crate::buffer_sync_state::BufferUnreadableCommit;
 use crate::error::D3D12XError;
 use crate::parallel_work::{run_indexed_parallel, worker_count};
-use crate::state::{BufferSyncState, ObjectTables, evict_map_key};
+use crate::state::ObjectTables;
 use crate::uma_read::LiveUmaSource;
+use crate::uma_readability::LiveUmaReadabilityMap;
 use crate::uma_upload_metrics::FlushAttribution;
 
 pub(crate) const BUFFER_SYNC_PAGE_LEN: usize = 4096;
@@ -40,8 +41,10 @@ pub(crate) struct BufferPageDigestCommit {
     pub buffer: BufferHandle,
     pub dirty_generation: u64,
     pub remap_seq: u64,
+    pub global_va_write_epoch: u64,
     pub page_idx: u64,
     pub digest: [u8; 32],
+    pub uploaded: bool,
 }
 
 pub(crate) enum BufferRunData {
@@ -78,6 +81,7 @@ pub(crate) struct BufferFlushCandidate {
     pub source_kind: FlushSourceKind,
     pub dirty_generation: u64,
     pub remap_seq: u64,
+    pub global_va_write_epoch: u64,
     pub prev_digests: Option<Arc<HashMap<u64, [u8; 32]>>>,
     pub armed_runs: Option<Arc<Vec<ArmedPageSpan>>>,
     pub runs: Vec<BufferPageRun>,
@@ -92,6 +96,7 @@ pub(crate) struct ResolvedSourceFlushes {
     pub flushes: Vec<PersistentFlushJob>,
     pub digest_commits: Vec<BufferPageDigestCommit>,
     pub armed_commits: Vec<BufferArmedCommit>,
+    pub unreadable_commits: Vec<BufferUnreadableCommit>,
 }
 
 #[derive(Clone, Copy)]
@@ -168,9 +173,19 @@ pub(crate) fn subtract_page_ranges(
 
 fn merge_flush_job(flushes: &mut Vec<PersistentFlushJob>, job: PersistentFlushJob) {
     let (gpu_device, gpu_buffer, offset, mut data, attribution) = job;
-    if let Some(last_bytes) = adjacent_flush_bytes(flushes, gpu_buffer, offset) {
-        last_bytes.append(&mut data);
-        return;
+    if let Some((last_bytes, last_attr)) = adjacent_flush_slot(flushes, gpu_buffer, offset) {
+        match (last_attr, attribution) {
+            (FlushAttribution::HeapSpan(acc), FlushAttribution::HeapSpan(next)) => {
+                acc.add_assign(next);
+                last_bytes.append(&mut data);
+                return;
+            }
+            (FlushAttribution::Source(a), FlushAttribution::Source(b)) if *a == b => {
+                last_bytes.append(&mut data);
+                return;
+            }
+            _ => {}
+        }
     }
     flushes.push((gpu_device, gpu_buffer, offset, data, attribution));
 }
@@ -208,6 +223,7 @@ fn finalize_armed_commits(tracks: Vec<ArmedCandidateTrack>) -> Vec<BufferArmedCo
 fn coalesce_chunk_flushes(
     resolved: Vec<ResolvedChunk>,
     mut armed_tracks: Vec<ArmedCandidateTrack>,
+    unreadable_commits: Vec<BufferUnreadableCommit>,
 ) -> ResolvedSourceFlushes {
     let mut flushes = Vec::new();
     let mut digest_commits = Vec::new();
@@ -224,46 +240,62 @@ fn coalesce_chunk_flushes(
         flushes,
         digest_commits,
         armed_commits: finalize_armed_commits(armed_tracks),
+        unreadable_commits,
     }
 }
 
 pub(crate) fn resolve_source_flushes(
     snapshot: &SourceFlushSnapshot,
-    page_store: Option<&dyn PhysicalPageStore>,
+    readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<ResolvedSourceFlushes, D3D12XError> {
     let CollectedSyncWork {
         chunks,
         armed_tracks,
+        unreadable_commits,
     } = collect_sync_chunks(
         &snapshot.candidates,
         snapshot.dirty_tracker.as_deref(),
-        page_store,
+        readability,
         worker_count(),
         SMALL_SYNC_INLINE_PAGE_THRESHOLD,
     )?;
+    readability.profile().time(SubmitStage::ReadHash, || {
+        let resolved = resolve_chunks(&chunks, readability)?;
+        Ok(coalesce_chunk_flushes(
+            resolved,
+            armed_tracks,
+            unreadable_commits,
+        ))
+    })
+}
+
+fn resolve_chunks(
+    chunks: &[BufferSyncChunk<'_>],
+    readability: &LiveUmaReadabilityMap<'_>,
+) -> Result<Vec<ResolvedChunk>, D3D12XError> {
     if chunks.is_empty() {
-        return Ok(ResolvedSourceFlushes {
-            flushes: Vec::new(),
-            digest_commits: Vec::new(),
-            armed_commits: finalize_armed_commits(armed_tracks),
-        });
+        return Ok(Vec::new());
     }
     let batch_max_bytes = resolve::detect_live_uma_batch_max_bytes();
+    let resolve_one = |chunk: &BufferSyncChunk<'_>| {
+        resolve_chunk(chunk, readability.page_store(), batch_max_bytes)
+    };
     let total_pages: u64 = chunks
         .iter()
         .map(|chunk| chunk.end_page.saturating_sub(chunk.start_page))
         .sum();
-    let resolved = if chunks.len() <= 1 || total_pages < SMALL_SYNC_INLINE_PAGE_THRESHOLD {
-        chunks
-            .iter()
-            .map(|chunk| resolve_chunk(chunk, page_store, batch_max_bytes))
-            .collect::<Result<Vec<_>, _>>()?
+    if chunks.len() <= 1 || total_pages < SMALL_SYNC_INLINE_PAGE_THRESHOLD {
+        chunks.iter().map(resolve_one).collect()
     } else {
-        run_indexed_parallel(&chunks, |chunk| {
-            resolve_chunk(chunk, page_store, batch_max_bytes)
-        })?
-    };
-    Ok(coalesce_chunk_flushes(resolved, armed_tracks))
+        run_indexed_parallel(chunks, resolve_one)
+    }
+}
+
+fn push_page(ranges: &mut Vec<(u64, u64)>, page_idx: u64) {
+    match ranges.last_mut() {
+        Some((_, end)) if *end == page_idx => *end += 1,
+        _ => ranges.push((page_idx, page_idx + 1)),
+    }
 }
 
 pub(crate) fn commit_uma_buffer_digests(
@@ -274,20 +306,53 @@ pub(crate) fn commit_uma_buffer_digests(
     let Some(dev) = tables.devices.get_mut(&dev_handle) else {
         return;
     };
-    for commit in commits {
-        if !dev.buffer_refcounts.contains_key(&commit.buffer) {
+    for buffer_commits in commits.chunk_by(|prev, next| prev.buffer == next.buffer) {
+        let buffer = buffer_commits[0].buffer;
+        if !dev.buffer_refcounts.contains_key(&buffer) {
             continue;
         }
-        let sync = dev.buffer_sync.entry(commit.buffer).or_default();
-        if sync.dirty_generation != commit.dirty_generation {
-            continue;
+        let sync = dev.buffer_sync.entry(buffer).or_default();
+        let mut uploaded = Vec::new();
+        let mut uploaded_epoch = u64::MAX;
+        let mut baseline = Vec::new();
+        for commit in buffer_commits {
+            sync.commit_digest(commit);
+            if commit.uploaded {
+                uploaded_epoch = uploaded_epoch.min(commit.global_va_write_epoch);
+                push_page(&mut uploaded, commit.page_idx);
+            } else {
+                push_page(&mut baseline, commit.page_idx);
+            }
         }
-        if sync.remap_seq != commit.remap_seq
-            && is_page_remapped_since(&sync.remapped_runs, commit.page_idx, commit.remap_seq)
-        {
-            continue;
+        coalesce_page_ranges(&mut uploaded);
+        if !uploaded.is_empty() {
+            sync.mark_uploaded(&uploaded, uploaded_epoch);
         }
-        Arc::make_mut(&mut sync.page_digests).extend([(commit.page_idx, commit.digest)]);
+        sync.mark_diverged(&baseline);
+    }
+}
+
+fn commit_uma_buffer_unreadable(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    commits: &[BufferUnreadableCommit],
+) {
+    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
+        return;
+    };
+    for same in commits
+        .chunk_by(|prev, next| (prev.buffer, prev.map_version) == (next.buffer, next.map_version))
+    {
+        let BufferUnreadableCommit {
+            buffer,
+            map_version,
+            ..
+        } = same[0];
+        if dev.buffer_refcounts.contains_key(&buffer) {
+            let sync = dev.buffer_sync.entry(buffer).or_default();
+            let pages = same.iter().map(|hole| (hole.start_page, hole.end_page));
+            sync.unreadable.confirm(map_version, pages);
+        }
     }
 }
 
@@ -299,12 +364,21 @@ pub(crate) fn commit_uma_buffer_sync(
     if !commits.digests.is_empty() {
         commit_uma_buffer_digests(tables, dev_handle, &commits.digests);
     }
-    if commits.armed.is_empty() {
-        return;
+    if !commits.unreadable.is_empty() {
+        commit_uma_buffer_unreadable(tables, dev_handle, &commits.unreadable);
     }
     let Some(dev) = tables.devices.get_mut(&dev_handle) else {
         return;
     };
+    if commits.used_global_va_table {
+        dev.global_va_write_epoch = dev.global_va_write_epoch.saturating_add(1);
+    }
+    for (buffer, page_ranges) in &commits.possibly_gpu_written {
+        if dev.buffer_refcounts.contains_key(buffer) {
+            let sync = dev.buffer_sync.entry(*buffer).or_default();
+            sync.mark_diverged(page_ranges);
+        }
+    }
     for commit in &commits.armed {
         if !dev.buffer_refcounts.contains_key(&commit.buffer) {
             continue;
@@ -321,50 +395,6 @@ pub(crate) fn commit_uma_buffer_sync(
     }
 }
 
-fn page_is_armed(armed: &[ArmedPageSpan], page_idx: u64) -> bool {
-    let idx = armed.partition_point(|span| span.end_page <= page_idx);
-    armed
-        .get(idx)
-        .is_some_and(|span| span.start_page <= page_idx)
-}
-
-fn evict_armed_gpu_written_digests(sync: &mut BufferSyncState, page_ranges: &[(u64, u64)]) {
-    if sync.page_digests.is_empty() || sync.armed_runs.is_empty() {
-        return;
-    }
-    let armed = sync.armed_runs.as_slice();
-    let digest_len = u64::try_from(sync.page_digests.len()).unwrap_or(u64::MAX);
-    let total_pages: u64 = page_ranges
-        .iter()
-        .fold(0u64, |acc, &(s, e)| acc.saturating_add(e.saturating_sub(s)));
-    if total_pages <= digest_len {
-        let has_any = page_ranges.iter().any(|&(s, e)| {
-            (s..e).any(|page| page_is_armed(armed, page) && sync.page_digests.contains_key(&page))
-        });
-        if has_any {
-            let digests = Arc::make_mut(&mut sync.page_digests);
-            for &(s, e) in page_ranges {
-                for page in s..e {
-                    if page_is_armed(armed, page) {
-                        evict_map_key(digests, &page);
-                    }
-                }
-            }
-        }
-    } else {
-        let has_any = sync.page_digests.keys().any(|&page| {
-            page_is_armed(armed, page) && overlaps_sorted(page_ranges, page, page.saturating_add(1))
-        });
-        if has_any {
-            let digests = Arc::make_mut(&mut sync.page_digests);
-            digests.retain(|&page, _| {
-                !(page_is_armed(armed, page)
-                    && overlaps_sorted(page_ranges, page, page.saturating_add(1)))
-            });
-        }
-    }
-}
-
 pub(crate) fn record_gpu_written_buffer_pages(
     tables: &mut ObjectTables,
     dev_handle: u64,
@@ -377,17 +407,10 @@ pub(crate) fn record_gpu_written_buffer_pages(
     let Some(dev) = tables.devices.get_mut(&dev_handle) else {
         return;
     };
-    let sync = dev.buffer_sync.entry(buf).or_default();
-    evict_armed_gpu_written_digests(sync, page_ranges);
-    if let Some(next_seq) = sync.remap_seq.checked_add(1) {
-        sync.remap_seq = next_seq;
-        update_remapped_spans(&mut sync.remapped_runs, page_ranges, next_seq);
-    } else {
-        sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
-        sync.remap_seq = 0;
-        sync.remapped_runs.clear();
-        Arc::make_mut(&mut sync.armed_runs).clear();
-    }
+    dev.buffer_sync
+        .entry(buf)
+        .or_default()
+        .record_gpu_written_pages(page_ranges);
 }
 
 pub(crate) fn bump_buffer_dirty_generation(

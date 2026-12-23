@@ -23,6 +23,7 @@ use crate::state::{DeviceState, ObjectTables};
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 #[cfg(target_os = "linux")]
 use crate::tests_guarded_pages::GuardedPages;
+use crate::tests_live_uma_fixture::with_readability;
 
 fn expect_usize(v: u64) -> usize {
     usize::try_from(v).unwrap_or_else(|err| panic!("u64 value {v} out of usize range: {err}"))
@@ -44,7 +45,7 @@ fn resolve_ok(
     snap: &SourceFlushSnapshot,
     page_store: Option<&dyn PhysicalPageStore>,
 ) -> ResolvedSourceFlushes {
-    resolve_source_flushes(snap, page_store)
+    with_readability(page_store, |map| resolve_source_flushes(snap, map))
         .unwrap_or_else(|err| panic!("resolve_source_flushes failed: {err:?}"))
 }
 
@@ -53,13 +54,10 @@ fn resolve_chunks_with_workers(
     page_store: Option<&dyn PhysicalPageStore>,
     workers: usize,
 ) -> Vec<ResolvedChunk> {
-    let CollectedSyncWork { chunks, .. } = collect_sync_chunks(
-        &snap.candidates,
-        snap.dirty_tracker.as_deref(),
-        page_store,
-        non_zero_workers(workers),
-        0,
-    )
+    let CollectedSyncWork { chunks, .. } = with_readability(page_store, |map| {
+        let tracker = snap.dirty_tracker.as_deref();
+        collect_sync_chunks(&snap.candidates, tracker, map, non_zero_workers(workers), 0)
+    })
     .unwrap_or_else(|err| panic!("collect_sync_chunks failed: {err:?}"));
     let batch_max_bytes = super::resolve::detect_live_uma_batch_max_bytes();
     chunks
@@ -79,7 +77,7 @@ fn resolve_with_workers(
     let per_chunk = resolve_chunks_with_workers(snap, page_store, workers);
     (
         per_chunk.len(),
-        coalesce_chunk_flushes(per_chunk, Vec::new()),
+        coalesce_chunk_flushes(per_chunk, Vec::new(), Vec::new()),
     )
 }
 
@@ -137,6 +135,7 @@ fn make_live_snapshot(
             byte_size,
             dirty_generation: 1,
             remap_seq: 0,
+            global_va_write_epoch: 0,
             prev_digests,
             armed_runs: None,
             runs: vec![BufferPageRun {
@@ -272,7 +271,7 @@ fn large_single_buffer_coalesces_adjacent_dirty_pages_across_chunk_boundaries() 
     assert_eq!(per_chunk[1].flushes.len(), 1);
     assert_eq!(per_chunk[7].flushes.len(), 1);
     assert_eq!(per_chunk[8].flushes.len(), 1);
-    let merged = coalesce_chunk_flushes(per_chunk, Vec::new());
+    let merged = coalesce_chunk_flushes(per_chunk, Vec::new(), Vec::new());
     assert_eq!(merged.flushes.len(), 2);
     assert_eq!(merged.flushes[0].2, boundary.flushes[0].2);
     assert_eq!(merged.flushes[0].3, boundary.flushes[0].3);
@@ -321,6 +320,7 @@ fn pre_read_run_with_nonzero_start_page_split_across_chunks_preserves_offsets_an
             byte_size,
             dirty_generation: 2,
             remap_seq: 0,
+            global_va_write_epoch: 0,
             prev_digests,
             armed_runs: None,
             runs: vec![BufferPageRun {
@@ -411,6 +411,18 @@ fn host_process_unreadable_middle_page_skips_only_hole_deterministically() {
     }
 }
 
+fn test_digest_commit(buffer: BufferHandle, page_idx: u64, byte: u8) -> BufferPageDigestCommit {
+    BufferPageDigestCommit {
+        buffer,
+        dirty_generation: 0,
+        remap_seq: 0,
+        global_va_write_epoch: 0,
+        page_idx,
+        digest: [byte; 32],
+        uploaded: true,
+    }
+}
+
 #[test]
 fn commit_digests_updates_in_place_when_unshared_and_cow_when_snapshot_held() {
     let mut tables = ObjectTables::with_fast_views(crate::fast_views::FastTableViews::new());
@@ -421,25 +433,14 @@ fn commit_digests_updates_in_place_when_unshared_and_cow_when_snapshot_held() {
     tables.devices.extend([(dev_handle, dev)]);
 
     let sync_arc = |tables: &ObjectTables| {
-        let dev = tables
+        let sync = tables
             .devices
             .get(&dev_handle)
-            .unwrap_or_else(|| panic!("missing device"));
-        let sync = dev
-            .buffer_sync
-            .get(&gpu_buffer)
+            .and_then(|d| d.buffer_sync.get(&gpu_buffer))
             .unwrap_or_else(|| panic!("missing sync state"));
         Arc::clone(&sync.page_digests)
     };
-    let make_commit = |page_idx, byte| {
-        [BufferPageDigestCommit {
-            buffer: gpu_buffer,
-            dirty_generation: 0,
-            remap_seq: 0,
-            page_idx,
-            digest: [byte; 32],
-        }]
-    };
+    let make_commit = |page_idx, byte| [test_digest_commit(gpu_buffer, page_idx, byte)];
 
     commit_uma_buffer_digests(&mut tables, dev_handle, &make_commit(0, 0x11));
     let ptr_before = Arc::as_ptr(&sync_arc(&tables));
@@ -473,27 +474,18 @@ fn record_gpu_written_buffer_pages_preserves_dirty_gen_and_armed_runs() {
     tables.devices.extend([(dev_handle, dev)]);
 
     record_gpu_written_buffer_pages(&mut tables, dev_handle, gpu_buffer, &[(1, 2)]);
-    let commit = |page_idx, byte| BufferPageDigestCommit {
-        buffer: gpu_buffer,
-        dirty_generation: 0,
-        remap_seq: 0,
-        page_idx,
-        digest: [byte; 32],
-    };
-    commit_uma_buffer_digests(&mut tables, dev_handle, &[commit(1, 0xAA), commit(3, 0xBB)]);
+    let commits = [
+        test_digest_commit(gpu_buffer, 1, 0xAA),
+        test_digest_commit(gpu_buffer, 3, 0xBB),
+    ];
+    commit_uma_buffer_digests(&mut tables, dev_handle, &commits);
 
-    let sync = tables
-        .devices
-        .get(&dev_handle)
-        .and_then(|d| d.buffer_sync.get(&gpu_buffer))
-        .unwrap_or_else(|| panic!("missing sync"));
+    let sync = tables.devices[&dev_handle].buffer_sync.get(&gpu_buffer);
+    let Some(sync) = sync else {
+        panic!("missing sync");
+    };
     assert_eq!((sync.dirty_generation, sync.armed_runs.len()), (0, 1));
-    assert_eq!(
-        (
-            sync.page_digests.get(&1),
-            sync.page_digests.get(&2),
-            sync.page_digests.get(&3),
-        ),
-        (None, Some(&[0x22; 32]), Some(&[0xBB; 32]))
-    );
+    assert_eq!(sync.page_digests.get(&1), None);
+    assert_eq!(sync.page_digests.get(&2), Some(&[0x22; 32]));
+    assert_eq!(sync.page_digests.get(&3), Some(&[0xBB; 32]));
 }

@@ -163,6 +163,7 @@ impl D3D12TablesHandle {
         recorded_ops: Arc<[RecordedCmdOp]>,
         live_guest_mem: bool,
         uncovered_heap_staging: UncoveredHeapStaging,
+        map_version: Option<u64>,
     ) -> Result<SubmitSnapshotOutput, D3D12XError> {
         self.ask(|reply| {
             TablesMsg::Submit(Box::new(SubmitTablesMsg::SnapshotSubmitPrep {
@@ -170,6 +171,7 @@ impl D3D12TablesHandle {
                 recorded_ops,
                 live_guest_mem,
                 uncovered_heap_staging,
+                map_version,
                 reply,
             }))
         })?

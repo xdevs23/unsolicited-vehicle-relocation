@@ -25,11 +25,21 @@ use crate::error::D3D12XError;
 use crate::pso_enums::decode_dxgi_format;
 use crate::resource_heap_sync::collect_resource_heap_handles;
 use crate::state::{
-    CbvSrvUavDescriptor, ImageSyncState, ObjectTables, RecordedCmdOp, RecordedIndirectTarget,
-    ResourceState, RootBindingView, RootViewSource,
+    CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, RecordedIndirectTarget, ResourceState,
+    RootBindingView, RootViewSource,
 };
 use crate::uma_image_layout::required_image_source_bytes;
 pub(crate) use crate::uma_image_pack::pack_uma_image_candidates;
+
+#[derive(Default)]
+pub struct ImageSyncState {
+    pub gpu_written: bool,
+    pub cpu_image_dirty: bool,
+    pub heap_unreadable_checked: bool,
+    pub dirty_generation: u64,
+    pub last_uma_image_digest: Option<[u8; 32]>,
+    pub last_subresource_digests: Option<Arc<[[u8; 32]]>>,
+}
 
 pub(crate) enum ImageSourceInput {
     PreRead(Vec<u8>),

@@ -27,12 +27,13 @@ use crate::descriptor_mem::{
 use crate::device_descriptors::handle_create_srv_or_uav;
 use crate::device_placed_srv::handle_create_placed_srv_x;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
-use crate::queue_submit_prepare::prepare_execution_submission;
+use crate::queue_submit_stages::{SubmitRequest, prepare_execution_submission};
 use crate::srv_decode::{
     D3D12_SRV_DIMENSION_BUFFER, D3D12PlacementSrvDescRaw, D3D12ShaderResourceViewDescRaw,
     D3D12UnorderedAccessViewDescRaw,
 };
 use crate::state::CbvSrvUavDescriptor;
+use crate::submit_profile::SubmitProfile;
 use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::{make_proxy, ptr_u64};
@@ -376,12 +377,15 @@ fn dispatch_submission_binds_sorted_deduped_stride_table_only_when_pipeline_uses
     ]);
     let Ok(prepared) = prepare_execution_submission(
         &fx.module.inner,
-        fx.queue.handle,
-        fx.dev.handle,
-        QueueRole::Compute,
-        ops,
-        false,
-        crate::pso_resolve::PendingAsyncPipelines::new(),
+        SubmitRequest {
+            queue_handle: fx.queue.handle,
+            dev_handle: fx.dev.handle,
+            role: QueueRole::Compute,
+            recorded_ops: ops,
+            live_guest_mem: false,
+            pending_async: crate::pso_resolve::PendingAsyncPipelines::new(),
+        },
+        &SubmitProfile::default(),
     ) else {
         panic!("prepare_execution_submission must succeed");
     };

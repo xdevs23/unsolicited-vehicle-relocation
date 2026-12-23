@@ -218,5 +218,5 @@ pub(crate) fn translate_recorded_ops(
     }
     close_active_pass(&mut active_pass, &mut gpu_ops);
     written.flush_resource_heap_uav_writes(tables, tctx.dev_handle);
-    written.into_translated(gpu_ops, deferred_draws)
+    written.into_translated(gpu_ops, deferred_draws, tctx.global_va_table.is_some())
 }

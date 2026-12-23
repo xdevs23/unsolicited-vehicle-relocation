@@ -5,8 +5,8 @@ use std::os::fd::{AsFd, BorrowedFd};
 
 use rustix::io::{Errno, pread, pwrite};
 use uvr_runtime_core::{
-    AliasedVirtualRangesVersioned, PageMappingBatch, PhysicalPageStore, RuntimeError,
-    WrittenVirtualRanges,
+    AliasedVirtualRangesVersioned, MappedVirtualRanges, PageMappingBatch, PhysicalPageStore,
+    RuntimeError, WrittenVirtualRanges,
 };
 
 use crate::XMemAddressSpace;
@@ -310,7 +310,7 @@ impl PhysicalPageStore for XMemAddressSpace {
             .map_err(XmemError::into_runtime_error)
     }
 
-    fn snapshot_mapped_virtual_ranges(&self) -> Result<Option<Vec<(u64, u64)>>, RuntimeError> {
+    fn snapshot_mapped_virtual_ranges(&self) -> Result<Option<MappedVirtualRanges>, RuntimeError> {
         self.ask_arena(|reply| {
             XMemCommand::Query(XMemQueryCommand::SnapshotMappedVirtualRanges { reply })
         })
@@ -359,12 +359,16 @@ impl PhysicalPageStore for XMemAddressSpace {
         .map_err(XmemError::into_runtime_error)
     }
 
+    fn take_same_pfn_skipped_pages(&self) -> u64 {
+        self.inner.take_same_pfn_skipped_pages()
+    }
+
     fn copy_page_mappings(
         &self,
         pool_va: u64,
         pool_page_count: u32,
         batches: &[PageMappingBatch<'_>],
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<Vec<(u64, u64)>, RuntimeError> {
         let owned_batches = batches
             .iter()
             .map(|batch| OwnedPageMappingBatch {

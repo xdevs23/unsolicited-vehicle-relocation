@@ -6,7 +6,7 @@ use std::sync::Arc;
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{GfxError, GraphicsDevice, OwnedBufferUploadSlice, QueueRole, SubmissionTicket};
 use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_u64};
-use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
+use uvr_runtime_core::{ComCallOutcome, DxMetricKind, SubmitStage};
 
 use crate::abi::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY};
 use crate::buffer_stride_table::{
@@ -28,11 +28,13 @@ use crate::queue_flush::{
     PersistentFlushJob, commit_uma_buffer_sync, record_gpu_written_buffer_pages,
 };
 use crate::queue_submit_diag::map_submit_ops_error;
-use crate::queue_submit_prepare::{PreparedExecution, prepare_execution_submission};
+use crate::queue_submit_prepare::PreparedExecution;
+use crate::queue_submit_stages::{SubmitRequest, prepare_execution_submission};
 use crate::queue_write_value::{
     PendingValueWrite, apply_value_writes, collect_recorded_value_writes,
 };
 use crate::state::{D3D12XInner, ObjectTables};
+use crate::submit_profile::SubmitProfile;
 use crate::tables_msg::{CollectedCommandLists, SubmitCommitInput};
 use crate::uma_image_sync::{
     commit_gpu_written_images, commit_uma_image_digests, commit_uma_unreadable_images,
@@ -140,7 +142,7 @@ fn commit_submitted_state(
     })
 }
 
-fn flush_prepared_buffers(
+pub(crate) fn flush_prepared_buffers(
     inner: &D3D12XInner,
     flushes: Vec<PersistentFlushJob>,
 ) -> Result<Vec<SubmissionTicket>, D3D12XError> {
@@ -203,6 +205,7 @@ fn execute_prepared_submission(
     queue_handle: u64,
     dev_handle: u64,
     mut prepared: PreparedExecution,
+    profile: &SubmitProfile,
 ) -> Result<Option<SubmittedGpuWork>, D3D12XError> {
     let mut staging_guard =
         UmaStagingReservationGuard::new(inner, dev_handle, prepared.active_staging);
@@ -233,7 +236,10 @@ fn execute_prepared_submission(
         destroy_buffer_stride_table_buffer(gdev.as_ref(), old_buf);
     }
 
-    let flush_tickets = flush_prepared_buffers(inner, std::mem::take(&mut prepared.flushes))?;
+    let flushes = std::mem::take(&mut prepared.flushes);
+    let flush_tickets = profile.time(SubmitStage::Upload, || {
+        flush_prepared_buffers(inner, flushes)
+    })?;
     let preupload_tickets = std::mem::take(&mut prepared.preupload_tickets);
 
     let mut submitted = None;
@@ -250,22 +256,26 @@ fn execute_prepared_submission(
                         .chain(flush_tickets),
                 ))
             };
-        let ticket = sub
-            .gpu_dev
-            .submit_ops(sub.role, &sub.gpu_ops, &submit_waits)
+        let ticket = profile
+            .time(SubmitStage::GpuSubmit, || {
+                sub.gpu_dev
+                    .submit_ops(sub.role, &sub.gpu_ops, &submit_waits)
+            })
             .map_err(|e| map_submit_ops_error(inner, dev_handle, sub.role, &sub.gpu_ops, e))?;
         submitted = Some(SubmittedGpuWork {
             gpu_dev: sub.gpu_dev,
             ticket,
         });
-        commit_submitted_state(
-            inner,
-            queue_handle,
-            dev_handle,
-            ticket,
-            sub.waits,
-            &mut prepared,
-        )?;
+        profile.time(SubmitStage::Commit, || {
+            commit_submitted_state(
+                inner,
+                queue_handle,
+                dev_handle,
+                ticket,
+                sub.waits,
+                &mut prepared,
+            )
+        })?;
         staging_guard.disarm();
         va_table_guard.disarm();
         stride_table_guard.disarm();
@@ -274,6 +284,30 @@ fn execute_prepared_submission(
     drop(va_table_guard);
     drop(staging_guard);
     Ok(submitted)
+}
+
+struct ExecutedSubmission {
+    deferred_draws: u64,
+    query_value_writes: Vec<(usize, PendingValueWrite)>,
+    submitted: Option<SubmittedGpuWork>,
+}
+
+fn prepare_and_execute(
+    inner: &D3D12XInner,
+    request: SubmitRequest,
+    profile: &SubmitProfile,
+) -> Result<ExecutedSubmission, D3D12XError> {
+    let (queue_handle, dev_handle) = (request.queue_handle, request.dev_handle);
+    let mut prepared = prepare_execution_submission(inner, request, profile)?;
+    let deferred_draws = prepared.deferred_draws;
+    let query_value_writes = std::mem::take(&mut prepared.query_value_writes);
+    let submitted =
+        execute_prepared_submission(inner, queue_handle, dev_handle, prepared, profile)?;
+    Ok(ExecutedSubmission {
+        deferred_draws,
+        query_value_writes,
+        submitted,
+    })
 }
 
 fn dispatch_recorded_value_writes(
@@ -399,22 +433,26 @@ pub(crate) fn queue_execute_command_lists(
         None => PendingAsyncPipelines::new(),
     };
 
-    let mut prepared = match prepare_execution_submission(
+    let profile = SubmitProfile::default();
+    let executed = prepare_and_execute(
         inner,
-        handle,
-        dev_handle,
-        role,
-        Arc::clone(&recorded_ops),
-        live_guest_mem,
-        pending_async,
-    ) {
-        Ok(prepared) => prepared,
-        Err(err) => return com_err(&err),
-    };
-    let deferred_draws = prepared.deferred_draws;
-    let query_value_writes = std::mem::take(&mut prepared.query_value_writes);
-    let submitted = match execute_prepared_submission(inner, handle, dev_handle, prepared) {
-        Ok(submitted) => submitted,
+        SubmitRequest {
+            queue_handle: handle,
+            dev_handle,
+            role,
+            recorded_ops: Arc::clone(&recorded_ops),
+            live_guest_mem,
+            pending_async,
+        },
+        &profile,
+    );
+    profile.record(inner);
+    let ExecutedSubmission {
+        deferred_draws,
+        query_value_writes,
+        submitted,
+    } = match executed {
+        Ok(executed) => executed,
         Err(err) => return com_err(&err),
     };
     if deferred_draws > 0 {

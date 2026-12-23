@@ -24,16 +24,21 @@ use crate::abi::{
 use crate::buffer_page_sync::{
     BufferFlushCandidate, BufferPageRun, BufferRunData, SourceFlushSnapshot,
 };
+use crate::error::D3D12XError;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_resolve::PendingAsyncPipelines;
-use crate::queue_submit_prepare::{PreparedExecution, prepare_execution_submission};
+use crate::queue_submit_prepare::PreparedExecution;
+use crate::queue_submit_stages::{SubmitRequest, prepare_execution_submission};
 use crate::raw_uma_heap_buffers::UncoveredHeapStaging;
 use crate::resource_materialize::materialize_recorded_ops_resources;
+use crate::state::D3D12XInner;
 use crate::state::RecordedCmdOp;
+use crate::submit_profile::SubmitProfile;
 use crate::tables_msg::SubmitTranslateInput;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGpuState, MockGraphicsBackend, TicketWaitMode};
 use crate::tests::render_present_tests::{committed_resource, ok_slot};
 use crate::tests::{create_com_obj, create_device_with_iid, ptr_u64};
+use crate::tests_live_uma_fixture::with_readability;
 use crate::uma_image_chunks::preupload_overflow_uma_image_chunks;
 use crate::uma_mirror::UmaStagingSnapshot;
 use crate::uma_upload_pipeline::prepare_uma_and_flushes;
@@ -127,19 +132,15 @@ impl PipelineFixture {
 
     fn real_snapshot_for(&mut self, src_handles: &[u64]) -> UmaStagingSnapshot {
         let ops = self.copy_ops_for(src_handles);
-        let Ok(uncovered) = materialize_recorded_ops_resources(
-            &self.module.inner,
-            self.dev.handle,
-            Arc::clone(&ops),
-            false,
-        ) else {
+        let (inner, dev) = (&self.module.inner, self.dev.handle);
+        let Ok(uncovered) = with_readability(None, |map| {
+            materialize_recorded_ops_resources(inner, dev, Arc::clone(&ops), false, map)
+        }) else {
             panic!("materialize_recorded_ops_resources must succeed");
         };
-        let Ok(snap_out) =
-            self.module
-                .inner
-                .tables
-                .snapshot_submit_prep(self.dev.handle, ops, false, uncovered)
+        let Ok(snap_out) = inner
+            .tables
+            .snapshot_submit_prep(dev, ops, false, uncovered, None)
         else {
             panic!("snapshot_submit_prep must succeed");
         };
@@ -178,13 +179,8 @@ impl PipelineFixture {
             .map(|&fill| self.create_linear_texture(28, 0, fill))
             .collect();
         let mut snap = self.real_snapshot_for(&handles);
-        preupload_overflow_uma_image_chunks(
-            &self.module.inner,
-            self.dev.handle,
-            QueueRole::Graphics,
-            &mut snap,
-        )
-        .unwrap_or_else(|err| panic!("overflow preupload must succeed: {err:?}"))
+        preupload(&self.module.inner, self.dev.handle, &mut snap)
+            .unwrap_or_else(|err| panic!("overflow preupload must succeed: {err:?}"))
     }
 
     fn shutdown(mut self) {
@@ -194,6 +190,16 @@ impl PipelineFixture {
         self.module.release_com(self.dev.iface_id, self.dev.handle);
         self.module.shutdown();
     }
+}
+
+fn preupload(
+    inner: &D3D12XInner,
+    dev_handle: u64,
+    snap: &mut UmaStagingSnapshot,
+) -> Result<crate::uma_upload_pipeline::UmaImagePreuploadResult, D3D12XError> {
+    with_readability(None, |map| {
+        preupload_overflow_uma_image_chunks(inner, dev_handle, QueueRole::Graphics, snap, map)
+    })
 }
 
 fn make_flush_snapshot(
@@ -209,6 +215,7 @@ fn make_flush_snapshot(
             byte_size: 4096,
             dirty_generation: 3,
             remap_seq: 0,
+            global_va_write_epoch: 0,
             prev_digests: None,
             armed_runs: None,
             runs: vec![BufferPageRun {
@@ -272,12 +279,7 @@ fn reusing_in_flight_staging_slot_waits_for_gpu_ticket_before_overwriting() {
             assert_eq!(mid.uploads.len(), 2);
             mock.set_completed_point(1);
         });
-        let res = preupload_overflow_uma_image_chunks(
-            &fx.module.inner,
-            fx.dev.handle,
-            QueueRole::Graphics,
-            &mut snap,
-        );
+        let res = preupload(&fx.module.inner, fx.dev.handle, &mut snap);
         assert!(releaser.join().is_ok());
         res
     });
@@ -299,12 +301,7 @@ fn depth_stencil_chunks_route_to_graphics_while_color_chunks_route_to_transfer()
     let color_tex = fx.create_linear_texture(28, 0, 0x41);
     let depth_tex = fx.create_linear_texture(40, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 0x42);
     let mut snap = fx.real_snapshot_for(&[color_tex, depth_tex]);
-    let Ok(res) = preupload_overflow_uma_image_chunks(
-        &fx.module.inner,
-        fx.dev.handle,
-        QueueRole::Graphics,
-        &mut snap,
-    ) else {
+    let Ok(res) = preupload(&fx.module.inner, fx.dev.handle, &mut snap) else {
         panic!("mixed color and depth preupload must succeed");
     };
     assert_eq!(res.digest_commits.len(), 2);
@@ -329,12 +326,15 @@ fn idle_chunk_staging_slots_persist_within_frame_evict_after_quiet_present_and_u
 
     let Ok(_) = prepare_execution_submission(
         &fx.module.inner,
-        queue.handle,
-        fx.dev.handle,
-        QueueRole::Graphics,
-        Arc::from([]),
-        false,
-        PendingAsyncPipelines::new(),
+        SubmitRequest {
+            queue_handle: queue.handle,
+            dev_handle: fx.dev.handle,
+            role: QueueRole::Graphics,
+            recorded_ops: Arc::from([]),
+            live_guest_mem: false,
+            pending_async: PendingAsyncPipelines::new(),
+        },
+        &SubmitProfile::default(),
     ) else {
         panic!("non-overflow submit prepare must succeed");
     };
@@ -401,13 +401,16 @@ fn concurrent_preupload_and_resolve_source_flushes_preserves_outputs_without_dea
     let buf_data = vec![0x5Au8; 4096];
     let flush_snap = make_flush_snapshot(gpu_dev, buf_handle, buf_data.clone());
 
-    let Ok((preupload, uma_prep, resolved_flushes)) = prepare_uma_and_flushes(
-        &fx.module.inner,
-        fx.dev.handle,
-        QueueRole::Graphics,
-        Some(uma_snap),
-        &flush_snap,
-    ) else {
+    let Ok((preupload, uma_prep, resolved_flushes)) = with_readability(None, |map| {
+        prepare_uma_and_flushes(
+            &fx.module.inner,
+            fx.dev.handle,
+            QueueRole::Graphics,
+            Some(uma_snap),
+            &flush_snap,
+            map,
+        )
+    }) else {
         panic!("concurrent prepare_uma_and_flushes must succeed");
     };
     assert!(uma_prep.is_none());
@@ -428,6 +431,7 @@ fn concurrent_preupload_and_resolve_source_flushes_preserves_outputs_without_dea
         Arc::from([]),
         false,
         UncoveredHeapStaging::Skip,
+        None,
     ) else {
         panic!("empty snapshot_submit_prep must succeed");
     };

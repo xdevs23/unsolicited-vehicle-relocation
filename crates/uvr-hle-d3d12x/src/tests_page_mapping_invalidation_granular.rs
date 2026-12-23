@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tests_page_mapping_same_pfn.rs"]
+mod same_pfn_tests;
 #[path = "tests_page_mapping_invalidation_wp.rs"]
 mod wp_tests;
 
@@ -107,7 +109,7 @@ fn range_raw(range_type: u32, page_count: u32) -> D3D12PageMappingRangeRaw {
 }
 
 #[test]
-fn copy_page_mappings_reuploads_only_remapped_tile_and_skips_leave_unchanged() {
+fn remap_uploads_only_changed_tiles_and_unmap_forgets_the_uploaded_bytes() {
     let hx = setup_sync_harness(true, None);
     let store = MockPageStore::new();
     let buf_va = 0x0000_6000_0010_0000u64;
@@ -143,13 +145,8 @@ fn copy_page_mappings_reuploads_only_remapped_tile_and_skips_leave_unchanged() {
     let tile1_remap = [range_raw(3, 1), range_raw(0, 1), range_raw(3, 2)];
     invoke_batch_ranges(&hx.module, hx.queue, buf_va, &tile1_remap);
     draw_vertex_buffer_once(&hx, buf_va, total_u64);
-    let snap_same = hx.mock.snapshot();
-    let same_uploads = &snap_same.uploads[uploads_after_first..];
-    assert_eq!(same_uploads.len(), 1);
-    assert_eq!(same_uploads[0].1, TILE_64K_U64);
-    assert_eq!(same_uploads[0].2.len(), TILE_64K_BYTES);
-    assert!(same_uploads[0].2.iter().all(|&b| b == 0x11));
-    let uploads_after_same = snap_same.uploads.len();
+    let uploads_after_same = hx.mock.snapshot().uploads.len();
+    assert_eq!(uploads_after_same, uploads_after_first);
 
     let mut updated_bytes = initial_bytes;
     updated_bytes[TILE_64K_BYTES..2 * TILE_64K_BYTES].fill(0xE1);
@@ -355,8 +352,10 @@ fn concurrent_digest_and_armed_commit_skips_remapped_pages_and_preserves_untouch
                 buffer: gpu_buffer,
                 dirty_generation: 0,
                 remap_seq: 0,
+                global_va_write_epoch: 0,
                 page_idx,
                 digest: [u8::try_from(page_idx & 0xFF).unwrap_or(0); 32],
+                uploaded: true,
             })
             .collect(),
         armed: vec![BufferArmedCommit {
@@ -366,6 +365,9 @@ fn concurrent_digest_and_armed_commit_skips_remapped_pages_and_preserves_untouch
             end_page: total_sync_pages,
             synced_epoch: 1,
         }],
+        unreadable: Vec::new(),
+        possibly_gpu_written: Vec::new(),
+        used_global_va_table: false,
     };
 
     let evicted = invalidate_remapped_uma_resources_on_tables(

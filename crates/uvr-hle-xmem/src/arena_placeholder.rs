@@ -46,6 +46,7 @@ impl XMemArena {
         {
             return Err(XmemError::DuplicateAddress { address: sub.base });
         }
+        self.mapped_intervals.remove_reserved(start, end);
         self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_sub(end - start);
         Ok((left, right))
     }
@@ -77,6 +78,8 @@ impl XMemArena {
                 split.original.base
             );
         }
+        self.mapped_intervals
+            .insert_reserved(split.original.base, split.original.end());
         self.reserved_virtual_bytes = self
             .reserved_virtual_bytes
             .saturating_add(split.replaced_size);
@@ -118,6 +121,7 @@ impl XMemArena {
                 backing: reservation.backing,
             })
             .base;
+        self.mapped_intervals.insert_reserved(base, end);
         self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_add(usable_size);
         Ok(inserted_base)
     }
@@ -150,12 +154,16 @@ impl XMemArena {
 
     pub(crate) fn take_placeholder(&mut self, address: u64) -> Option<PlaceholderRegion> {
         let placeholder = self.placeholders.remove(&address)?;
+        self.mapped_intervals
+            .remove_reserved(placeholder.base, placeholder.end());
         self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_sub(placeholder.size);
         Some(placeholder)
     }
 
     pub(crate) fn restore_placeholder(&mut self, placeholder: PlaceholderRegion) {
         let base = placeholder.base;
+        self.mapped_intervals
+            .insert_reserved(placeholder.base, placeholder.end());
         self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_add(placeholder.size);
         if self.placeholders.insert(base, placeholder).is_some() {
             eprintln!("uvr-hle-xmem: placeholder rollback overwrote entry at 0x{base:016x}");
