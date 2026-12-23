@@ -21,6 +21,12 @@ const SPIRV_OP_F_CONVERT: u32 = 115;
 const SPIRV_OP_F_ADD: u32 = 129;
 const SPIRV_CAPABILITY_FLOAT64: u32 = 10;
 
+const DS_MIN_I32: u32 = 0x05;
+const DS_MIN_U32: u32 = 0x07;
+const DS_MAX_U32: u32 = 0x08;
+const DS_OR_B32: u32 = 0x0A;
+const DS_WRITE_B32: u32 = 0x0D;
+const DS_READ_B32: u32 = 0x36;
 const MIMG_LOAD: u32 = 0x00;
 const MIMG_STORE: u32 = 0x08;
 const VOP3_AND_B32: u32 = 0x11B;
@@ -36,7 +42,7 @@ const TEXEL: u32 = 256 + 8;
 const SAMPLED_SLOT: (u32, u32) = (0, 4);
 const STORAGE_SLOT: (u32, u32) = (0, 8);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SampledType {
     Unsigned,
     Signed,
@@ -62,6 +68,13 @@ fn mimg_2d(op: u32, dmask: u32, slot: (u32, u32), d16: bool) -> [u32; 2] {
     [
         (0x3C << 26) | (op << 18) | (dmask << 8) | (1 << 3),
         (u32::from(d16) << 31) | (slot.1 << 16) | (8 << 8),
+    ]
+}
+
+fn ds(op: u32, offset: u32, data: u32, vdst: u32) -> [u32; 2] {
+    [
+        (0x36 << 26) | (op << 18) | offset,
+        (vdst << 24) | (data << 8),
     ]
 }
 
@@ -224,6 +237,59 @@ fn texel_stores_declare_the_component_type_of_their_producers() {
             artifact.image_component_types.get(&STORAGE_SLOT),
             Some(&component)
         );
+    }
+}
+
+#[test]
+fn groupshared_reductions_declare_the_component_type_of_their_atomics() {
+    let without_16_bit = target_with_features(
+        LoweringFeatureFlags::all() - (LoweringFeatureFlags::INT16 | LoweringFeatureFlags::FLOAT16),
+    );
+    let float_bits = vop3(VOP3_MUL_F32, 5, 240, 257);
+    let index_bits = vop3(VOP3_LSHRREV_B32, 5, 132, 257);
+    for (op, operand, sampled, component) in [
+        (
+            DS_OR_B32,
+            index_bits,
+            SampledType::Unsigned,
+            ImageComponentType::Uint,
+        ),
+        (
+            DS_MAX_U32,
+            index_bits,
+            SampledType::Unsigned,
+            ImageComponentType::Uint,
+        ),
+        (
+            DS_MIN_I32,
+            vop3(VOP3_ASHRREV_I32, 5, 132, 257),
+            SampledType::Signed,
+            ImageComponentType::Sint,
+        ),
+        (
+            DS_MIN_U32,
+            float_bits,
+            SampledType::Float,
+            ImageComponentType::Float,
+        ),
+    ] {
+        let mut body = vop1_mov_lit(4, 0xFFFF).to_vec();
+        body.extend(operand);
+        body.extend(ds(DS_WRITE_B32, 32, 4, 0));
+        body.extend(ds(op, 32, 5, 0));
+        body.extend(ds(DS_READ_B32, 32, 0, 8));
+        body.extend(mimg_2d(MIMG_STORE, 0x1, STORAGE_SLOT, false));
+        for target in [default_target(), without_16_bit] {
+            let artifact = match emit(&body, &target) {
+                Ok(artifact) => artifact,
+                Err(err) => panic!("shader must emit: {err}"),
+            };
+            assert_eq!(image_sampled_types(&artifact), [sampled]);
+            assert_eq!(
+                artifact.image_component_types.get(&STORAGE_SLOT),
+                Some(&component)
+            );
+        }
     }
 }
 

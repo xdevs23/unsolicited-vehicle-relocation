@@ -105,9 +105,11 @@ mod ssa_phi;
 mod ssa_rewrite;
 mod texel_numeric;
 mod texel_operand_use;
+mod texel_origin;
 mod texel_reads;
 mod texel_scalar_infer;
 mod texel_scalar_rewrite;
+mod texel_shared;
 mod texel_walk;
 mod texel_writes;
 mod uniformity;
@@ -249,6 +251,8 @@ mod tests_table_bindings;
 mod tests_table_dispatch;
 #[cfg(test)]
 mod tests_texel_reads;
+#[cfg(test)]
+mod tests_texel_shared;
 #[cfg(test)]
 mod tests_texel_writes;
 #[cfg(test)]

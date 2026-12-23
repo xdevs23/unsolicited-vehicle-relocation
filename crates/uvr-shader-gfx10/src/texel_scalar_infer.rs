@@ -7,6 +7,7 @@ use uvr_shader_core::{IrInst, IrModule, IrOp, IrType, ResourceRef, ScalarType, V
 use crate::dense_val::DenseValSet;
 use crate::texel_numeric::{Evidence, NumericUse, ordered_use};
 use crate::texel_reads::{ValueUsers, visit_texel_uses};
+use crate::texel_shared::SharedCells;
 use crate::texel_walk::{FlowPath, ValueDefs};
 use crate::texel_writes::{TexelOrigin, visit_texel_origins};
 
@@ -147,12 +148,12 @@ fn record_read_evidence(defs: &ValueDefs<'_>, loads: &LoadedTexels, images: &mut
 }
 
 fn record_write_evidence(
-    defs: &ValueDefs<'_>,
+    (defs, cells): (&ValueDefs<'_>, &SharedCells),
     target: ImageKey,
     written: (ValueId, Option<ValueId>),
     images: &mut ImageEvidenceMap,
 ) {
-    visit_texel_origins(defs, written, &mut |origin, path| match origin {
+    visit_texel_origins((defs, cells), written, &mut |origin, path| match origin {
         TexelOrigin::Evidence(evidence) => images.record(target, evidence, path),
         TexelOrigin::LoadedTexel(vector) => {
             if path != FlowPath::Overwritten
@@ -172,6 +173,7 @@ pub(crate) fn infer_integer_images(
     masked_writes: &DenseValSet,
 ) -> BTreeMap<ImageKey, ScalarType> {
     let defs = ValueDefs::of_module(module, masked_writes);
+    let cells = SharedCells::of_defs(&defs);
     let mut images = ImageEvidenceMap::default();
     let mut loads = LoadedTexels::new();
     let mut atomics = Vec::new();
@@ -189,7 +191,8 @@ pub(crate) fn infer_integer_images(
                 predicate,
                 ..
             } => {
-                record_write_evidence(&defs, texture.into(), (value, predicate), &mut images);
+                let written = (value, predicate);
+                record_write_evidence((&defs, &cells), texture.into(), written, &mut images);
             }
             IrOp::ImageAtomic { texture, .. }
             | IrOp::ImageAtomicCompareExchange { texture, .. } => {

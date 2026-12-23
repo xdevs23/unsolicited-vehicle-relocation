@@ -16,15 +16,15 @@ use crate::tests_ir_eval::vop1_mov_lit;
 use crate::tests_mimg_operands::with_d16;
 use crate::tests_vop3_ops::vop3;
 
-const DIM_2D: u8 = 1;
+pub(super) const DIM_2D: u8 = 1;
 const OP_STORE: u8 = 0x08;
-const VALUE: u8 = 8;
+pub(super) const VALUE: u8 = 8;
 const VCC: u8 = 106;
 const VOPC_GT_U32: u16 = 0xC4;
-const V2: u16 = 256 + 2;
-const V3: u16 = 256 + 3;
+pub(super) const V2: u16 = 256 + 2;
+pub(super) const V3: u16 = 256 + 3;
 
-const fn inline(value: u16) -> u16 {
+pub(super) const fn inline(value: u16) -> u16 {
     128 + value
 }
 
@@ -38,7 +38,7 @@ fn with_literal(op: u16, bits: u32) -> Vec<u32> {
     words
 }
 
-fn stored_scalar(producer: &[u32], store: [u32; 2]) -> ScalarType {
+pub(super) fn stored_scalar(producer: &[u32], store: [u32; 2]) -> ScalarType {
     let mut words = producer.to_vec();
     words.extend(store);
     words.push(sopp(SOPP_OP_ENDPGM, 0));
@@ -58,14 +58,14 @@ fn stored_scalar(producer: &[u32], store: [u32; 2]) -> ScalarType {
     scalar
 }
 
-fn mubuf_load_dword(vdata: u8) -> [u32; 2] {
+pub(super) fn mubuf_load_dword(vdata: u8) -> [u32; 2] {
     [
         (0x38 << 26) | (0x0C << 18),
         (128 << 24) | (u32::from(vdata) << 8),
     ]
 }
 
-fn store_dword() -> [u32; 2] {
+pub(super) fn store_dword() -> [u32; 2] {
     mimg(OP_STORE, 0x1, DIM_2D, VALUE, 0, 0, 0)
 }
 

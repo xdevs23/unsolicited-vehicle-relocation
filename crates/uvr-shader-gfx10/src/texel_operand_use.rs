@@ -254,7 +254,7 @@ fn classify_binary_use(
     if tracks_float_bits
         && inst
             .result
-            .is_some_and(|result| result_feeds_float(defs, users, result, texel))
+            .is_some_and(|result| result_feeds_float(defs, users, &[result], texel))
     {
         return Some(NumericUse::Float.conclusive());
     }

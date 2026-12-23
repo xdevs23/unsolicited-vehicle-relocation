@@ -225,12 +225,11 @@ fn forwards_float_bits(
 pub(crate) fn result_feeds_float(
     defs: &ValueDefs<'_>,
     users: &ValueUsers<'_>,
-    start: ValueId,
+    starts: &[ValueId],
     texel: RegisterBits,
 ) -> bool {
-    let mut visited = FxHashSet::default();
-    let mut stack = vec![start];
-    visited.extend([start]);
+    let mut stack = starts.to_vec();
+    let mut visited: FxHashSet<ValueId> = starts.iter().copied().collect();
     while let Some(val) = stack.pop() {
         let Some(val_scalar) = defs.scalar(val) else {
             continue;
