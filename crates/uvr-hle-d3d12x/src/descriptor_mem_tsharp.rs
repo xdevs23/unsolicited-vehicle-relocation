@@ -24,7 +24,7 @@ const GFX10_IMG_WIDTH_LO_BITS: u32 = 2;
 const GFX10_IMG_HEIGHT_SHIFT: u32 = 14;
 const GFX10_IMG_HEIGHT_MASK: u32 = 0x3FFF;
 
-fn decode_tsharp_shape([w1, w2, w3, w4, w5]: [u32; 5]) -> TSharpShape {
+fn decode_tsharp_shape([w1, w2, w3, w4, w5]: [u32; 5], raw_format: PixelFormat) -> TSharpShape {
     let rsrc_type = (w3 >> GFX10_RSRC_TYPE_SHIFT) & 0xF;
     let width_lo = w1 >> GFX10_IMG_WIDTH_LO_SHIFT;
     let width_hi = (w2 & GFX10_IMG_WIDTH_HI_MASK) << GFX10_IMG_WIDTH_LO_BITS;
@@ -43,6 +43,7 @@ fn decode_tsharp_shape([w1, w2, w3, w4, w5]: [u32; 5]) -> TSharpShape {
                 + 1
         },
         depth_or_layers: (w4 & GFX10_IMG_ARRAY_MASK) + 1,
+        format: (raw_format != PixelFormat::Unknown).then_some(raw_format),
     }
 }
 
@@ -90,11 +91,10 @@ const fn undo_rb_swizzle(swizzle: [ComponentSwizzle; 4]) -> [ComponentSwizzle; 4
 }
 
 fn resolve_tsharp_format_and_swizzle(
-    w1: u32,
+    raw_format: PixelFormat,
     w3: u32,
     resource_format: PixelFormat,
 ) -> (PixelFormat, [ComponentSwizzle; 4]) {
-    let raw_format = decode_gfx10_image_format(w1);
     let raw_swizzle = decode_gfx10_image_swizzle(w3);
     let (resolved_format, swizzle) = match (raw_format, resource_format) {
         (PixelFormat::Rgba8Unorm, PixelFormat::Bgra8Unorm | PixelFormat::Bgra8UnormSrgb) => {
@@ -149,14 +149,16 @@ pub(super) fn decode_gfx10_image_descriptor(
     if gpu_va < MIN_GFX10_BUFFER_VA {
         return None;
     }
+    let raw_format = decode_gfx10_image_format(w1);
     let target = resolve_va(DescriptorVaQuery {
         gpu_va,
-        image_shape: Some(decode_tsharp_shape([w1, w2, w3, w4, w5])),
+        image_shape: Some(decode_tsharp_shape([w1, w2, w3, w4, w5], raw_format)),
     })?;
     if !target.is_image {
         return None;
     }
-    let (format, swizzle) = resolve_tsharp_format_and_swizzle(w1, w3, target.resource_format);
+    let (format, swizzle) =
+        resolve_tsharp_format_and_swizzle(raw_format, w3, target.resource_format);
     let (base_mip, mip_count) = if matches!(rsrc_type, 14 | 15) {
         (0, 0)
     } else {

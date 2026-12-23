@@ -27,6 +27,8 @@ const UAV: u32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 const DSV: u32 = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 const DENY_SRV: u32 = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
 const SAMPLED_IMAGE_SET: u32 = 1;
+const R8_UINT: u32 = 62;
+const TSHARP_R8_UINT: u32 = 5;
 const TSHARP_R16_UNORM: u32 = 7;
 const TSHARP_R16_UINT: u32 = 11;
 const TSHARP_BYTES: usize = 32;
@@ -346,4 +348,51 @@ fn heap_tsharp_on_depth_stays_sampled_only_unless_uav_only() {
     assert_eq!(image_writes(&s.dispatch()), Vec::new());
     assert_eq!(s.heap_slots(), vec![expected, expected]);
     s.release(&[depth]);
+}
+
+#[test]
+fn raw_tsharp_prefers_matching_format_over_newer_mismatched_resource_at_same_va() {
+    let s = RawScene::new(HEAP_MARKER);
+    let r8 = s.place(R8_UINT, 0);
+    let r16 = s.place(R16_UNORM, 0);
+    s.write_slot(0, TSHARP_R8_UINT);
+    assert_eq!(image_writes(&s.dispatch()), Vec::new());
+    let r8_image = s.image_with_format(PixelFormat::R8Uint);
+    assert_eq!(
+        s.heap_slots(),
+        vec![ResourceHeapSlot::SampledImage {
+            image: r8_image,
+            view: Some(red_view(PixelFormat::Unknown, RED_REPLICATED)),
+        }]
+    );
+    s.release(&[r16, r8]);
+}
+
+#[test]
+fn live_heap_redecodes_mismatched_format_tsharp_when_matching_format_is_placed_at_same_va() {
+    let s = RawScene::new(HEAP_MARKER);
+    let r16 = s.place(R16_UNORM, 0);
+    s.write_slot(0, TSHARP_R8_UINT);
+    assert_eq!(image_writes(&s.dispatch()), Vec::new());
+    let r16_image = s.image_with_format(PixelFormat::R16Unorm);
+    assert_eq!(
+        s.heap_slots(),
+        vec![ResourceHeapSlot::SampledImage {
+            image: r16_image,
+            view: Some(red_view(PixelFormat::R8Uint, RED_REPLICATED)),
+        }]
+    );
+
+    let r8 = s.place(R8_UINT, 0);
+    assert_eq!(image_writes(&s.dispatch()), Vec::new());
+    let r8_image = s.image_with_format(PixelFormat::R8Uint);
+    assert_ne!(r8_image, r16_image);
+    assert_eq!(
+        s.heap_slots().last().copied(),
+        Some(ResourceHeapSlot::SampledImage {
+            image: r8_image,
+            view: Some(red_view(PixelFormat::Unknown, RED_REPLICATED)),
+        })
+    );
+    s.release(&[r8, r16]);
 }

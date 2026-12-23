@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use uvr_gfx_core::PixelFormat;
@@ -16,6 +17,7 @@ pub(crate) struct TSharpShape {
     pub height: u32,
     pub mip_levels: u32,
     pub depth_or_layers: u32,
+    pub format: Option<PixelFormat>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,11 +44,98 @@ pub(crate) struct ResolvedVaTarget {
     pub resource_format: PixelFormat,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormatFit {
+    Mismatch,
+    Compatible,
+    Exact,
+}
+
+impl FormatFit {
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Mismatch => 0,
+            Self::Compatible => 1,
+            Self::Exact => 2,
+        }
+    }
+
+    const fn is_compatible(self) -> bool {
+        !matches!(self, Self::Mismatch)
+    }
+
+    fn classify(tsharp: Option<PixelFormat>, resource: PixelFormat) -> Self {
+        let Some(tsharp) = tsharp.filter(|&fmt| fmt != PixelFormat::Unknown) else {
+            return Self::Exact;
+        };
+        if resource == PixelFormat::Unknown {
+            return Self::Mismatch;
+        }
+        if is_exact_format_match(tsharp, resource) {
+            return Self::Exact;
+        }
+        if is_compatible_format(tsharp, resource) {
+            return Self::Compatible;
+        }
+        Self::Mismatch
+    }
+}
+
+impl Ord for FormatFit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+impl PartialOrd for FormatFit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn is_exact_format_match(tsharp: PixelFormat, resource: PixelFormat) -> bool {
+    tsharp == resource
+        || resource.srgb_unorm_sibling() == Some(tsharp)
+        || matches!(
+            (tsharp, resource),
+            (
+                PixelFormat::Rgba8Unorm | PixelFormat::Rgba8UnormSrgb,
+                PixelFormat::Bgra8Unorm | PixelFormat::Bgra8UnormSrgb,
+            ) | (
+                PixelFormat::Bgra8Unorm | PixelFormat::Bgra8UnormSrgb,
+                PixelFormat::Rgba8Unorm | PixelFormat::Rgba8UnormSrgb,
+            ) | (PixelFormat::R8Unorm, PixelFormat::A8Unorm)
+                | (PixelFormat::A8Unorm, PixelFormat::R8Unorm)
+        )
+}
+
+fn is_compatible_format(tsharp: PixelFormat, resource: PixelFormat) -> bool {
+    (tsharp.byte_size().is_some() && tsharp.byte_size() == resource.byte_size())
+        || matches!(
+            (tsharp, resource),
+            (PixelFormat::Bc4Unorm, PixelFormat::Bc4Snorm)
+                | (PixelFormat::Bc4Snorm, PixelFormat::Bc4Unorm)
+                | (PixelFormat::Bc5Unorm, PixelFormat::Bc5Snorm)
+                | (PixelFormat::Bc5Snorm, PixelFormat::Bc5Unorm)
+                | (PixelFormat::Bc6hUf16, PixelFormat::Bc6hSf16)
+                | (PixelFormat::Bc6hSf16, PixelFormat::Bc6hUf16)
+                | (
+                    PixelFormat::R24UnormX8Typeless | PixelFormat::X24TypelessG8Uint,
+                    PixelFormat::D24UnormS8Uint,
+                )
+                | (
+                    PixelFormat::R32FloatX8X24Typeless | PixelFormat::X32TypelessG8X24Uint,
+                    PixelFormat::D32FloatS8X24Uint,
+                )
+        )
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct ShapeFit {
     contains_subresources: bool,
     matches_extent: bool,
     matches_mip_levels: bool,
+    format_match: FormatFit,
 }
 
 impl ShapeFit {
@@ -59,10 +148,14 @@ impl ShapeFit {
                 && shape.depth_or_layers <= depth_or_layers,
             matches_extent: shape.width == desc.width && shape.height == desc.height.max(1),
             matches_mip_levels: shape.mip_levels == mip_levels,
+            format_match: FormatFit::classify(shape.format, decode_dxgi_format(desc.format)),
         }
     }
     const fn is_exact(&self) -> bool {
-        self.contains_subresources && self.matches_extent && self.matches_mip_levels
+        self.contains_subresources
+            && self.matches_extent
+            && self.matches_mip_levels
+            && self.format_match.is_compatible()
     }
 }
 
