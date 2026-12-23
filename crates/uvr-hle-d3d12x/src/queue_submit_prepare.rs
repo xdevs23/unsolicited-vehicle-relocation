@@ -24,6 +24,7 @@ use crate::queue_flush::{
 use crate::queue_ops::{TranslateOpsCtx, translate_recorded_ops};
 use crate::queue_ops_query::QueryStagingView;
 use crate::queue_write_value::PendingValueWrite;
+use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::raw_uma_heap_buffers::UncoveredHeapStaging;
 use crate::resource_heap_sync::{retire_gpu_handle_from_resource_heaps, sync_bound_resource_heaps};
 use crate::resource_materialize::materialize_recorded_ops_resources;
@@ -34,11 +35,12 @@ use crate::tables_msg::{SubmitSnapshotOutput, SubmitTranslateInput};
 use crate::uma_image_sync::{
     ImageDigestCommit, ImageUnreadableCommit, emit_uma_image_upload_prefix,
 };
-use crate::uma_mirror::{UmaStagingPrep, UmaStagingView, snapshot_uma_staging};
+use crate::uma_mirror::{UmaStagingPrep, UmaStagingView, UmaSubmitSnapshot, snapshot_uma_staging};
 use crate::uma_staging_pool::{
     create_uma_staging_buffer, destroy_uma_staging_buffer, finalize_uma_staging_commits,
     install_submit_uma_staging, uma_prep_staging_bytes,
 };
+use crate::uma_upload_metrics::record_dirty_tracker_state;
 use crate::uma_upload_pipeline::{UmaImagePreuploadResult, prepare_uma_and_flushes};
 
 pub(crate) struct GpuSubmission {
@@ -94,11 +96,17 @@ fn abort_global_va_sync(
     }
 }
 
+#[derive(Clone, Copy)]
+struct RawUmaViews<'a> {
+    pooled: &'a PooledRawUmaBindings,
+    staging: Option<UmaStagingView<'a>>,
+    query: Option<QueryStagingView<'a>>,
+}
+
 fn translate_ops_and_stride_table(
     tables: &mut ObjectTables,
     ctx: &ExecutionContext<'_>,
-    uma_view: Option<UmaStagingView<'_>>,
-    query_view: Option<QueryStagingView<'_>>,
+    raw_uma: RawUmaViews<'_>,
     global_va_binding: Option<(BufferHandle, u64)>,
     desc_cache: &mut DescriptorTableCache,
     flushes: &mut Vec<PersistentFlushJob>,
@@ -122,8 +130,9 @@ fn translate_ops_and_stride_table(
             dev_handle: ctx.dev_handle,
             services: ctx.services,
             page_store: ctx.page_store,
-            uma_staging: uma_view,
-            query_staging: query_view,
+            uma_staging: raw_uma.staging,
+            pooled_raw_uma: raw_uma.pooled,
+            query_staging: raw_uma.query,
             global_va_table: global_va_binding,
             live_guest_mem: ctx.live_guest_mem,
             pending_async: ctx.pending_async,
@@ -170,6 +179,7 @@ fn sync_descriptor_heaps_for_submit(
 }
 
 struct TranslateStageInputs {
+    pooled_raw_uma: PooledRawUmaBindings,
     uma_prep: Option<UmaStagingPrep>,
     new_uma_staging: Option<(BufferHandle, u64)>,
     resolved_flushes: ResolvedSourceFlushes,
@@ -206,6 +216,7 @@ fn translate_prepared_execution(
     inputs: TranslateStageInputs,
 ) -> Result<PreparedExecution, D3D12XError> {
     let TranslateStageInputs {
+        pooled_raw_uma,
         uma_prep,
         new_uma_staging,
         resolved_flushes,
@@ -228,6 +239,7 @@ fn translate_prepared_execution(
         ctx.recorded_ops,
         active_staging,
         uma_prep.as_ref(),
+        &pooled_raw_uma,
         &mut flushes,
     )?;
     let global_va_binding = global_va_sync
@@ -237,8 +249,11 @@ fn translate_prepared_execution(
     let (translated, stride_sync) = match translate_ops_and_stride_table(
         tables,
         ctx,
-        uma_view,
-        query_view,
+        RawUmaViews {
+            pooled: &pooled_raw_uma,
+            staging: uma_view,
+            query: query_view,
+        },
         global_va_binding,
         desc_cache,
         &mut flushes,
@@ -299,7 +314,10 @@ pub(crate) fn snapshot_submit_prep_on_tables(
     uncovered_heap_staging: UncoveredHeapStaging,
 ) -> Result<SubmitSnapshotOutput, D3D12XError> {
     let mut desc_cache = DescriptorTableCache::new(tables, dev_handle);
-    let uma_snapshot = snapshot_uma_staging(
+    let UmaSubmitSnapshot {
+        staging: uma_snapshot,
+        pooled: pooled_raw_uma,
+    } = snapshot_uma_staging(
         services,
         tables,
         dev_handle,
@@ -313,12 +331,14 @@ pub(crate) fn snapshot_submit_prep_on_tables(
         dev_handle,
         recorded_ops,
         live_guest_mem,
+        &pooled_raw_uma,
         &mut desc_cache,
     )?;
     Ok(SubmitSnapshotOutput {
         desc_cache,
         uma_snapshot,
         flush_snapshot,
+        pooled_raw_uma,
     })
 }
 
@@ -367,7 +387,7 @@ pub(crate) fn translate_submit_execution_on_tables(
     input
         .resolved_flushes
         .flushes
-        .retain(|(_, buf, _, _)| dev.buffer_refcounts.contains_key(buf));
+        .retain(|(_, buf, ..)| dev.buffer_refcounts.contains_key(buf));
     input
         .resolved_flushes
         .digest_commits
@@ -376,6 +396,9 @@ pub(crate) fn translate_submit_execution_on_tables(
         .resolved_flushes
         .armed_commits
         .retain(|commit| dev.buffer_refcounts.contains_key(&commit.buffer));
+    input
+        .pooled_raw_uma
+        .retain_live_buffers(|buf| dev.buffer_refcounts.contains_key(&buf));
     let ctx = ExecutionContext {
         queue_handle: input.queue_handle,
         dev_handle: input.dev_handle,
@@ -391,6 +414,7 @@ pub(crate) fn translate_submit_execution_on_tables(
         &ctx,
         &mut input.desc_cache,
         TranslateStageInputs {
+            pooled_raw_uma: input.pooled_raw_uma,
             uma_prep: input.uma_prep,
             new_uma_staging: input.new_uma_staging,
             resolved_flushes: input.resolved_flushes,
@@ -415,12 +439,18 @@ pub(crate) fn prepare_execution_submission(
         Arc::clone(&recorded_ops),
         live_guest_mem,
     )?;
-    let snapshot = inner.tables.snapshot_submit_prep(
+    let mut snapshot = inner.tables.snapshot_submit_prep(
         dev_handle,
         Arc::clone(&recorded_ops),
         live_guest_mem,
         uncovered_heap_staging,
     )?;
+    if live_guest_mem && !snapshot.pooled_raw_uma.is_empty() {
+        let page_store = inner.physical_page_store();
+        snapshot
+            .pooled_raw_uma
+            .retain_readable(page_store.as_deref())?;
+    }
     let (preupload, uma_prep, resolved_flushes) = prepare_uma_and_flushes(
         inner,
         dev_handle,
@@ -428,6 +458,7 @@ pub(crate) fn prepare_execution_submission(
         snapshot.uma_snapshot,
         &snapshot.flush_snapshot,
     )?;
+    record_dirty_tracker_state(inner, snapshot.flush_snapshot.dirty_tracker.as_deref());
     let mut new_uma_staging = None;
     if let (Some(prep), Some(required_size)) =
         (uma_prep.as_ref(), uma_prep_staging_bytes(uma_prep.as_ref()))
@@ -449,6 +480,7 @@ pub(crate) fn prepare_execution_submission(
         live_guest_mem,
         pending_async,
         desc_cache: snapshot.desc_cache,
+        pooled_raw_uma: snapshot.pooled_raw_uma,
         uma_prep,
         new_uma_staging,
         resolved_flushes,

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use uvr_actor::OnceInit;
-use uvr_gfx_core::{BufferHandle, GraphicsDevice};
+use uvr_gfx_core::BufferHandle;
 use uvr_runtime_core::PhysicalPageStore;
 
 use super::{
@@ -12,6 +12,7 @@ use super::{
 };
 use crate::error::D3D12XError;
 use crate::uma_read::{LiveUmaBatchRead, LiveUmaSource, read_live_uma_batch, read_live_uma_page};
+use crate::uma_upload_metrics::FlushAttribution;
 
 static LIVE_UMA_BATCH_MAX_BYTES: OnceInit<u64> = OnceInit::new();
 
@@ -81,7 +82,7 @@ pub(super) fn adjacent_flush_bytes(
     gpu_buffer: BufferHandle,
     offset: u64,
 ) -> Option<&mut Vec<u8>> {
-    let (_, last_buf, last_off, last_bytes) = flushes.last_mut()?;
+    let (_, last_buf, last_off, last_bytes, _) = flushes.last_mut()?;
     let last_end = u64::try_from(last_bytes.len())
         .ok()
         .and_then(|len| last_off.checked_add(len))?;
@@ -90,16 +91,21 @@ pub(super) fn adjacent_flush_bytes(
 
 fn append_flush_span(
     flushes: &mut Vec<PersistentFlushJob>,
-    gpu_device: &Arc<dyn GraphicsDevice>,
-    gpu_buffer: BufferHandle,
+    cand: &BufferFlushCandidate,
     offset: u64,
     data: &[u8],
 ) {
-    if let Some(last_bytes) = adjacent_flush_bytes(flushes, gpu_buffer, offset) {
+    if let Some(last_bytes) = adjacent_flush_bytes(flushes, cand.gpu_buffer, offset) {
         last_bytes.extend_from_slice(data);
         return;
     }
-    flushes.push((Arc::clone(gpu_device), gpu_buffer, offset, data.to_vec()));
+    flushes.push((
+        Arc::clone(&cand.gpu_device),
+        cand.gpu_buffer,
+        offset,
+        data.to_vec(),
+        FlushAttribution::Source(cand.source_kind.upload_source()),
+    ));
 }
 
 fn process_page_bytes(
@@ -127,13 +133,7 @@ fn process_page_bytes(
         digest,
     });
     if upload {
-        append_flush_span(
-            &mut out.flushes,
-            &cand.gpu_device,
-            cand.gpu_buffer,
-            page_start,
-            page_slice,
-        );
+        append_flush_span(&mut out.flushes, cand, page_start, page_slice);
     }
 }
 

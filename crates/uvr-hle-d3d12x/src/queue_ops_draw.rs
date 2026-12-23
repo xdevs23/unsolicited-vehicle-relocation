@@ -13,6 +13,7 @@ use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::queue_ops::{ActiveRenderPass, build_rendering_pass};
 use crate::queue_ops_descriptors::{DescriptorWriteInputs, build_descriptor_writes};
+use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::rectlist::resolve_rectlist_draw;
 use crate::state::{
     BoundRootView, BoundVertexBuffer, BufferSource, BundleRootConstantOverlay, ObjectTables,
@@ -25,6 +26,7 @@ pub(crate) struct DrawTranslateCtx<'a> {
     pub tables: &'a ObjectTables,
     pub dev_handle: u64,
     pub uma_staging: Option<UmaStagingView<'a>>,
+    pub pooled_raw_uma: &'a PooledRawUmaBindings,
     pub global_va_table: Option<(BufferHandle, u64)>,
     pub live_guest_mem: bool,
 }
@@ -42,22 +44,20 @@ fn push_constants_bytes(constants: &[u32], total_dwords: usize) -> Vec<u8> {
 }
 
 fn resolve_buffer_source(
-    tables: &ObjectTables,
-    uma_staging: Option<UmaStagingView<'_>>,
+    ctx: DrawTranslateCtx<'_>,
     source: BufferSource,
 ) -> Option<(BufferHandle, u64)> {
     match source {
         BufferSource::Resource { handle, offset } => {
-            let buffer = tables.resources.get(&handle)?.gpu_buffer?;
+            let buffer = ctx.tables.resources.get(&handle)?.gpu_buffer?;
             Some((buffer, offset))
         }
-        BufferSource::RawUma { gpu_va, size } => uma_staging?.resolve(gpu_va, size),
+        BufferSource::RawUma { gpu_va, size } => ctx.resolve_raw_stream(gpu_va, size),
     }
 }
 
 fn emit_vertex_buffer_binds(
-    tables: &ObjectTables,
-    uma_staging: Option<UmaStagingView<'_>>,
+    ctx: DrawTranslateCtx<'_>,
     vertex_buffers: &[Option<BoundVertexBuffer>],
     slot0_override: Option<(BufferHandle, u64)>,
     gpu_ops: &mut Vec<RecordedGpuOp>,
@@ -65,7 +65,7 @@ fn emit_vertex_buffer_binds(
     let resolve = |slot: usize, vb: BoundVertexBuffer| {
         slot0_override
             .filter(|_| slot == 0)
-            .or_else(|| resolve_buffer_source(tables, uma_staging, vb.source))
+            .or_else(|| resolve_buffer_source(ctx, vb.source))
     };
     let mut idx = 0;
     while idx < vertex_buffers.len() {
@@ -381,16 +381,9 @@ pub(crate) fn emit_draw_ops(
         op_index,
         draw_cmd,
     );
-    emit_vertex_buffer_binds(
-        ctx.tables,
-        ctx.uma_staging,
-        &state.vertex_buffers,
-        slot0_override,
-        out.gpu_ops,
-    );
+    emit_vertex_buffer_binds(ctx, &state.vertex_buffers, slot0_override, out.gpu_ops);
     if let Some(ib) = state.index_buffer
-        && let Some((buffer, offset)) =
-            resolve_buffer_source(ctx.tables, ctx.uma_staging, ib.source)
+        && let Some((buffer, offset)) = resolve_buffer_source(ctx, ib.source)
     {
         out.gpu_ops
             .push(RecordedGpuOp::BindIndexBuffer(IndexBufferBind {

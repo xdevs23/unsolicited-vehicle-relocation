@@ -13,11 +13,14 @@ use uvr_runtime_core::{
     RuntimeError,
 };
 
-pub(crate) use self::invalidate::{RemappedVaSpans, invalidate_remapped_uma_resources_on_tables};
+pub(crate) use self::invalidate::{
+    EvictedRawUmaBuffers, RemappedVaSpans, invalidate_remapped_uma_resources_on_tables,
+};
 use crate::buffer_dirty_track::UmaDirtyTracker;
 use crate::buffer_page_sync::coalesce_page_ranges;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
+use crate::raw_uma_heap_buffers::destroy_raw_uma_heap_buffer;
 use crate::state::D3D12XInner;
 
 const PAGE_64K_BYTES: u64 = 65_536;
@@ -219,7 +222,7 @@ impl PreparedPageMappingCopy {
             .store
             .copy_page_mappings(self.pool_va, self.pool_pages, &typed_batches);
         let invalidate_res = if self.spans.is_empty() {
-            Ok(())
+            Ok(None)
         } else {
             if let Some(dirty_tracker) = &self.dirty_tracker {
                 let all_spans = self.spans.combined_coalesced();
@@ -229,6 +232,11 @@ impl PreparedPageMappingCopy {
                 .tables
                 .invalidate_remapped_uma_resources(self.dev_handle, self.spans)
         };
+        if let Ok(Some((gpu_dev, evicted))) = &invalidate_res {
+            for &buf in evicted {
+                destroy_raw_uma_heap_buffer(gpu_dev.as_ref(), buf);
+            }
+        }
         if let Err(err) = copy_res {
             eprintln!("uvr-hle-d3d12x: CopyPageMappingsBatchX failed: {err}");
             if let Err(inv_err) = invalidate_res {

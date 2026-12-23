@@ -230,7 +230,7 @@ fn clear_placed_rt_once(hx: &SyncStateHarness, rt_va: u64) -> uvr_runtime_core::
 }
 
 #[test]
-fn queue_slot31_masks_dirty_u32_args_decodes_all_range_kinds_and_invalidates_digests() {
+fn queue_slot31_masks_dirty_u32_args_decodes_all_range_kinds_and_rechecks_images() {
     let hx = setup_sync_harness(true, None);
     let store = MockPageStore::new();
     hx.module
@@ -302,6 +302,8 @@ fn queue_slot31_masks_dirty_u32_args_decodes_all_range_kinds_and_invalidates_dig
             )],
         }]
     );
+    assert!(!sample_texture_once(&hx, tex_res.handle));
+    assert!(region.write_at(tex_offset, &[0x56; 64]));
     assert!(sample_texture_once(&hx, tex_res.handle));
     assert!(!sample_texture_once(&hx, other_res.handle));
 

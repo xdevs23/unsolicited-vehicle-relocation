@@ -431,3 +431,7 @@ impl VulkanDevice {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "device_upload_hardware_tests.rs"]
+mod upload_hardware_tests;

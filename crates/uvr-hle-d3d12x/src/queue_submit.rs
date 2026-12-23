@@ -40,6 +40,7 @@ use crate::uma_image_sync::{
 use crate::uma_staging_pool::{
     UmaStagingReservationGuard, destroy_uma_staging_buffer, mark_uma_staging_in_flight,
 };
+use crate::uma_upload_metrics::UmaUploadTally;
 
 fn queue_role_for(queue_type: u32) -> QueueRole {
     match queue_type {
@@ -145,15 +146,17 @@ fn flush_prepared_buffers(
 ) -> Result<Vec<SubmissionTicket>, D3D12XError> {
     let mut flush_tickets = Vec::new();
     let mut iter = flushes.into_iter().peekable();
-    while let Some((gdev, dst, dst_offset, data)) = iter.next() {
+    while let Some((gdev, dst, dst_offset, data, attribution)) = iter.next() {
+        let mut attributions = vec![attribution];
         let mut slices = vec![OwnedBufferUploadSlice {
             dst,
             dst_offset,
             data,
         }];
-        while let Some((_, dst, dst_offset, data)) =
+        while let Some((_, dst, dst_offset, data, attribution)) =
             iter.next_if(|next| Arc::ptr_eq(&gdev, &next.0))
         {
+            attributions.push(attribution);
             slices.push(OwnedBufferUploadSlice {
                 dst,
                 dst_offset,
@@ -165,14 +168,12 @@ fn flush_prepared_buffers(
             .upload_buffers_owned(slices)
             .map_err(D3D12XError::from)?;
         let len_mismatch = uploaded.len() != expected_len;
-        let mut upload_count = 0u64;
-        let mut total_bytes = 0u64;
+        let mut tally = UmaUploadTally::default();
         let mut first_err: Option<GfxError> = None;
-        for result in uploaded {
+        for (result, attribution) in uploaded.into_iter().zip(attributions) {
             match result {
                 Ok(res) => {
-                    upload_count = upload_count.saturating_add(1);
-                    total_bytes = total_bytes.saturating_add(res.bytes_copied);
+                    tally.add(attribution, res.bytes_copied);
                     if let Some(ticket) = res.ticket {
                         flush_tickets.push(ticket);
                     }
@@ -181,10 +182,7 @@ fn flush_prepared_buffers(
                 Err(_) => {}
             }
         }
-        if upload_count > 0 {
-            inner.record_dx_metric(DxMetricKind::UmaUpload, upload_count);
-            inner.record_dx_metric(DxMetricKind::UmaUploadBytes, total_bytes);
-        }
+        tally.record(inner);
         if let Some(err) = first_err {
             return Err(D3D12XError::from(err));
         }

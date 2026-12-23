@@ -5,9 +5,10 @@ use uvr_guest_mem::{
 };
 use uvr_runtime_core::{ApiStatus, PhysicalPageStore, RuntimeError};
 
-use crate::buffer_page_sync::BUFFER_SYNC_PAGE_LEN;
+use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_LEN, BUFFER_SYNC_PAGE_SIZE};
 use crate::error::D3D12XError;
 use crate::parallel_work::{run_indexed_parallel, worker_count};
+use crate::uma_readable_run::probe_page_store_range;
 
 fn filter_unreadable<T>(err: GuestMemError, unreadable_value: T) -> Result<T, D3D12XError> {
     match err {
@@ -16,7 +17,7 @@ fn filter_unreadable<T>(err: GuestMemError, unreadable_value: T) -> Result<T, D3
     }
 }
 
-fn map_page_store_read_err(addr: u64, err: &RuntimeError) -> D3D12XError {
+pub(crate) fn map_page_store_read_err(addr: u64, err: &RuntimeError) -> D3D12XError {
     eprintln!("uvr-hle-d3d12x: physical page store read failed for va=0x{addr:x}: {err}");
     if matches!(
         err,
@@ -146,16 +147,10 @@ fn probe_live_uma_range(
         if ps_map.overlaps_range(addr, 1) {
             return Ok(false);
         }
-    } else if let Some(store) = page_store {
-        let Some(last_addr) = u64::try_from(len - 1)
-            .ok()
-            .and_then(|off| addr.checked_add(off))
-        else {
-            return Ok(false);
-        };
-        if let Some(readable) = probe_page_store_endpoints(store, addr, last_addr)? {
-            return Ok(readable);
-        }
+    } else if let Some(store) = page_store
+        && let Some(readable) = probe_page_store_range(store, addr, len)?
+    {
+        return Ok(readable);
     }
     if let Some(map) = readability.host_vma_map.as_ref() {
         return Ok(map.contains_range(addr, len_u64));
@@ -199,16 +194,10 @@ fn probe_live_uma_range_without_ps_snapshot(
     let Ok(len_u64) = u64::try_from(len) else {
         return Ok(false);
     };
-    if let Some(store) = page_store {
-        let Some(last_addr) = u64::try_from(len - 1)
-            .ok()
-            .and_then(|off| addr.checked_add(off))
-        else {
-            return Ok(false);
-        };
-        if let Some(readable) = probe_page_store_endpoints(store, addr, last_addr)? {
-            return Ok(readable);
-        }
+    if let Some(store) = page_store
+        && let Some(readable) = probe_page_store_range(store, addr, len)?
+    {
+        return Ok(readable);
     }
     if let Some(map) = host_vma_map.get_or_load() {
         return Ok(map.contains_range(addr, len_u64));
@@ -238,7 +227,14 @@ where
     }
     let workers = worker_count().get();
     let snapshot_threshold = workers.saturating_mul(2).max(64);
-    if items.len() <= snapshot_threshold {
+    let total_pages: u64 = items.iter().fold(0u64, |acc, item| {
+        let (_, len) = range_of(item);
+        let pages = u64::try_from(len)
+            .unwrap_or(u64::MAX)
+            .div_ceil(BUFFER_SYNC_PAGE_SIZE);
+        acc.saturating_add(pages)
+    });
+    if items.len() <= snapshot_threshold && total_pages <= 64 {
         let mut host_vma_map = LazyHostVmaMap::Unloaded;
         let mut flags = Vec::with_capacity(items.len());
         for item in items {

@@ -124,8 +124,16 @@ pub enum RootViewSource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootViewKind {
+    Cbv,
+    Srv,
+    Uav,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundRootView {
     pub param_index: u32,
+    pub kind: RootViewKind,
     pub source: RootViewSource,
 }
 
@@ -196,6 +204,7 @@ pub enum CbvSrvUavDescriptor {
     RawUmaBuffer {
         gpu_va: u64,
         size: u64,
+        is_uav: bool,
         element: BufferElement,
     },
     Image {

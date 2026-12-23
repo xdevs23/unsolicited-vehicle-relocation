@@ -85,6 +85,7 @@ fn handle_buffer_placed_view(
             .map(|gpu_va| CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va,
                 size: view_size,
+                is_uav,
                 element,
             })
     } else {

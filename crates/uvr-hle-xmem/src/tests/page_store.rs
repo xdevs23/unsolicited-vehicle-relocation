@@ -373,7 +373,7 @@ fn query_written_ranges(space: &XMemAddressSpace, cursor: u64) -> (u64, Option<V
 }
 
 #[test]
-fn written_virtual_ranges_since_tracks_write_pages_aliases_and_overflow() {
+fn written_virtual_ranges_since_tracks_write_pages_aliases_and_repeated_writes() {
     let space = XMemAddressSpace::new();
     let module = XMemModule::new(space.clone());
     let pfns = allocate_64k_pfns(&module, 3);
@@ -438,18 +438,18 @@ fn written_virtual_ranges_since_tracks_write_pages_aliases_and_overflow() {
         let byte = u8::try_from(step & 0xFF).unwrap_or(0);
         assert!(space.write_pages(&[pfns[0]], 0, &[byte]).is_ok());
     }
-    let (c_overflow, overflow_ranges) = query_written_ranges(&space, c_written);
-    assert!(c_overflow > c_written);
-    assert_eq!(overflow_ranges, None);
+    let (c_repeated, repeated_ranges) = query_written_ranges(&space, c_written);
+    assert!(c_repeated > c_written);
 
     let expected_recent = if va_a < va_b {
         vec![(va_a, va_a + 1), (va_b, va_b + 1)]
     } else {
         vec![(va_b, va_b + 1), (va_a, va_a + 1)]
     };
+    assert_eq!(repeated_ranges.as_ref(), Some(&expected_recent));
     assert_eq!(
-        query_written_ranges(&space, c_overflow - 1),
-        (c_overflow, Some(expected_recent))
+        query_written_ranges(&space, c_repeated - 1),
+        (c_repeated, Some(expected_recent))
     );
 
     for (va, count) in [(va_a, 2), (va_b, 1)] {

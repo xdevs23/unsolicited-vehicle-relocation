@@ -7,14 +7,14 @@ use uvr_runtime_core::PhysicalPageStore;
 
 use super::{
     BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun, BufferRunData, BufferSyncChunk,
-    ChunkSource,
+    ChunkSource, FlushSourceKind,
 };
 use crate::buffer_dirty_track::{
     BufferArmedCommit, PlannedSubRun, UmaDirtyTracker, plan_live_uma_sub_runs,
 };
 use crate::error::D3D12XError;
 use crate::parallel_work::run_indexed_parallel_with_workers;
-use crate::uma_read::probe_live_uma_region;
+use crate::uma_readable_run::{ReadableRun, probe_readable_runs, probe_whole_run};
 
 struct PendingRunSlice<'a> {
     cand: &'a BufferFlushCandidate,
@@ -30,6 +30,23 @@ struct LiveProbeRequest {
     base_addr: u64,
     src_addr: u64,
     len: usize,
+    source_kind: FlushSourceKind,
+}
+
+impl LiveProbeRequest {
+    fn probe(
+        &self,
+        page_store: Option<&dyn PhysicalPageStore>,
+    ) -> Result<Vec<ReadableRun>, D3D12XError> {
+        match self.source_kind {
+            FlushSourceKind::Resource => Ok(probe_whole_run(self.src_addr, self.len, page_store)?
+                .into_iter()
+                .collect()),
+            FlushSourceKind::ProbedRawSpan => {
+                probe_readable_runs(self.src_addr, self.len, page_store)
+            }
+        }
+    }
 }
 
 pub(super) struct ArmedCandidateTrack {
@@ -125,44 +142,73 @@ impl<'a> SyncChunkCollector<'a> {
             base_addr,
             src_addr,
             len,
+            source_kind: cand.source_kind,
         });
         Ok(())
     }
 
     fn finish(
-        mut self,
+        self,
         page_store: Option<&dyn PhysicalPageStore>,
         workers: NonZeroUsize,
         min_parallel_pages: u64,
     ) -> Result<(Vec<BufferSyncChunk<'a>>, Vec<ArmedCandidateTrack>), D3D12XError> {
+        let mut active_runs = Vec::with_capacity(self.pending_runs.len());
+        let mut total_pages = 0u64;
+        for (slice, source) in self.pending_runs.iter().zip(&self.run_sources) {
+            if let Some(source) = *source {
+                total_pages = total_pages.saturating_add(slice.run_pages);
+                active_runs.push((
+                    PendingRunSlice {
+                        cand: slice.cand,
+                        start_page: slice.start_page,
+                        end_page: slice.end_page,
+                        upload: slice.upload,
+                        run_pages: slice.run_pages,
+                        arm_slot: slice.arm_slot,
+                    },
+                    source,
+                ));
+            }
+        }
         if !self.live_probes.is_empty() {
             let min_parallel_probes = usize::try_from(min_parallel_pages).unwrap_or(usize::MAX);
             let probed = if workers.get() <= 1 || self.live_probes.len() < min_parallel_probes {
                 self.live_probes
                     .iter()
-                    .map(|req| probe_live_uma_region(req.src_addr, req.len, page_store))
+                    .map(|req| req.probe(page_store))
                     .collect::<Result<Vec<_>, _>>()?
             } else {
                 run_indexed_parallel_with_workers(&self.live_probes, workers, |req| {
-                    probe_live_uma_region(req.src_addr, req.len, page_store)
+                    req.probe(page_store)
                 })?
             };
-            for (req, live_source) in self.live_probes.iter().zip(probed) {
-                if let Some(source) = live_source {
-                    self.run_sources[req.run_slot] = Some(ChunkSource::LiveUma {
-                        base_addr: req.base_addr,
-                        source,
-                    });
+            for (req, runs) in self.live_probes.iter().zip(probed) {
+                let base_slice = &self.pending_runs[req.run_slot];
+                for ReadableRun {
+                    source,
+                    skipped_pages,
+                    pages,
+                } in runs
+                {
+                    let start_page = base_slice.start_page + skipped_pages;
+                    let end_page = start_page + pages;
+                    total_pages = total_pages.saturating_add(pages);
+                    active_runs.push((
+                        PendingRunSlice {
+                            cand: base_slice.cand,
+                            start_page,
+                            end_page,
+                            upload: base_slice.upload,
+                            run_pages: pages,
+                            arm_slot: base_slice.arm_slot,
+                        },
+                        ChunkSource::LiveUma {
+                            base_addr: req.base_addr,
+                            source,
+                        },
+                    ));
                 }
-            }
-        }
-
-        let mut active_runs = Vec::with_capacity(self.pending_runs.len());
-        let mut total_pages = 0u64;
-        for (slice, source) in self.pending_runs.into_iter().zip(self.run_sources) {
-            if let Some(source) = source {
-                total_pages = total_pages.saturating_add(slice.run_pages);
-                active_runs.push((slice, source));
             }
         }
         if total_pages == 0 {

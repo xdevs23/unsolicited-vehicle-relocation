@@ -9,6 +9,7 @@ use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::global_va_table::recorded_ops_use_global_va_table;
 use crate::queue_ops_query::collect_copy_memory_unmaterialized;
+use crate::raw_uma_bindings::{BoundRawUmaSlices, raw_descriptor_offset_align};
 use crate::raw_uma_heap_buffers::{UncoveredHeapStaging, materialize_resource_heap_raw_uma_spans};
 use crate::resource_heap_sync::refresh_bound_resource_heaps;
 use crate::resource_image_upgrade::resource_needs_image_upgrade;
@@ -19,16 +20,27 @@ use crate::state::{
     RecordedDrawState, RecordedIndirectTarget, RootBindingView, RootViewSource,
 };
 
+pub(crate) struct UnmaterializedOps {
+    pub(crate) resource_handles: Vec<u64>,
+    pub(crate) uncovered_raw_slices: Vec<(u64, u64)>,
+}
+
+struct CollectedOpResources {
+    handles: Vec<u64>,
+    raw_slices: BoundRawUmaSlices,
+}
+
 fn collect_root_binding_resources(
     tables: &ObjectTables,
     bindings: RootBindingView<'_>,
     live_guest_mem: bool,
     desc_cache: &mut DescriptorTableCache,
-    out: &mut Vec<u64>,
+    out: &mut CollectedOpResources,
 ) {
+    out.raw_slices.push_root_views(bindings);
     for view in bindings.root_views {
         if let RootViewSource::Resource { handle, .. } = view.source {
-            out.push(handle);
+            out.handles.push(handle);
         }
     }
     desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| match desc {
@@ -37,8 +49,8 @@ fn collect_root_binding_resources(
         }
         | CbvSrvUavDescriptor::Image {
             resource_handle, ..
-        } => out.push(resource_handle),
-        CbvSrvUavDescriptor::RawUmaBuffer { .. } => {}
+        } => out.handles.push(resource_handle),
+        CbvSrvUavDescriptor::RawUmaBuffer { .. } => out.raw_slices.push_descriptor(desc),
     });
 }
 
@@ -101,19 +113,20 @@ fn collect_draw_state_resources(
     state: &RecordedDrawState,
     live_guest_mem: bool,
     desc_cache: &mut DescriptorTableCache,
-    handles: &mut Vec<u64>,
+    out: &mut CollectedOpResources,
 ) {
     for &res_h in state.rtv_resources.iter().flatten() {
         mark_resource_attachment_usage(tables, res_h, false);
-        handles.push(res_h);
+        out.handles.push(res_h);
     }
     if let Some(dsv_h) = state.dsv_resource {
         mark_resource_attachment_usage(tables, dsv_h, true);
-        handles.push(dsv_h);
+        out.handles.push(dsv_h);
     }
+    out.raw_slices.push_draw_streams(state);
     for vb in state.vertex_buffers.iter().flatten() {
         if let BufferSource::Resource { handle, .. } = vb.source {
-            handles.push(handle);
+            out.handles.push(handle);
         }
     }
     if let Some(BoundIndexBuffer {
@@ -121,14 +134,14 @@ fn collect_draw_state_resources(
         ..
     }) = state.index_buffer
     {
-        handles.push(handle);
+        out.handles.push(handle);
     }
     collect_root_binding_resources(
         tables,
         state.root_bindings(),
         live_guest_mem,
         desc_cache,
-        handles,
+        out,
     );
 }
 
@@ -137,15 +150,15 @@ fn collect_indirect_resources(
     indirect: &crate::state::RecordedIndirectState,
     live_guest_mem: bool,
     desc_cache: &mut DescriptorTableCache,
-    handles: &mut Vec<u64>,
+    out: &mut CollectedOpResources,
 ) {
-    handles.push(indirect.arg_buffer_resource);
+    out.handles.push(indirect.arg_buffer_resource);
     if let Some(count_res) = indirect.count_buffer_resource {
-        handles.push(count_res);
+        out.handles.push(count_res);
     }
     match &indirect.target {
         RecordedIndirectTarget::Graphics(state) => {
-            collect_draw_state_resources(tables, state, live_guest_mem, desc_cache, handles);
+            collect_draw_state_resources(tables, state, live_guest_mem, desc_cache, out);
         }
         RecordedIndirectTarget::Compute(state) => {
             collect_root_binding_resources(
@@ -153,7 +166,7 @@ fn collect_indirect_resources(
                 state.root_bindings(),
                 live_guest_mem,
                 desc_cache,
-                handles,
+                out,
             );
         }
     }
@@ -165,7 +178,7 @@ fn collect_single_op_resources(
     op: &RecordedCmdOp,
     live_guest_mem: bool,
     desc_cache: &mut DescriptorTableCache,
-    handles: &mut Vec<u64>,
+    out: &mut CollectedOpResources,
 ) {
     match op {
         RecordedCmdOp::CopyBufferRegion {
@@ -182,40 +195,40 @@ fn collect_single_op_resources(
             src_resource,
             ..
         } => {
-            handles.push(*src_resource);
-            handles.push(*dst_resource);
+            out.handles.push(*src_resource);
+            out.handles.push(*dst_resource);
         }
         RecordedCmdOp::CopyBufferToImage(copy) | RecordedCmdOp::CopyImageToBuffer(copy) => {
-            handles.push(copy.buffer_resource);
-            handles.push(copy.image_resource);
+            out.handles.push(copy.buffer_resource);
+            out.handles.push(copy.image_resource);
         }
         RecordedCmdOp::CopyImage {
             src_image,
             dst_image,
             ..
         } => {
-            handles.push(*src_image);
-            handles.push(*dst_image);
+            out.handles.push(*src_image);
+            out.handles.push(*dst_image);
         }
         RecordedCmdOp::ClearColor { resource, .. } => {
             mark_resource_attachment_usage(tables, *resource, false);
-            handles.push(*resource);
+            out.handles.push(*resource);
         }
         RecordedCmdOp::FillBuffer { resource, .. }
         | RecordedCmdOp::ResolveQueryData {
             dst_resource: resource,
             ..
         } => {
-            handles.push(*resource);
+            out.handles.push(*resource);
         }
         RecordedCmdOp::ClearDepthStencil { resource, .. } => {
             mark_resource_attachment_usage(tables, *resource, true);
-            handles.push(*resource);
+            out.handles.push(*resource);
         }
         RecordedCmdOp::Draw { state, .. }
         | RecordedCmdOp::DrawIndexed { state, .. }
         | RecordedCmdOp::DispatchMesh { state, .. } => {
-            collect_draw_state_resources(tables, state, live_guest_mem, desc_cache, handles);
+            collect_draw_state_resources(tables, state, live_guest_mem, desc_cache, out);
         }
         RecordedCmdOp::Dispatch(state) => {
             collect_root_binding_resources(
@@ -223,14 +236,20 @@ fn collect_single_op_resources(
                 state.root_bindings(),
                 live_guest_mem,
                 desc_cache,
-                handles,
+                out,
             );
         }
         RecordedCmdOp::ExecuteIndirect(indirect) => {
-            collect_indirect_resources(tables, indirect, live_guest_mem, desc_cache, handles);
+            collect_indirect_resources(tables, indirect, live_guest_mem, desc_cache, out);
         }
         RecordedCmdOp::CopyMemoryVa { dst_va, src_va, .. } => {
-            collect_copy_memory_unmaterialized(tables, dev_handle, *dst_va, *src_va, handles);
+            collect_copy_memory_unmaterialized(
+                tables,
+                dev_handle,
+                *dst_va,
+                *src_va,
+                &mut out.handles,
+            );
         }
         RecordedCmdOp::MemoryBarrier { .. } | RecordedCmdOp::WriteValue { .. } => {}
     }
@@ -242,8 +261,14 @@ pub(crate) fn collect_unmaterialized_ops_resources(
     recorded_ops: &[RecordedCmdOp],
     live_guest_mem: bool,
     page_store: Option<&dyn PhysicalPageStore>,
-) -> Result<Vec<u64>, D3D12XError> {
-    let mut handles = Vec::new();
+) -> Result<UnmaterializedOps, D3D12XError> {
+    let descriptor_align = tables
+        .gpu_device_for(dev_handle)
+        .map_or(1, |gpu| raw_descriptor_offset_align(gpu.capabilities()));
+    let mut collected = CollectedOpResources {
+        handles: Vec::new(),
+        raw_slices: BoundRawUmaSlices::new(descriptor_align),
+    };
     let mut desc_cache = DescriptorTableCache::new(tables, dev_handle);
     for op in recorded_ops {
         collect_single_op_resources(
@@ -252,9 +277,13 @@ pub(crate) fn collect_unmaterialized_ops_resources(
             op,
             live_guest_mem,
             &mut desc_cache,
-            &mut handles,
+            &mut collected,
         );
     }
+    let CollectedOpResources {
+        mut handles,
+        raw_slices,
+    } = collected;
     push_unmaterialized_global_va_buffers(tables, dev_handle, recorded_ops, &mut handles);
     push_unmaterialized_resource_heap_resources(
         tables,
@@ -274,7 +303,14 @@ pub(crate) fn collect_unmaterialized_ops_resources(
     });
     handles.sort_unstable();
     handles.dedup();
-    Ok(handles)
+    let uncovered_raw_slices = match tables.devices.get_mut(&dev_handle) {
+        Some(dev) if live_guest_mem => raw_slices.into_uncovered(&mut dev.raw_uma_heap_buffers),
+        _ => Vec::new(),
+    };
+    Ok(UnmaterializedOps {
+        resource_handles: handles,
+        uncovered_raw_slices,
+    })
 }
 
 pub(crate) fn materialize_recorded_ops_resources(
@@ -283,7 +319,10 @@ pub(crate) fn materialize_recorded_ops_resources(
     recorded_ops: Arc<[RecordedCmdOp]>,
     live_guest_mem: bool,
 ) -> Result<UncoveredHeapStaging, D3D12XError> {
-    let pending = inner.tables.collect_unmaterialized_ops(
+    let UnmaterializedOps {
+        resource_handles: pending,
+        uncovered_raw_slices,
+    } = inner.tables.collect_unmaterialized_ops(
         dev_handle,
         Arc::clone(&recorded_ops),
         live_guest_mem,
@@ -294,7 +333,12 @@ pub(crate) fn materialize_recorded_ops_resources(
         _ => materialize_resource_batch(inner, pending)?,
     }
     if live_guest_mem {
-        materialize_resource_heap_raw_uma_spans(inner, dev_handle, recorded_ops)
+        materialize_resource_heap_raw_uma_spans(
+            inner,
+            dev_handle,
+            recorded_ops,
+            uncovered_raw_slices,
+        )
     } else {
         Ok(UncoveredHeapStaging::Collect)
     }

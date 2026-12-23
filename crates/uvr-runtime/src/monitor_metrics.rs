@@ -9,6 +9,7 @@ use uvr_runtime_core::{DxMetricKind, IoMetricKind, MissingApiKind, ShaderCompile
 
 use crate::guest_clock::GuestClockTotals;
 use crate::monitor_audio::AudioTotals;
+use crate::monitor_uma::{UmaCounters, UmaTotals};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ActiveShaderCompile {
@@ -41,9 +42,10 @@ pub(crate) struct DxCounters {
     gpu_work_inflight: AtomicU64,
     deferred_draw: AtomicU64,
     trace_dropped: AtomicU64,
+    uma: UmaCounters,
 }
 
-fn add_counter(counter: &AtomicU64, delta: u64) {
+pub(crate) fn add_counter(counter: &AtomicU64, delta: u64) {
     if delta == 0 {
         return;
     }
@@ -108,6 +110,18 @@ impl DxCounters {
                 return;
             }
             DxMetricKind::DeferredDraw => &self.deferred_draw,
+            DxMetricKind::UmaSourceBytes(source) => {
+                self.uma.record_source_bytes(source, count);
+                return;
+            }
+            DxMetricKind::DirtyLogOverflow => {
+                self.uma.record_dirty_log_overflows(count);
+                return;
+            }
+            DxMetricKind::PageDirtyTrackerActive => {
+                self.uma.set_page_dirty_tracker_active(count);
+                return;
+            }
         };
         add_counter(counter, count);
     }
@@ -145,6 +159,7 @@ impl DxCounters {
             shader_compiling: self.shader_compiling.load(Ordering::Relaxed),
             gpu_work_inflight: self.gpu_work_inflight.load(Ordering::Relaxed),
             deferred_draw: self.deferred_draw.load(Ordering::Relaxed),
+            uma: self.uma.snapshot(),
         }
     }
 }
@@ -172,6 +187,8 @@ pub(crate) struct DxTotals {
     pub(crate) shader_compiling: u64,
     pub(crate) gpu_work_inflight: u64,
     pub(crate) deferred_draw: u64,
+    #[serde(flatten)]
+    pub(crate) uma: UmaTotals,
 }
 
 #[repr(align(64))]

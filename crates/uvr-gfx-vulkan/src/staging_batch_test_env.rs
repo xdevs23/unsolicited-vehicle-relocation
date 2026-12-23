@@ -56,6 +56,7 @@ pub(super) struct MockUploadEnv {
     pub(super) copy_align: u64,
     pub(super) atom_size: u64,
     pub(super) auto_grow_cap: u64,
+    pub(super) max_ring_cap: Option<u64>,
     pub(super) next_transfer_point: u64,
     pub(super) submissions: Vec<RecordedSubmission>,
 }
@@ -77,6 +78,7 @@ impl MockUploadEnv {
             copy_align: 64,
             atom_size: 64,
             auto_grow_cap,
+            max_ring_cap: None,
             next_transfer_point: 1,
             submissions: Vec::new(),
         }
@@ -160,13 +162,6 @@ impl UploadBatchOps for MockUploadEnv {
         })
     }
 
-    fn first_pending_ticket(
-        &self,
-        tickets: QueueTicketSet,
-    ) -> Result<Option<SubmissionTicket>, VulkanError> {
-        tickets.first_pending_with(|t| Ok(self.completed.contains(&t)))
-    }
-
     fn pending_tickets(&self, tickets: QueueTicketSet) -> Result<QueueTicketSet, VulkanError> {
         tickets.pending_tickets_with(|t| Ok(self.completed.contains(&t)))
     }
@@ -227,9 +222,13 @@ impl UploadBatchOps for MockUploadEnv {
     ) -> Result<(), VulkanError> {
         let cur = self.staging_capacity();
         if self.cursor.is_none() || min_needed > cur {
+            if self.max_ring_cap.is_some_and(|max| min_needed > max) {
+                return Err(oom_err(min_needed));
+            }
             let cap = desired_bytes
                 .min(self.auto_grow_cap.max(min_needed))
                 .max(min_needed);
+            let cap = self.max_ring_cap.map_or(cap, |max| cap.min(max));
             let aligned = align_up(cap, self.atom_size).unwrap_or(cap);
             self.cursor = Some(RingCursor::new(aligned));
             self.ring_bytes = vec![0u8; usize::try_from(aligned).unwrap_or(0)];

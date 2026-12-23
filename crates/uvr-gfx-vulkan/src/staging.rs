@@ -156,21 +156,16 @@ impl StagingRing {
             return Ok(());
         }
 
-        if !allow_opportunistic_grow || *growth_capped || desired_bytes <= current_cap {
-            return Ok(());
-        }
-        let is_idle = self
-            .active
-            .as_ref()
-            .is_some_and(|ring| ring.cursor.in_flight_bytes() == 0);
-        if !is_idle {
+        if *growth_capped {
             return Ok(());
         }
         let auto_cap = self.auto_grow_cap(ctx);
-        if current_cap >= auto_cap {
+        let Some(raw_target) = self.active.as_ref().and_then(|ring| {
+            ring.cursor
+                .growth_target(desired_bytes, auto_cap, allow_opportunistic_grow)
+        }) else {
             return Ok(());
-        }
-        let raw_target = desired_bytes.min(auto_cap);
+        };
         let Some(target_cap) = align_up(raw_target, self.atom_size) else {
             return Ok(());
         };

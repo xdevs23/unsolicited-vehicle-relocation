@@ -10,7 +10,7 @@ use crate::buffer_stride_table::BufferStrideTableReleaseToken;
 use crate::error::D3D12XError;
 use crate::fence_cascade::FenceAdvanceEffects;
 use crate::global_va_table::GlobalVaTableReleaseToken;
-use crate::queue_page_mappings::RemappedVaSpans;
+use crate::queue_page_mappings::{EvictedRawUmaBuffers, RemappedVaSpans};
 use crate::queue_submit_prepare::PreparedExecution;
 use crate::raw_uma_heap_buffers::UncoveredHeapStaging;
 use crate::state::RecordedCmdOp;
@@ -99,7 +99,7 @@ impl D3D12TablesHandle {
         &self,
         dev_handle: u64,
         spans: RemappedVaSpans,
-    ) -> Result<(), D3D12XError> {
+    ) -> Result<Option<EvictedRawUmaBuffers>, D3D12XError> {
         self.ask(|reply| {
             TablesMsg::Queue(Box::new(QueueTablesMsg::InvalidateRemappedUmaResources {
                 dev_handle,

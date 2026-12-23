@@ -289,6 +289,7 @@ impl XMemArena {
                 size: expected_size,
             })?;
         let step = region.step_bytes;
+        self.external_write_log.begin_batch();
         for (idx, &page) in region.pages.iter().enumerate() {
             match page {
                 PageState::Reserved => {}
@@ -306,6 +307,7 @@ impl XMemArena {
                 }
             }
         }
+        self.external_write_log.finish_batch();
         self.reserved_virtual_bytes = self
             .reserved_virtual_bytes
             .saturating_sub(region.reservation.usable_size);
@@ -367,6 +369,7 @@ impl XMemArena {
         let base = region.base();
         let usable_size = region.reservation.usable_size;
         let step = region.step_bytes;
+        self.external_write_log.begin_batch();
         for (idx, &page) in region.pages.iter().enumerate() {
             match page {
                 PageState::Reserved => {}
@@ -384,6 +387,7 @@ impl XMemArena {
                 }
             }
         }
+        self.external_write_log.finish_batch();
         self.reserved_virtual_bytes = self.reserved_virtual_bytes.saturating_add(usable_size);
         if self.regions.insert(base, region).is_some() {
             eprintln!("uvr-hle-xmem: region rollback overwrote entry at 0x{base:016x}");

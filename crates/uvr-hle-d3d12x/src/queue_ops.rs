@@ -14,7 +14,7 @@ use uvr_runtime_core::PhysicalPageStore;
 use self::indirect::{IndirectEmitOut, IndirectTranslateTarget, translate_execute_indirect};
 pub(crate) use self::pass::{ActiveRenderPass, build_rendering_pass};
 pub(crate) use self::written::{
-    TranslatedOps, WrittenResources, collect_draw_written_resources, collect_uav_image_writes,
+    TranslatedOps, WrittenResources, collect_draw_written_resources, collect_uav_writes,
 };
 use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
@@ -22,6 +22,7 @@ use crate::pso_resolve::PendingAsyncPipelines;
 use crate::queue_ops_copy::{translate_clear_or_barrier_op, translate_copy_op};
 use crate::queue_ops_draw::{DrawEmitOut, DrawTranslateCtx, emit_dispatch_ops, emit_draw_ops};
 use crate::queue_ops_query::QueryStagingView;
+use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::state::{ObjectTables, RecordedCmdOp, RecordedDrawState};
 use crate::state_services::D3D12XServices;
 use crate::uma_mirror::UmaStagingView;
@@ -92,6 +93,7 @@ pub(crate) struct TranslateOpsCtx<'a> {
     pub services: &'a D3D12XServices,
     pub page_store: Option<&'a dyn PhysicalPageStore>,
     pub uma_staging: Option<UmaStagingView<'a>>,
+    pub pooled_raw_uma: &'a PooledRawUmaBindings,
     pub query_staging: Option<QueryStagingView<'a>>,
     pub global_va_table: Option<(BufferHandle, u64)>,
     pub live_guest_mem: bool,
@@ -104,6 +106,7 @@ impl<'a> TranslateOpsCtx<'a> {
             tables,
             dev_handle: self.dev_handle,
             uma_staging: self.uma_staging,
+            pooled_raw_uma: self.pooled_raw_uma,
             global_va_table: self.global_va_table,
             live_guest_mem: self.live_guest_mem,
         }
@@ -148,6 +151,7 @@ pub(crate) fn translate_recorded_ops(
                     tables,
                     tctx.dev_handle,
                     desc_cache,
+                    tctx.pooled_raw_uma,
                     state,
                     tctx.live_guest_mem,
                     &mut written,
@@ -172,6 +176,7 @@ pub(crate) fn translate_recorded_ops(
                     dev_handle: tctx.dev_handle,
                     op_index,
                     uma_staging: tctx.uma_staging,
+                    pooled_raw_uma: tctx.pooled_raw_uma,
                     global_va_table: tctx.global_va_table,
                     live_guest_mem: tctx.live_guest_mem,
                     pending_async: tctx.pending_async,
@@ -191,10 +196,11 @@ pub(crate) fn translate_recorded_ops(
                     stride_batch,
                     &mut gpu_ops,
                 ) {
-                    collect_uav_image_writes(
+                    collect_uav_writes(
                         tables,
                         tctx.dev_handle,
                         desc_cache,
+                        tctx.pooled_raw_uma,
                         state.root_bindings(),
                         tctx.live_guest_mem,
                         &mut written,

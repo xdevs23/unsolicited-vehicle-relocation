@@ -24,8 +24,8 @@ use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::fast_views::FastTableViews;
 use crate::queue_flush::snapshot_source_flushes;
 use crate::raw_uma_heap_buffers::{
-    RawUmaHeapBufferPool, RawUmaHeapSpan, commit_raw_uma_heap_spans_on_tables,
-    plan_raw_uma_heap_spans,
+    RawUmaHeapBufferPool, RawUmaHeapSpan, RawUmaHeapSpanCommit,
+    commit_raw_uma_heap_spans_on_tables, plan_raw_uma_heap_spans,
 };
 use crate::state::{
     BundleRootConstantOverlay, DescriptorHeapState, DeviceState, ObjectMeta, ObjectTables,
@@ -148,26 +148,35 @@ fn pool_resolve_and_overlaps_boundary_checks() {
         buffer,
     };
 
-    assert!(pool.try_insert(span(0x10_000, 0x4000, b1)));
-    assert!(pool.try_insert(span(0x20_000, 0x2000, b2)));
-    assert!(!pool.try_insert(span(0x11_000, 0x2000, b3)));
-    assert!(pool.try_insert(RawUmaHeapSpan {
-        base_va: 0x13_000,
-        byte_size: 0x2000,
-        buffer: b3,
-    }));
+    assert!(pool.try_insert_with_kind(span(0x10_000, 0x4000, b1), true));
+    assert!(pool.try_insert_with_kind(span(0x20_000, 0x2000, b2), true));
+    assert!(!pool.try_insert_with_kind(span(0x11_000, 0x2000, b3), true));
+    assert!(pool.try_insert_with_kind(
+        RawUmaHeapSpan {
+            base_va: 0x13_000,
+            byte_size: 0x2000,
+            buffer: b3,
+        },
+        true,
+    ));
     assert_eq!(pool.resolve(0x13_500, 0x1000), Some((b3, 0x500)));
     assert_eq!(pool.resolve(0x13_FFF, 2), Some((b3, 0xFFF)));
-    assert!(!pool.try_insert(RawUmaHeapSpan {
-        base_va: 0x10_100,
-        byte_size: 0x1000,
-        buffer: b3,
-    }));
-    assert!(!pool.try_insert(RawUmaHeapSpan {
-        base_va: 0,
-        byte_size: 0x1000,
-        buffer: b3,
-    }));
+    assert!(!pool.try_insert_with_kind(
+        RawUmaHeapSpan {
+            base_va: 0x10_100,
+            byte_size: 0x1000,
+            buffer: b3,
+        },
+        true,
+    ));
+    assert!(!pool.try_insert_with_kind(
+        RawUmaHeapSpan {
+            base_va: 0,
+            byte_size: 0x1000,
+            buffer: b3,
+        },
+        true,
+    ));
 
     assert_eq!(pool.resolve(0x10_000, 0x4000), Some((b1, 0)));
     assert_eq!(pool.resolve(0x10_123, 0x200), Some((b1, 0x123)));
@@ -198,18 +207,24 @@ fn plan_raw_uma_heap_spans_covers_slices_overlapping_overflow_straddlers() {
     );
 
     let mut pool = RawUmaHeapBufferPool::default();
-    assert!(pool.try_insert(RawUmaHeapSpan {
-        base_va: 0x1_b000,
-        byte_size: 0x1000,
-        buffer: buffer_handle(1),
-    }));
+    assert!(pool.try_insert_with_kind(
+        RawUmaHeapSpan {
+            base_va: 0x1_b000,
+            byte_size: 0x1000,
+            buffer: buffer_handle(1),
+        },
+        true,
+    ));
     for (idx, &(base_va, byte_size)) in planned.iter().enumerate() {
         let id = u64::try_from(idx + 2).unwrap_or(2);
-        assert!(pool.try_insert(RawUmaHeapSpan {
-            base_va,
-            byte_size,
-            buffer: buffer_handle(id),
-        }));
+        assert!(pool.try_insert_with_kind(
+            RawUmaHeapSpan {
+                base_va,
+                byte_size,
+                buffer: buffer_handle(id),
+            },
+            true,
+        ));
     }
     for (s, e) in readable {
         assert!(pool.resolve(s, e - s).is_some());
@@ -240,18 +255,31 @@ fn dirty_page_sync_commits_digests_and_uploads_only_modified_page() {
     let redundant = commit_raw_uma_heap_spans_on_tables(
         &mut tables,
         dev_handle,
-        vec![RawUmaHeapSpan {
-            base_va,
-            byte_size: span_size,
-            buffer: span_buf,
-        }],
+        RawUmaHeapSpanCommit {
+            spans: vec![(
+                RawUmaHeapSpan {
+                    base_va,
+                    byte_size: span_size,
+                    buffer: span_buf,
+                },
+                true,
+            )],
+            evict_bound_cap: None,
+        },
     );
     assert_eq!(redundant, Vec::new());
 
     let ops = [make_dispatch_op(digest, variant, heap_handle)];
     let mut desc_cache = DescriptorTableCache::new(&tables, dev_handle);
-    let snap1 = snapshot_source_flushes(&tables, dev_handle, &ops, true, &mut desc_cache)
-        .unwrap_or_else(|err| panic!("first snapshot_source_flushes failed: {err:?}"));
+    let snap1 = snapshot_source_flushes(
+        &tables,
+        dev_handle,
+        &ops,
+        true,
+        &crate::raw_uma_bindings::PooledRawUmaBindings::default(),
+        &mut desc_cache,
+    )
+    .unwrap_or_else(|err| panic!("first snapshot_source_flushes failed: {err:?}"));
     let resolved1 = resolve_source_flushes(&snap1, None)
         .unwrap_or_else(|err| panic!("first resolve_source_flushes failed: {err:?}"));
     assert_eq!(resolved1.flushes.len(), 1);
@@ -263,8 +291,15 @@ fn dirty_page_sync_commits_digests_and_uploads_only_modified_page() {
     );
     commit_uma_buffer_digests(&mut tables, dev_handle, &resolved1.digest_commits);
 
-    let snap2 = snapshot_source_flushes(&tables, dev_handle, &ops, true, &mut desc_cache)
-        .unwrap_or_else(|err| panic!("second snapshot_source_flushes failed: {err:?}"));
+    let snap2 = snapshot_source_flushes(
+        &tables,
+        dev_handle,
+        &ops,
+        true,
+        &crate::raw_uma_bindings::PooledRawUmaBindings::default(),
+        &mut desc_cache,
+    )
+    .unwrap_or_else(|err| panic!("second snapshot_source_flushes failed: {err:?}"));
     let resolved2 = resolve_source_flushes(&snap2, None)
         .unwrap_or_else(|err| panic!("second resolve_source_flushes failed: {err:?}"));
     assert!(resolved2.flushes.is_empty());
@@ -274,8 +309,15 @@ fn dirty_page_sync_commits_digests_and_uploads_only_modified_page() {
     assert!(guest_mem.write_at(base_off + mod_rel + 17, &[0xFEu8]));
     let expected_page_idx = 2u64;
 
-    let snap3 = snapshot_source_flushes(&tables, dev_handle, &ops, true, &mut desc_cache)
-        .unwrap_or_else(|err| panic!("third snapshot_source_flushes failed: {err:?}"));
+    let snap3 = snapshot_source_flushes(
+        &tables,
+        dev_handle,
+        &ops,
+        true,
+        &crate::raw_uma_bindings::PooledRawUmaBindings::default(),
+        &mut desc_cache,
+    )
+    .unwrap_or_else(|err| panic!("third snapshot_source_flushes failed: {err:?}"));
     let resolved3 = resolve_source_flushes(&snap3, None)
         .unwrap_or_else(|err| panic!("third resolve_source_flushes failed: {err:?}"));
     assert_eq!(resolved3.flushes.len(), 1);
@@ -351,21 +393,30 @@ fn plan_raw_uma_heap_spans_eliminates_duplicate_overlapping_spans_and_extra_span
     assert_eq!(planned, vec![(0x13_000, 0x11_000), (0x30_000, 0x4000)]);
 
     let mut pool = RawUmaHeapBufferPool::default();
-    assert!(pool.try_insert(RawUmaHeapSpan {
-        base_va: 0x10_000,
-        byte_size: 0x4000,
-        buffer: buffer_handle(1),
-    }));
-    assert!(pool.try_insert(RawUmaHeapSpan {
-        base_va: 0x13_000,
-        byte_size: 0x11_000,
-        buffer: buffer_handle(2),
-    }));
-    assert!(!pool.try_insert(RawUmaHeapSpan {
-        base_va: 0x15_000,
-        byte_size: 0x3000,
-        buffer: buffer_handle(3),
-    }));
+    assert!(pool.try_insert_with_kind(
+        RawUmaHeapSpan {
+            base_va: 0x10_000,
+            byte_size: 0x4000,
+            buffer: buffer_handle(1),
+        },
+        true,
+    ));
+    assert!(pool.try_insert_with_kind(
+        RawUmaHeapSpan {
+            base_va: 0x13_000,
+            byte_size: 0x11_000,
+            buffer: buffer_handle(2),
+        },
+        true,
+    ));
+    assert!(!pool.try_insert_with_kind(
+        RawUmaHeapSpan {
+            base_va: 0x15_000,
+            byte_size: 0x3000,
+            buffer: buffer_handle(3),
+        },
+        true,
+    ));
 }
 
 #[test]

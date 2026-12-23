@@ -21,10 +21,11 @@ use crate::fence_cascade::FenceAdvanceEffects;
 use crate::global_va_table::{GlobalVaTableReleaseToken, GlobalVaTableReservation};
 use crate::pso_resolve::{PendingAsyncPipelines, ResolvedPipelineEntry, SubmittedPipelineJob};
 use crate::queue_flush::{BufferSyncCommits, ResolvedSourceFlushes, SourceFlushSnapshot};
-use crate::queue_page_mappings::RemappedVaSpans;
+use crate::queue_page_mappings::{EvictedRawUmaBuffers, RemappedVaSpans};
 use crate::queue_present::PresentJob;
 use crate::queue_submit_prepare::PreparedExecution;
-use crate::raw_uma_heap_buffers::{RawUmaHeapSpan, RawUmaHeapSpanPrep, UncoveredHeapStaging};
+use crate::raw_uma_bindings::PooledRawUmaBindings;
+use crate::raw_uma_heap_buffers::{RawUmaHeapSpanCommit, RawUmaHeapSpanPrep, UncoveredHeapStaging};
 use crate::release::ReleaseOutcome;
 use crate::resource_image::{BackingCreateOutcome, ImageCommitOutcome, MaterializeStep};
 use crate::resource_image_upgrade::ImageUpgradeCommit;
@@ -33,6 +34,7 @@ use crate::resource_materialize_batch::{
     BufferBatchCommitEntry, BufferBatchCommitOutcome, ImageBatchCommitEntry,
     ImageBatchCommitOutcome,
 };
+use crate::resource_materialize_ops::UnmaterializedOps;
 use crate::state::{
     BlobState, DeserializerState, DeviceState, RecordedCmdOp, RecordedTouch,
     VersionedDeserializerState,
@@ -175,7 +177,7 @@ pub(crate) enum MaterializeTablesMsg {
         dev_handle: u64,
         recorded_ops: Arc<[RecordedCmdOp]>,
         live_guest_mem: bool,
-        reply: ReplySender<Result<Vec<u64>, D3D12XError>>,
+        reply: ReplySender<Result<UnmaterializedOps, D3D12XError>>,
     },
     Prepare {
         resource_handle: u64,
@@ -213,11 +215,12 @@ pub(crate) enum MaterializeTablesMsg {
     PrepareRawUmaHeapSpans {
         dev_handle: u64,
         recorded_ops: Arc<[RecordedCmdOp]>,
+        bound_slices: Vec<(u64, u64)>,
         reply: ReplySender<Option<RawUmaHeapSpanPrep>>,
     },
     CommitRawUmaHeapSpans {
         dev_handle: u64,
-        spans: Vec<RawUmaHeapSpan>,
+        commit: RawUmaHeapSpanCommit,
         reply: ReplySender<Vec<BufferHandle>>,
     },
 }
@@ -242,6 +245,7 @@ pub(crate) struct SubmitSnapshotOutput {
     pub(crate) desc_cache: DescriptorTableCache,
     pub(crate) uma_snapshot: Option<UmaStagingSnapshot>,
     pub(crate) flush_snapshot: SourceFlushSnapshot,
+    pub(crate) pooled_raw_uma: PooledRawUmaBindings,
 }
 
 pub(crate) struct SubmitTranslateInput {
@@ -252,6 +256,7 @@ pub(crate) struct SubmitTranslateInput {
     pub(crate) live_guest_mem: bool,
     pub(crate) pending_async: PendingAsyncPipelines,
     pub(crate) desc_cache: DescriptorTableCache,
+    pub(crate) pooled_raw_uma: PooledRawUmaBindings,
     pub(crate) uma_prep: Option<UmaStagingPrep>,
     pub(crate) new_uma_staging: Option<(BufferHandle, u64)>,
     pub(crate) resolved_flushes: ResolvedSourceFlushes,
@@ -303,7 +308,7 @@ pub(crate) enum QueueTablesMsg {
     InvalidateRemappedUmaResources {
         dev_handle: u64,
         spans: RemappedVaSpans,
-        reply: ReplySender<()>,
+        reply: ReplySender<Option<EvictedRawUmaBuffers>>,
     },
     PreparePresent {
         handle: u64,

@@ -120,6 +120,7 @@ fn snapshot_buffer_from_tables(
         .and_then(|d| d.buffer_sync.get(&buf));
     SourceFlushSnapshot {
         candidates: vec![BufferFlushCandidate {
+            source_kind: crate::buffer_page_sync::FlushSourceKind::Resource,
             gpu_device: Arc::clone(gpu_dev),
             gpu_buffer: buf,
             byte_size: total_bytes,
@@ -201,7 +202,7 @@ fn concurrent_submit_armed_and_digest_commit_cannot_suppress_remapped_tile() {
     pages.write_page(1, &p1_post);
     let remap_va = pages.addr() + page_u64;
     tracker.record_and_rearm_remapped_va_ranges(&[(remap_va, remap_va + page_u64)]);
-    invalidate_remapped_uma_resources_on_tables(
+    let evicted = invalidate_remapped_uma_resources_on_tables(
         &mut tables,
         dev_handle,
         &RemappedVaSpans {
@@ -209,6 +210,7 @@ fn concurrent_submit_armed_and_digest_commit_cannot_suppress_remapped_tile() {
             unmapped: Vec::new(),
         },
     );
+    assert!(evicted.is_none());
 
     commit_uma_buffer_sync(
         &mut tables,

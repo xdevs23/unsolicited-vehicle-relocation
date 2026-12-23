@@ -2,6 +2,8 @@
 
 #[path = "tests_page_mapping_invalidation_granular.rs"]
 mod granular_tests;
+#[path = "tests_page_mapping_image_remap.rs"]
+mod image_remap_tests;
 
 use std::sync::Arc;
 
@@ -16,12 +18,12 @@ use crate::D3D12XModule;
 use crate::abi::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12ResourceDesc, D3D12VertexBufferView, DxgiSampleDesc,
 };
-use crate::buffer_page_sync::BUFFER_SYNC_PAGE_SIZE;
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::queue_page_mappings::{D3D12PageMappingBatchRaw, D3D12PageMappingRangeRaw};
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
 use crate::tests_page_mappings::MockPageStore;
+use crate::tests_raw_uma_bound_fixture::PageAlignedGuestBuffer;
 use crate::tests_resource_heap_sync::{
     HEAP_MARKER, bind_heap_on_cmd, create_comp_pso, create_live_resource_heap,
     create_queue_alloc_cmd, setup_module, submit_list_live, write_cbv_live,
@@ -86,19 +88,6 @@ fn create_placed_buffer(
             ptr_u64(&raw mut out),
         ],
     )
-}
-
-fn new_page_aligned_guest_buf(pages: usize) -> (GuestBuffer, u64, usize) {
-    let page_bytes = usize::try_from(BUFFER_SYNC_PAGE_SIZE).unwrap_or(4096);
-    let buf = GuestBuffer::new_zeroed((pages + 1) * page_bytes)
-        .unwrap_or_else(|err| panic!("guest buffer alloc failed: {err}"));
-    let aligned_va = buf
-        .addr()
-        .checked_next_multiple_of(BUFFER_SYNC_PAGE_SIZE)
-        .unwrap_or_else(|| panic!("aligned va overflow"));
-    let aligned_off = usize::try_from(aligned_va - buf.addr())
-        .unwrap_or_else(|err| panic!("aligned offset overflow: {err}"));
-    (buf, aligned_va, aligned_off)
 }
 
 #[test]
@@ -192,6 +181,7 @@ fn copy_page_mappings_error_still_invalidates_overlapping_buffer_and_image_sync(
     assert_eq!(err_out.return_value, HRESULT_E_INVALIDARG);
 
     store.set_virtual_range(buf_va, bytes_v2.clone());
+    assert!(tex_region.write_at(tex_off, &[0x56; 64]));
     assert!(draw_once());
     let snap = hx.mock.snapshot();
     assert!(
@@ -295,7 +285,10 @@ fn copy_page_mappings_invalidates_raw_uma_heap_buffer_digests_on_remap() {
         .unwrap_or_else(|err| panic!("heap buffer alloc failed: {err}"));
     let (res_heap, heap_cpu, _) = create_live_resource_heap(&module, dev, 8, &heap_mem);
 
-    let (raw_mem, raw_va, raw_off) = new_page_aligned_guest_buf(2);
+    let raw_mem = PageAlignedGuestBuffer::new(32);
+    let raw_va = raw_mem.va().next_multiple_of(0x1_0000);
+    let raw_off = usize::try_from(raw_va - raw_mem.va())
+        .unwrap_or_else(|err| panic!("tile offset overflow: {err}"));
     assert!(raw_mem.write_at(raw_off, &[0x5Au8; 2 * 4096]));
     write_cbv_live(&module, dev, raw_va, 4096, heap_cpu);
     write_cbv_live(&module, dev, raw_va + 4096, 4096, heap_cpu + 32);
@@ -314,7 +307,7 @@ fn copy_page_mappings_invalidates_raw_uma_heap_buffer_digests_on_remap() {
     submit_list_live(&module, queue, cmd);
     assert_eq!(mock.snapshot().uploads.len(), uploads_after_first);
 
-    invoke_single_page_remap(&module, queue, raw_va & !0xFFFFu64);
+    invoke_single_page_remap(&module, queue, raw_va);
 
     mock.set_completed_point(2);
     submit_list_live(&module, queue, cmd);

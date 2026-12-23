@@ -131,6 +131,7 @@ fn make_live_snapshot(
     let end_page = byte_size.div_ceil(BUFFER_SYNC_PAGE_SIZE);
     SourceFlushSnapshot {
         candidates: vec![BufferFlushCandidate {
+            source_kind: crate::buffer_page_sync::FlushSourceKind::Resource,
             gpu_device: Arc::clone(gpu_device),
             gpu_buffer,
             byte_size,
@@ -314,6 +315,7 @@ fn pre_read_run_with_nonzero_start_page_split_across_chunks_preserves_offsets_an
 
     let make_pre_snap = |prev_digests| SourceFlushSnapshot {
         candidates: vec![BufferFlushCandidate {
+            source_kind: crate::buffer_page_sync::FlushSourceKind::Resource,
             gpu_device: Arc::clone(&gpu_device),
             gpu_buffer,
             byte_size,
@@ -462,6 +464,7 @@ fn record_gpu_written_buffer_pages_preserves_dirty_gen_and_armed_runs() {
     let mut dev = DeviceState::new(None, None);
     dev.buffer_refcounts.extend([(gpu_buffer, 1)]);
     let sync = dev.buffer_sync.entry(gpu_buffer).or_default();
+    Arc::make_mut(&mut sync.page_digests).extend([(1, [0x11; 32]), (2, [0x22; 32])]);
     Arc::make_mut(&mut sync.armed_runs).push(crate::buffer_dirty_track::ArmedPageSpan {
         start_page: 0,
         end_page: 4,
@@ -486,7 +489,11 @@ fn record_gpu_written_buffer_pages_preserves_dirty_gen_and_armed_runs() {
         .unwrap_or_else(|| panic!("missing sync"));
     assert_eq!((sync.dirty_generation, sync.armed_runs.len()), (0, 1));
     assert_eq!(
-        (sync.page_digests.get(&1), sync.page_digests.get(&3)),
-        (None, Some(&[0xBB; 32]))
+        (
+            sync.page_digests.get(&1),
+            sync.page_digests.get(&2),
+            sync.page_digests.get(&3),
+        ),
+        (None, Some(&[0x22; 32]), Some(&[0xBB; 32]))
     );
 }

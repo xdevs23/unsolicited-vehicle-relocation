@@ -9,24 +9,31 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use uvr_gfx_core::{BufferHandle, GraphicsDevice};
-use uvr_runtime_core::PhysicalPageStore;
+use uvr_runtime_core::{PhysicalPageStore, UmaUploadSource};
 
 use self::collect::{ArmedCandidateTrack, CollectedSyncWork, collect_sync_chunks};
 use self::resolve::{ResolvedChunk, adjacent_flush_bytes, resolve_chunk};
 use crate::buffer_dirty_track::{
     ArmedPageSpan, BufferArmedCommit, BufferSyncCommits, UmaDirtyTracker, is_page_remapped_since,
-    update_armed_spans, update_remapped_spans,
+    overlaps_sorted, update_armed_spans, update_remapped_spans,
 };
 use crate::error::D3D12XError;
 use crate::parallel_work::{run_indexed_parallel, worker_count};
-use crate::state::ObjectTables;
+use crate::state::{BufferSyncState, ObjectTables, evict_map_key};
 use crate::uma_read::LiveUmaSource;
+use crate::uma_upload_metrics::FlushAttribution;
 
 pub(crate) const BUFFER_SYNC_PAGE_LEN: usize = 4096;
 pub(crate) const BUFFER_SYNC_PAGE_SIZE: u64 = BUFFER_SYNC_PAGE_LEN as u64;
 const SMALL_SYNC_INLINE_PAGE_THRESHOLD: u64 = 64;
 
-pub type PersistentFlushJob = (Arc<dyn GraphicsDevice>, BufferHandle, u64, Vec<u8>);
+pub type PersistentFlushJob = (
+    Arc<dyn GraphicsDevice>,
+    BufferHandle,
+    u64,
+    Vec<u8>,
+    FlushAttribution,
+);
 
 #[derive(Clone, Copy)]
 pub(crate) struct BufferPageDigestCommit {
@@ -49,10 +56,26 @@ pub(crate) struct BufferPageRun {
     pub data: BufferRunData,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlushSourceKind {
+    Resource,
+    ProbedRawSpan,
+}
+
+impl FlushSourceKind {
+    pub(crate) const fn upload_source(self) -> UmaUploadSource {
+        match self {
+            Self::Resource => UmaUploadSource::Buffers,
+            Self::ProbedRawSpan => UmaUploadSource::HeapSpans,
+        }
+    }
+}
+
 pub(crate) struct BufferFlushCandidate {
     pub gpu_device: Arc<dyn GraphicsDevice>,
     pub gpu_buffer: BufferHandle,
     pub byte_size: u64,
+    pub source_kind: FlushSourceKind,
     pub dirty_generation: u64,
     pub remap_seq: u64,
     pub prev_digests: Option<Arc<HashMap<u64, [u8; 32]>>>,
@@ -144,12 +167,12 @@ pub(crate) fn subtract_page_ranges(
 }
 
 fn merge_flush_job(flushes: &mut Vec<PersistentFlushJob>, job: PersistentFlushJob) {
-    let (gpu_device, gpu_buffer, offset, mut data) = job;
+    let (gpu_device, gpu_buffer, offset, mut data, attribution) = job;
     if let Some(last_bytes) = adjacent_flush_bytes(flushes, gpu_buffer, offset) {
         last_bytes.append(&mut data);
         return;
     }
-    flushes.push((gpu_device, gpu_buffer, offset, data));
+    flushes.push((gpu_device, gpu_buffer, offset, data, attribution));
 }
 
 fn finalize_armed_commits(tracks: Vec<ArmedCandidateTrack>) -> Vec<BufferArmedCommit> {
@@ -298,6 +321,50 @@ pub(crate) fn commit_uma_buffer_sync(
     }
 }
 
+fn page_is_armed(armed: &[ArmedPageSpan], page_idx: u64) -> bool {
+    let idx = armed.partition_point(|span| span.end_page <= page_idx);
+    armed
+        .get(idx)
+        .is_some_and(|span| span.start_page <= page_idx)
+}
+
+fn evict_armed_gpu_written_digests(sync: &mut BufferSyncState, page_ranges: &[(u64, u64)]) {
+    if sync.page_digests.is_empty() || sync.armed_runs.is_empty() {
+        return;
+    }
+    let armed = sync.armed_runs.as_slice();
+    let digest_len = u64::try_from(sync.page_digests.len()).unwrap_or(u64::MAX);
+    let total_pages: u64 = page_ranges
+        .iter()
+        .fold(0u64, |acc, &(s, e)| acc.saturating_add(e.saturating_sub(s)));
+    if total_pages <= digest_len {
+        let has_any = page_ranges.iter().any(|&(s, e)| {
+            (s..e).any(|page| page_is_armed(armed, page) && sync.page_digests.contains_key(&page))
+        });
+        if has_any {
+            let digests = Arc::make_mut(&mut sync.page_digests);
+            for &(s, e) in page_ranges {
+                for page in s..e {
+                    if page_is_armed(armed, page) {
+                        evict_map_key(digests, &page);
+                    }
+                }
+            }
+        }
+    } else {
+        let has_any = sync.page_digests.keys().any(|&page| {
+            page_is_armed(armed, page) && overlaps_sorted(page_ranges, page, page.saturating_add(1))
+        });
+        if has_any {
+            let digests = Arc::make_mut(&mut sync.page_digests);
+            digests.retain(|&page, _| {
+                !(page_is_armed(armed, page)
+                    && overlaps_sorted(page_ranges, page, page.saturating_add(1)))
+            });
+        }
+    }
+}
+
 pub(crate) fn record_gpu_written_buffer_pages(
     tables: &mut ObjectTables,
     dev_handle: u64,
@@ -311,6 +378,7 @@ pub(crate) fn record_gpu_written_buffer_pages(
         return;
     };
     let sync = dev.buffer_sync.entry(buf).or_default();
+    evict_armed_gpu_written_digests(sync, page_ranges);
     if let Some(next_seq) = sync.remap_seq.checked_add(1) {
         sync.remap_seq = next_seq;
         update_remapped_spans(&mut sync.remapped_runs, page_ranges, next_seq);

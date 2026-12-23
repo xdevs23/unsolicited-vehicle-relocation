@@ -4,7 +4,7 @@ use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{DescriptorResourceRef, RecordedGpuOp};
 use uvr_runtime_core::ComDispatcher;
 
-use super::tests::{aligned_base_and_pad, expect_usize, make_patterned_guest_buffer, read_backing};
+use super::tests::{aligned_base_and_pad, make_patterned_guest_buffer, read_backing};
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12ConstantBufferViewDesc, D3D12DescriptorHeapDesc, D3D12IndexBufferView,
@@ -12,6 +12,7 @@ use crate::abi::{
 };
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
+use crate::tests_raw_uma_bound_fixture::uploaded_bytes_at;
 use crate::tests_srv_views::{DrawHarness, ok_live};
 
 #[test]
@@ -54,24 +55,23 @@ fn execute_command_lists_coalesces_overlapping_raw_uma_vertex_buffers() {
 
     let snap = h.mock.snapshot();
     assert_eq!(snap.uploads.len(), 1);
-    let (staging_buf, upload_off, ref uploaded) = snap.uploads[0];
-    assert_eq!(upload_off, 0);
-    assert_eq!(uploaded.len(), 2_560);
-    assert_eq!(
-        uploaded.as_slice(),
-        read_backing(&backing, head_pad, 2_560).as_slice()
-    );
+    let (span_buf, _, _) = snap.uploads[0];
 
     let mut bound_offsets = Vec::new();
     for op in &snap.submitted_ops {
         if let RecordedGpuOp::BindVertexBuffers { buffers, .. } = op {
             for b in buffers {
-                assert_eq!(b.buffer, staging_buf);
+                assert_eq!(b.buffer, span_buf);
                 bound_offsets.push(b.offset);
             }
         }
     }
-    assert_eq!(bound_offsets, vec![0, 256, 512]);
+    let first = bound_offsets[0];
+    assert_eq!(bound_offsets, vec![first, first + 256, first + 512]);
+    assert_eq!(
+        uploaded_bytes_at(&snap, span_buf, first, 2_560),
+        read_backing(&backing, head_pad, 2_560)
+    );
     h.release();
 }
 
@@ -116,7 +116,7 @@ fn create_cbv_heap_and_view(
 }
 
 #[test]
-fn execute_command_lists_coalesces_unaligned_vb_ib_and_aligns_shared_cbv() {
+fn execute_command_lists_binds_vb_ib_from_one_span_and_stages_misaligned_cbv() {
     let h = DrawHarness::new(b"uma_unaligned_vb_cbv_vs");
     let backing = make_patterned_guest_buffer(16_384, 0xA7);
     let (aligned_base, head_pad) = aligned_base_and_pad(&backing, 256);
@@ -163,23 +163,26 @@ fn execute_command_lists_coalesces_unaligned_vb_ib_and_aligns_shared_cbv() {
     ok_live(&h.module, h.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
     let snap = h.mock.snapshot();
-    assert_eq!(snap.uploads.len(), 1);
-    let (_, _, ref uploaded) = snap.uploads[0];
-    assert!(uploaded.len() <= 512 + 4_000 + 16);
+    assert_eq!(snap.uploads.len(), 2);
 
+    let mut vb_buffers = Vec::new();
     let mut vb_offsets = Vec::new();
     let mut ib_offset = None;
-    let mut cbv_offset = None;
+    let mut cbv_bind = None;
     for op in &snap.submitted_ops {
         match op {
             RecordedGpuOp::BindVertexBuffers { buffers, .. } => {
+                vb_buffers.extend(buffers.iter().map(|b| b.buffer));
                 vb_offsets.extend(buffers.iter().map(|b| b.offset));
             }
-            RecordedGpuOp::BindIndexBuffer(bind) => ib_offset = Some(bind.offset),
+            RecordedGpuOp::BindIndexBuffer(bind) => {
+                vb_buffers.push(bind.buffer);
+                ib_offset = Some(bind.offset);
+            }
             RecordedGpuOp::BindDescriptors(desc) => {
                 for w in &desc.writes {
-                    if let DescriptorResourceRef::Buffer { offset, .. } = w.resource {
-                        cbv_offset = Some(offset);
+                    if let DescriptorResourceRef::Buffer { buffer, offset, .. } = w.resource {
+                        cbv_bind = Some((buffer, offset));
                     }
                 }
             }
@@ -187,20 +190,27 @@ fn execute_command_lists_coalesces_unaligned_vb_ib_and_aligns_shared_cbv() {
         }
     }
     assert_eq!(vb_offsets.len(), 3);
-    let Some(cbv_off) = cbv_offset else {
+    let Some((cbv_buf, cbv_off)) = cbv_bind else {
         panic!("missing CBV bind");
     };
     let Some(ib_off) = ib_offset else {
         panic!("missing IB bind");
     };
     assert_eq!(cbv_off % 256, 0);
-    assert_eq!(vb_offsets[0], cbv_off);
+    let span_buf = vb_buffers[0];
+    assert!(vb_buffers.iter().all(|&buf| buf == span_buf));
+    assert_ne!(cbv_buf, span_buf);
+    assert_eq!(
+        uploaded_bytes_at(&snap, cbv_buf, cbv_off, 512),
+        read_backing(&backing, head_pad + 80, 512)
+    );
     assert_eq!(vb_offsets[1] % 16, 0);
+    assert_eq!(vb_offsets[1] - vb_offsets[0], 96);
     assert_eq!(vb_offsets[2] - vb_offsets[1], 96);
     assert_eq!(ib_off - vb_offsets[2], 96);
     assert_eq!(
-        &uploaded[expect_usize(vb_offsets[1])..expect_usize(vb_offsets[1]) + 4_000],
-        read_backing(&backing, head_pad + 176, 4_000).as_slice()
+        uploaded_bytes_at(&snap, span_buf, vb_offsets[1], 4_000),
+        read_backing(&backing, head_pad + 176, 4_000)
     );
     h.module.release_com(heap.iface_id, heap.handle);
     h.release();

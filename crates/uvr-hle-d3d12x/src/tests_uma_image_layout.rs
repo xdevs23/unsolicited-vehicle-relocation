@@ -160,6 +160,7 @@ fn build_mixed_candidates(
             from_resource_heap_only: false,
             dirty_generation: 1,
             last_digest: None,
+            last_subresource_digests: None,
             source: ImageSourceInput::PreRead(linear_src.to_vec()),
         },
         UmaImageCandidate {
@@ -173,6 +174,7 @@ fn build_mixed_candidates(
             from_resource_heap_only: true,
             dirty_generation: 2,
             last_digest: Some(unchanged_digest),
+            last_subresource_digests: None,
             source: ImageSourceInput::PreRead(unchanged_src.to_vec()),
         },
         UmaImageCandidate {
@@ -186,6 +188,7 @@ fn build_mixed_candidates(
             from_resource_heap_only: false,
             dirty_generation: 3,
             last_digest: None,
+            last_subresource_digests: None,
             source: ImageSourceInput::PreRead(tight_linear_src.to_vec()),
         },
         UmaImageCandidate {
@@ -199,6 +202,7 @@ fn build_mixed_candidates(
             from_resource_heap_only: false,
             dirty_generation: 4,
             last_digest: None,
+            last_subresource_digests: None,
             source: ImageSourceInput::LiveUma,
         },
         UmaImageCandidate {
@@ -212,6 +216,7 @@ fn build_mixed_candidates(
             from_resource_heap_only: true,
             dirty_generation: 5,
             last_digest: None,
+            last_subresource_digests: None,
             source: ImageSourceInput::LiveUma,
         },
     ]

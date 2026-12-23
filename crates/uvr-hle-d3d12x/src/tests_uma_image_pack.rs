@@ -225,6 +225,7 @@ fn pack_tiled_balanced_array_parallelizes_across_subresources() {
         from_resource_heap_only: false,
         dirty_generation: 7,
         last_digest: None,
+        last_subresource_digests: None,
         source: ImageSourceInput::PreRead(src.clone()),
     };
 
@@ -263,6 +264,7 @@ fn pack_tiled_large_mip0_passes_inner_workers_to_band_detiler() {
         from_resource_heap_only: false,
         dirty_generation: 11,
         last_digest: None,
+        last_subresource_digests: None,
         source: ImageSourceInput::PreRead(src.clone()),
     };
 
@@ -310,6 +312,7 @@ fn pack_tiled_skips_failing_subresource_without_corrupting_other_candidates() {
                 from_resource_heap_only: false,
                 dirty_generation: 3,
                 last_digest: None,
+                last_subresource_digests: None,
                 source: ImageSourceInput::PreRead(bad_src),
             },
             UmaImageCandidate {
@@ -323,6 +326,7 @@ fn pack_tiled_skips_failing_subresource_without_corrupting_other_candidates() {
                 from_resource_heap_only: false,
                 dirty_generation: 9,
                 last_digest: None,
+                last_subresource_digests: None,
                 source: ImageSourceInput::PreRead(good_src.clone()),
             },
         ];

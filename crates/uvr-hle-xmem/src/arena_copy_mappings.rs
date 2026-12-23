@@ -79,6 +79,17 @@ impl XMemArena {
         pool_page_count: u32,
         batches: &[PageMappingBatch<'_>],
     ) -> Result<(), XmemError> {
+        self.with_write_log_batch(|arena| {
+            arena.apply_page_mapping_batches(pool_va, pool_page_count, batches)
+        })
+    }
+
+    fn apply_page_mapping_batches(
+        &mut self,
+        pool_va: u64,
+        pool_page_count: u32,
+        batches: &[PageMappingBatch<'_>],
+    ) -> Result<(), XmemError> {
         for batch in batches {
             if batch.destination_va == 0 || !batch.destination_va.is_multiple_of(PAGE_64K_BYTES) {
                 return Err(XmemError::InvalidArgument);

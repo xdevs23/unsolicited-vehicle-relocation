@@ -15,28 +15,23 @@ use uvr_gfx_core::{ContentDigest, DrawVariantKey};
 use super::{CountingLivePageStore, buffer_handle, make_mock_device, resolve_and_commit};
 use crate::abi::XALLOC_D3D_DESCRIPTOR_HEAP_ATTRS;
 #[cfg(target_os = "linux")]
-use crate::buffer_dirty_track::{ArmedPageSpan, UmaDirtyTracker};
-#[cfg(target_os = "linux")]
-use crate::buffer_page_sync::{
-    BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun, BufferRunData, SourceFlushSnapshot,
-    resolve_source_flushes,
+use crate::{
+    buffer_dirty_track::{ArmedPageSpan, UmaDirtyTracker},
+    buffer_page_sync::{
+        BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun, BufferRunData,
+        SourceFlushSnapshot, resolve_source_flushes,
+    },
+    descriptor_mem::encode_tagged_descriptor_bytes,
+    fast_views::FastTableViews,
+    raw_uma_heap_buffers::{
+        RawUmaHeapSpan, RawUmaHeapSpanCommit, commit_raw_uma_heap_spans_on_tables,
+    },
+    resource_heap_sync::refresh_resource_heap_slots,
+    state::{CbvSrvUavDescriptor, DeviceState, ObjectTables},
+    tests_buffer_element::raw_element,
+    tests_guarded_pages::{GuardedPages, SharedMemfdAlias},
+    tests_raw_uma_heap_buffers::{make_dispatch_op, make_resource_heap},
 };
-#[cfg(target_os = "linux")]
-use crate::descriptor_mem::encode_tagged_descriptor_bytes;
-#[cfg(target_os = "linux")]
-use crate::fast_views::FastTableViews;
-#[cfg(target_os = "linux")]
-use crate::raw_uma_heap_buffers::{RawUmaHeapSpan, commit_raw_uma_heap_spans_on_tables};
-#[cfg(target_os = "linux")]
-use crate::resource_heap_sync::refresh_resource_heap_slots;
-#[cfg(target_os = "linux")]
-use crate::state::{CbvSrvUavDescriptor, DeviceState, ObjectTables};
-#[cfg(target_os = "linux")]
-use crate::tests_buffer_element::raw_element;
-#[cfg(target_os = "linux")]
-use crate::tests_guarded_pages::{GuardedPages, SharedMemfdAlias};
-#[cfg(target_os = "linux")]
-use crate::tests_raw_uma_heap_buffers::{make_dispatch_op, make_resource_heap};
 
 #[cfg(target_os = "linux")]
 fn u64_from_usize(v: usize) -> u64 {
@@ -62,18 +57,24 @@ fn setup_raw_uma_table(
     tables
         .descriptor_heaps
         .extend([(heap_handle, make_resource_heap(dev_handle, 8))]);
-    let redundant = commit_raw_uma_heap_spans_on_tables(
-        &mut tables,
-        dev_handle,
-        vec![RawUmaHeapSpan {
-            base_va,
-            byte_size: u64_from_usize(total_bytes),
-            buffer: span_buf,
-        }],
+    let span = RawUmaHeapSpan {
+        base_va,
+        byte_size: u64_from_usize(total_bytes),
+        buffer: span_buf,
+    };
+    let commit = RawUmaHeapSpanCommit {
+        spans: vec![(span, true)],
+        evict_bound_cap: None,
+    };
+    assert_eq!(
+        commit_raw_uma_heap_spans_on_tables(&mut tables, dev_handle, commit),
+        Vec::new()
     );
-    assert_eq!(redundant, Vec::new());
-    let ops = vec![make_dispatch_op(digest, variant, heap_handle)];
-    (tables, dev_handle, ops)
+    (
+        tables,
+        dev_handle,
+        vec![make_dispatch_op(digest, variant, heap_handle)],
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -147,6 +148,7 @@ fn physical_alias_write_via_second_va_is_detected_for_buffers_and_descriptor_hea
     let desc = CbvSrvUavDescriptor::RawUmaBuffer {
         gpu_va: 0x7000_0000,
         size: 512,
+        is_uav: false,
         element: raw_element(16),
     };
     let raw_desc = encode_tagged_descriptor_bytes(Some(desc));
@@ -191,6 +193,7 @@ fn make_live_cand(
     armed: Vec<ArmedPageSpan>,
 ) -> BufferFlushCandidate {
     BufferFlushCandidate {
+        source_kind: crate::buffer_page_sync::FlushSourceKind::Resource,
         gpu_device: Arc::clone(gpu_dev),
         gpu_buffer: buf,
         byte_size: 2048,

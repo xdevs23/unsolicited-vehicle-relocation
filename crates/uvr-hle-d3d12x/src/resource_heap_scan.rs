@@ -56,7 +56,7 @@ struct SlotScanCtx<'a> {
     va_map: &'a GpuVaMap,
     reverse: &'a mut HashMap<u64, HashSet<(u64, u32)>>,
     resources: &'a HashMap<u64, ResourceState>,
-    raw_uma_pool: &'a RawUmaHeapBufferPool,
+    raw_uma_pool: &'a mut RawUmaHeapBufferPool,
     image_sync: &'a HashMap<ImageHandle, ImageSyncState>,
 }
 
@@ -102,7 +102,11 @@ impl SlotScanCtx<'_> {
                     .extend([(slot_idx, resource_handle)]);
             }
             CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size, .. } => {
-                if self.raw_uma_pool.resolve(gpu_va, size).is_none() {
+                if self
+                    .raw_uma_pool
+                    .mark_in_resource_heap(gpu_va, size)
+                    .is_none()
+                {
                     self.heap.uncovered_raw_uma_slots.extend([slot_idx]);
                 }
             }

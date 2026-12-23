@@ -121,7 +121,7 @@ impl PhysicalPageStore for CountingPageStore {
 
 fn assert_resolved_equal(lhs: &super::ResolvedSourceFlushes, rhs: &super::ResolvedSourceFlushes) {
     assert_eq!(lhs.flushes.len(), rhs.flushes.len());
-    for ((_, lb, lo, ld), (_, rb, ro, rd)) in lhs.flushes.iter().zip(&rhs.flushes) {
+    for ((_, lb, lo, ld, _), (_, rb, ro, rd, _)) in lhs.flushes.iter().zip(&rhs.flushes) {
         assert_eq!(lb, rb);
         assert_eq!(lo, ro);
         assert_eq!(ld, rd);
@@ -364,6 +364,7 @@ fn parallel_probing_across_many_mixed_candidates_matches_single_worker() {
     let mut candidates = Vec::new();
 
     let make_candidate = |handle, byte_size, pages, data| BufferFlushCandidate {
+        source_kind: crate::buffer_page_sync::FlushSourceKind::Resource,
         gpu_device: Arc::clone(&gpu_device),
         gpu_buffer: handle,
         byte_size,
@@ -413,6 +414,10 @@ fn parallel_probing_across_many_mixed_candidates_matches_single_worker() {
     assert_resolved_equal(&w1, &w8);
     assert_resolved_equal(&w1, &e2e);
     assert_eq!(w1.flushes.len(), 18);
-    assert!(w1.flushes.iter().all(|(_, _, _, d)| d.len() >= page_bytes));
+    assert!(
+        w1.flushes
+            .iter()
+            .all(|(_, _, _, d, _)| d.len() >= page_bytes)
+    );
     drop(host_bufs);
 }

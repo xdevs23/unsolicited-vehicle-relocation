@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "uma_image_commit.rs"]
+mod commit;
+
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use uvr_gfx_core::{
     BarrierStage, BufferHandle, BufferImageCopyOp, ImageHandle, ImageUsageFlags, MemoryBarrierOp,
@@ -8,6 +12,10 @@ use uvr_gfx_core::{
 };
 use uvr_runtime_core::SurfaceLayoutCalculator;
 
+pub(crate) use self::commit::{
+    commit_gpu_written_images, commit_uma_image_digests, commit_uma_unreadable_images,
+    mark_cpu_dirty_image, mark_remapped_image,
+};
 use crate::abi::{
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12ResourceDesc,
@@ -18,7 +26,7 @@ use crate::pso_enums::decode_dxgi_format;
 use crate::resource_heap_sync::collect_resource_heap_handles;
 use crate::state::{
     CbvSrvUavDescriptor, ImageSyncState, ObjectTables, RecordedCmdOp, RecordedIndirectTarget,
-    ResourceState, RootBindingView, RootViewSource, evict_set_key,
+    ResourceState, RootBindingView, RootViewSource,
 };
 use crate::uma_image_layout::required_image_source_bytes;
 pub(crate) use crate::uma_image_pack::pack_uma_image_candidates;
@@ -39,6 +47,7 @@ pub(crate) struct UmaImageCandidate {
     pub from_resource_heap_only: bool,
     pub dirty_generation: u64,
     pub last_digest: Option<[u8; 32]>,
+    pub last_subresource_digests: Option<Arc<[[u8; 32]]>>,
     pub source: ImageSourceInput,
 }
 
@@ -101,12 +110,13 @@ impl PendingImageUpload {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct ImageDigestCommit {
     pub resource_handle: u64,
     pub image: ImageHandle,
     pub dirty_generation: u64,
     pub digest: [u8; 32],
+    pub subresource_digests: Option<Arc<[[u8; 32]]>>,
+    pub uploaded: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -302,6 +312,7 @@ fn append_uma_image_candidates(
             from_resource_heap_only,
             dirty_generation: sync.map_or(0, |s| s.dirty_generation),
             last_digest: sync.and_then(|s| s.last_uma_image_digest),
+            last_subresource_digests: sync.and_then(|s| s.last_subresource_digests.clone()),
             source,
         });
     }
@@ -355,129 +366,5 @@ pub(crate) fn emit_uma_image_upload_prefix(
             src_stage: BarrierStage::Copy,
             dst_stage: BarrierStage::All,
         }));
-    }
-}
-
-fn clear_pending_uma_image_resource(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    resource_handle: u64,
-) {
-    if resource_handle == 0 {
-        return;
-    }
-    let Some(refs) = tables
-        .devices
-        .get(&dev_handle)
-        .and_then(|dev| dev.resource_to_heap_slots.get(&resource_handle))
-    else {
-        return;
-    };
-    let heap_handles: Vec<u64> = refs.iter().map(|&(heap_h, _)| heap_h).collect();
-    for heap_h in heap_handles {
-        if let Some(heap) = tables.descriptor_heaps.get_mut(&heap_h) {
-            evict_set_key(&mut heap.pending_uma_image_resources, &resource_handle);
-        }
-    }
-}
-
-pub(crate) fn commit_uma_image_digests(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    commits: &[ImageDigestCommit],
-) {
-    let mut cleared_resources = Vec::new();
-    {
-        let Some(dev) = tables.devices.get_mut(&dev_handle) else {
-            return;
-        };
-        for commit in commits {
-            if !dev.image_refcounts.contains_key(&commit.image) {
-                continue;
-            }
-            let sync = dev.image_sync.entry(commit.image).or_default();
-            if sync.dirty_generation == commit.dirty_generation {
-                sync.last_uma_image_digest = Some(commit.digest);
-                sync.cpu_image_dirty = false;
-                sync.heap_unreadable_checked = false;
-                cleared_resources.push(commit.resource_handle);
-            }
-        }
-    }
-    for res_h in cleared_resources {
-        clear_pending_uma_image_resource(tables, dev_handle, res_h);
-    }
-}
-
-pub(crate) fn commit_uma_unreadable_images(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    commits: &[ImageUnreadableCommit],
-) {
-    let mut cleared_resources = Vec::new();
-    {
-        let Some(dev) = tables.devices.get_mut(&dev_handle) else {
-            return;
-        };
-        for commit in commits {
-            if !dev.image_refcounts.contains_key(&commit.image) {
-                continue;
-            }
-            let sync = dev.image_sync.entry(commit.image).or_default();
-            if sync.dirty_generation == commit.dirty_generation {
-                sync.heap_unreadable_checked = true;
-                cleared_resources.push(commit.resource_handle);
-            }
-        }
-    }
-    for res_h in cleared_resources {
-        clear_pending_uma_image_resource(tables, dev_handle, res_h);
-    }
-}
-
-pub(crate) fn mark_cpu_dirty_image(tables: &mut ObjectTables, dev_handle: u64, img: ImageHandle) {
-    if let Some(dev) = tables.devices.get_mut(&dev_handle) {
-        let sync = dev.image_sync.entry(img).or_default();
-        sync.cpu_image_dirty = true;
-        sync.heap_unreadable_checked = false;
-        sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
-        sync.last_uma_image_digest = None;
-    }
-    for heap in tables.descriptor_heaps.values_mut() {
-        if heap.device_handle != dev_handle {
-            continue;
-        }
-        if let Some(slots) = heap.image_to_synced_slots.get(&img) {
-            for &slot_idx in slots {
-                if let Some(&CbvSrvUavDescriptor::Image {
-                    resource_handle,
-                    is_uav: false,
-                    ..
-                }) = heap.decoded_guest_slots.get(&slot_idx)
-                {
-                    heap.pending_uma_image_resources.extend([resource_handle]);
-                }
-            }
-        }
-    }
-}
-
-pub(crate) fn commit_gpu_written_images(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    images: &[ImageHandle],
-) {
-    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
-        return;
-    };
-    for &img in images {
-        if !dev.image_refcounts.contains_key(&img) {
-            continue;
-        }
-        let sync = dev.image_sync.entry(img).or_default();
-        sync.gpu_written = true;
-        sync.cpu_image_dirty = false;
-        sync.heap_unreadable_checked = false;
-        sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
     }
 }

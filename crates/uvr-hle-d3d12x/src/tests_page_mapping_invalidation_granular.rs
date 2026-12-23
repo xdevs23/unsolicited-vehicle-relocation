@@ -368,7 +368,7 @@ fn concurrent_digest_and_armed_commit_skips_remapped_pages_and_preserves_untouch
         }],
     };
 
-    invalidate_remapped_uma_resources_on_tables(
+    let evicted = invalidate_remapped_uma_resources_on_tables(
         &mut tables,
         dev_handle,
         &RemappedVaSpans {
@@ -376,6 +376,7 @@ fn concurrent_digest_and_armed_commit_skips_remapped_pages_and_preserves_untouch
             unmapped: vec![(base_va + 2 * TILE_64K_U64, base_va + 3 * TILE_64K_U64)],
         },
     );
+    assert!(evicted.is_none());
 
     commit_uma_buffer_sync(&mut tables, dev_handle, &pre_remap_commits);
 

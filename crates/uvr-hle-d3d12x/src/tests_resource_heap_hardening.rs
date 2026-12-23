@@ -276,6 +276,7 @@ fn uma_image_chunk_partitioning_splits_candidates_within_budget() {
             from_resource_heap_only: true,
             dirty_generation: 0,
             last_digest: None,
+            last_subresource_digests: None,
             source: ImageSourceInput::PreRead(vec![0u8; bytes]),
         }
     };

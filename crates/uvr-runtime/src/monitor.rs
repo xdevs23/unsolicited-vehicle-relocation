@@ -187,7 +187,7 @@ impl LiveMonitor {
     pub(crate) fn poll_hud_sample_at(&self, now: Instant) -> Option<HudMetricsSample> {
         let actor = self.actor.as_ref()?;
         match actor.ask(|reply| MonitorCmd::PollHudSample {
-            totals: self.client.totals_at(now),
+            totals: Box::new(self.client.totals_at(now)),
             reply,
         }) {
             Ok(sample) => Some(sample),

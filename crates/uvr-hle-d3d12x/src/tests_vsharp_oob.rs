@@ -17,6 +17,7 @@ use crate::state::CbvSrvUavDescriptor;
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{make_proxy, ptr_u64};
 use crate::tests_buffer_element::packed_float_element;
+use crate::tests_raw_uma_bound_fixture::uploaded_vertex_bytes;
 use crate::tests_srv_views::{DrawHarness, create_live_cbv_heap, ok_live};
 use crate::uma_read::read_live_uma_bytes;
 
@@ -48,6 +49,7 @@ fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid()
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: va,
                 size: 160,
+                is_uav: false,
                 element: packed_float_element(16),
             }
         ))
@@ -59,6 +61,7 @@ fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid()
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: va,
                 size: 384,
+                is_uav: false,
                 element: packed_float_element(32),
             }
         ))
@@ -89,6 +92,7 @@ fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid()
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: va,
                 size: 512,
+                is_uav: false,
                 element: packed_float_element(64),
             }
         ))
@@ -153,9 +157,12 @@ fn mapped_start_with_huge_unmapped_tail_returns_none_without_oom() {
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&h.module, h.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    let uploads = h.mock.snapshot().uploads;
-    assert_eq!(uploads.len(), 1);
-    assert_eq!(uploads[0].2, valid_vb_bytes);
+    let snap = h.mock.snapshot();
+    assert_eq!(snap.uploads.len(), 1);
+    assert_eq!(
+        uploaded_vertex_bytes(&snap, valid_vb_bytes.len()),
+        vec![valid_vb_bytes]
+    );
 
     h.module.release_com(cbv_heap.iface_id, cbv_heap.handle);
     h.release();

@@ -47,6 +47,7 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: va,
                 size: 64,
+                is_uav: false,
                 element: packed_float_element(16),
             }
         ))

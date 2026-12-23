@@ -5,7 +5,7 @@ use uvr_gfx_core::BufferHandle;
 use uvr_guest_mem::{
     GuestBuffer, arg_u32_at, read_unaligned, write_slice, write_u32, write_u64, write_unaligned,
 };
-use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
+use uvr_runtime_core::{ComCallOutcome, UmaUploadSource};
 
 use crate::abi::{
     D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
@@ -29,6 +29,7 @@ use crate::state::{D3D12XInner, ObjectTables};
 use crate::state_services::D3D12XServices;
 use crate::tables_msg::{BufferUploadJob, ResourceWriteSubresourceOutcome};
 use crate::uma_image_sync::mark_cpu_dirty_image;
+use crate::uma_upload_metrics::record_uma_upload;
 
 pub fn invoke_resource(
     inner: &D3D12XInner,
@@ -244,8 +245,7 @@ fn upload_buffer_bytes(
     if let Err(err) = gdev.upload_buffer_owned(gbuf, offset, bytes) {
         return Err(com_err(&D3D12XError::from(err)));
     }
-    inner.record_dx_metric(DxMetricKind::UmaUpload, 1);
-    inner.record_dx_metric(DxMetricKind::UmaUploadBytes, byte_len);
+    record_uma_upload(inner, UmaUploadSource::Buffers, byte_len);
     Ok(())
 }
 

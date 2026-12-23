@@ -14,6 +14,7 @@ use uvr_gfx_core::{
     BufferHandle, ContentDigest, DrawVariantKey, GpuFeatureFlags, GraphicsDevice,
     RootArgumentLayout,
 };
+use uvr_runtime_core::UmaUploadSource;
 
 pub(crate) use self::pool::{
     GlobalVaTableReleaseToken, GlobalVaTableReservation, GlobalVaTableReservationGuard,
@@ -25,11 +26,13 @@ pub(crate) use self::spans::{
 };
 use crate::error::D3D12XError;
 use crate::queue_flush::PersistentFlushJob;
+use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::state::{
     BundleRootConstantOverlay, DeviceState, ObjectTables, RecordedCmdOp, RecordedIndirectTarget,
     apply_root_constant_overlay,
 };
 use crate::uma_mirror::UmaStagingPrep;
+use crate::uma_upload_metrics::FlushAttribution;
 
 const MIN_RAW_GLOBAL_VA: u64 = 0x1_0000;
 
@@ -284,8 +287,20 @@ fn collect_staging_global_va_spans(
     gpu_dev: &dyn GraphicsDevice,
     active_staging: Option<BufferHandle>,
     uma_prep: Option<&UmaStagingPrep>,
+    pooled_raw_uma: &PooledRawUmaBindings,
 ) -> Vec<GlobalVaSpan> {
     let mut spans = Vec::new();
+    for (tier, (span, guest_va, size)) in pooled_raw_uma
+        .buffer_slices()
+        .map(|slice| (1, slice))
+        .chain(pooled_raw_uma.root_view_slices().map(|slice| (2, slice)))
+    {
+        if let Some(span_bda) = resolve_buffer_bda(&mut dev.buffer_bda_cache, gpu_dev, span.buffer)
+        {
+            let offset = guest_va - span.base_va;
+            push_staging_span(&mut spans, span_bda, guest_va, offset, size, tier);
+        }
+    }
     if let (Some(staging_buf), Some(prep)) = (active_staging, uma_prep)
         && let Some(staging_bda) =
             resolve_buffer_bda(&mut dev.buffer_bda_cache, gpu_dev, staging_buf)
@@ -316,6 +331,7 @@ pub(crate) fn sync_global_va_table(
     recorded_ops: &[RecordedCmdOp],
     active_staging: Option<BufferHandle>,
     uma_prep: Option<&UmaStagingPrep>,
+    pooled_raw_uma: &PooledRawUmaBindings,
     flushes: &mut Vec<PersistentFlushJob>,
 ) -> Result<GlobalVaTableSync, D3D12XError> {
     let Some(gpu_dev) = tables.gpu_device_for(dev_handle) else {
@@ -351,8 +367,13 @@ pub(crate) fn sync_global_va_table(
         });
     };
     let va_gen = ensure_cached_base_entries(dev, gpu_dev.as_ref());
-    let staging_spans =
-        collect_staging_global_va_spans(dev, gpu_dev.as_ref(), active_staging, uma_prep);
+    let staging_spans = collect_staging_global_va_spans(
+        dev,
+        gpu_dev.as_ref(),
+        active_staging,
+        uma_prep,
+        pooled_raw_uma,
+    );
     let Some(base_entries) = dev.global_va_table.cached_base_entries(va_gen) else {
         destroy_global_va_table_buffers(gpu_dev.as_ref(), &retired);
         return Err(D3D12XError::RuntimeFault);
@@ -393,7 +414,13 @@ pub(crate) fn sync_global_va_table(
                 return Err(err);
             }
         };
-        flushes.push((Arc::clone(&gpu_dev), reservation.buffer, 0, packed));
+        flushes.push((
+            Arc::clone(&gpu_dev),
+            reservation.buffer,
+            0,
+            packed,
+            FlushAttribution::Source(UmaUploadSource::LookupTables),
+        ));
     }
     Ok(GlobalVaTableSync {
         reservation: Some(reservation),

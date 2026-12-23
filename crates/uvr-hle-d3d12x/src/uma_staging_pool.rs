@@ -18,6 +18,7 @@ use crate::state::{
 };
 use crate::uma_image_sync::{ImageDigestCommit, ImageUnreadableCommit};
 use crate::uma_mirror::UmaStagingPrep;
+use crate::uma_upload_metrics::FlushAttribution;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UmaChunkStagingSlot {
@@ -368,7 +369,13 @@ pub(crate) fn finalize_uma_staging_commits(
             if let Some(buf) = active_staging
                 && !prep.packed.bytes.is_empty()
             {
-                flushes.push((prep.gpu_device, buf, 0, prep.packed.bytes));
+                flushes.push((
+                    prep.gpu_device,
+                    buf,
+                    0,
+                    prep.packed.bytes,
+                    FlushAttribution::SubmitStaging(prep.packed.source_bytes),
+                ));
             }
             (commits, unreadable)
         },

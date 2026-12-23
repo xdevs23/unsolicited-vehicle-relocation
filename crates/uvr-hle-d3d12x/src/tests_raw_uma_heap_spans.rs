@@ -12,8 +12,8 @@ use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::fast_views::FastTableViews;
 use crate::parallel_work::worker_count;
 use crate::raw_uma_heap_buffers::{
-    RawUmaHeapSpan, UncoveredHeapStaging, commit_raw_uma_heap_spans_on_tables,
-    prepare_raw_uma_heap_spans_on_tables, raw_uma_span_limits,
+    RawUmaHeapSpan, RawUmaHeapSpanCommit, UncoveredHeapStaging,
+    commit_raw_uma_heap_spans_on_tables, prepare_raw_uma_heap_spans_on_tables, raw_uma_span_limits,
 };
 use crate::resource_heap_sync::collect_resource_heap_diff;
 use crate::state::{CbvSrvUavDescriptor, DeviceState, ObjectTables};
@@ -48,6 +48,7 @@ fn oversized_and_unalignable_raw_uma_slots_are_skipped_without_snapshot() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: 0x10_0000,
                 size: 69u64 << 40,
+                is_uav: false,
                 element: raw_element(16),
             },
         ),
@@ -56,6 +57,7 @@ fn oversized_and_unalignable_raw_uma_slots_are_skipped_without_snapshot() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: u64::MAX - 0x800,
                 size: 0x1000,
+                is_uav: false,
                 element: raw_element(16),
             },
         ),
@@ -64,6 +66,7 @@ fn oversized_and_unalignable_raw_uma_slots_are_skipped_without_snapshot() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: 0x200,
                 size: 64,
+                is_uav: false,
                 element: raw_element(16),
             },
         ),
@@ -72,7 +75,7 @@ fn oversized_and_unalignable_raw_uma_slots_are_skipped_without_snapshot() {
     tables.descriptor_heaps.extend([(heap_handle, heap)]);
 
     let ops = [make_dispatch_op(digest, variant, heap_handle)];
-    assert!(prepare_raw_uma_heap_spans_on_tables(&tables, dev_handle, &ops).is_none());
+    assert!(prepare_raw_uma_heap_spans_on_tables(&tables, dev_handle, &ops, Vec::new()).is_none());
 
     let services = D3D12XServices::new();
     let mut desc_cache = DescriptorTableCache::new(&tables, dev_handle);
@@ -86,7 +89,7 @@ fn oversized_and_unalignable_raw_uma_slots_are_skipped_without_snapshot() {
         &mut desc_cache,
     )
     .unwrap_or_else(|err| panic!("snapshot_uma_staging failed: {err:?}"));
-    assert!(staging.is_none());
+    assert!(staging.staging.is_none());
 
     let (module, mock, dev_obj) = setup_module();
     let base_va = 0x0000_2400_0000_0000u64;
@@ -193,6 +196,7 @@ fn setup_covered_and_uncovered_heap_tables(
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: covered_va,
                 size: 256,
+                is_uav: false,
                 element: raw_element(16),
             },
         ),
@@ -201,6 +205,7 @@ fn setup_covered_and_uncovered_heap_tables(
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: uncovered_va,
                 size: 128,
+                is_uav: false,
                 element: raw_element(8),
             },
         ),
@@ -227,6 +232,7 @@ fn collect_staging_snapshot(
         desc_cache,
     )
     .unwrap_or_else(|err| panic!("snapshot_uma_staging failed: {err:?}"))
+    .staging
 }
 
 #[test]
@@ -248,22 +254,24 @@ fn covered_slots_skipped_in_uma_staging_snapshot_and_resource_heap_diff() {
         &variant,
     );
 
-    let redundant = commit_raw_uma_heap_spans_on_tables(
-        &mut tables,
-        dev_handle,
-        vec![
+    let span = |base_va, byte_size, buffer| {
+        (
             RawUmaHeapSpan {
-                base_va: 0x50_000,
-                byte_size: 0x2000,
-                buffer: span_buf,
+                base_va,
+                byte_size,
+                buffer,
             },
-            RawUmaHeapSpan {
-                base_va: 0x51_000,
-                byte_size: 0x1000,
-                buffer: buffer_handle(99),
-            },
+            true,
+        )
+    };
+    let commit = RawUmaHeapSpanCommit {
+        spans: vec![
+            span(0x50_000, 0x2000, span_buf),
+            span(0x51_000, 0x1000, buffer_handle(99)),
         ],
-    );
+        evict_bound_cap: None,
+    };
+    let redundant = commit_raw_uma_heap_spans_on_tables(&mut tables, dev_handle, commit);
     assert_eq!(redundant, vec![buffer_handle(99)]);
     if let Some(h) = tables.descriptor_heaps.get(&heap_handle) {
         assert!(h.dirty_resource_slots.contains(&0));
@@ -356,6 +364,7 @@ fn exact_byte_slice_near_max_buffer_size_stays_in_staging_when_page_span_overflo
         CbvSrvUavDescriptor::RawUmaBuffer {
             gpu_va: 0x10_100,
             size: max_buffer_size,
+            is_uav: false,
             element: raw_element(16),
         },
     )]);
@@ -363,7 +372,7 @@ fn exact_byte_slice_near_max_buffer_size_stays_in_staging_when_page_span_overflo
     tables.descriptor_heaps.extend([(heap_handle, heap)]);
 
     let ops = [make_dispatch_op(digest, variant, heap_handle)];
-    assert!(prepare_raw_uma_heap_spans_on_tables(&tables, dev_handle, &ops).is_none());
+    assert!(prepare_raw_uma_heap_spans_on_tables(&tables, dev_handle, &ops, Vec::new()).is_none());
 
     let services = D3D12XServices::new();
     let mut desc_cache = DescriptorTableCache::new(&tables, dev_handle);
@@ -377,7 +386,7 @@ fn exact_byte_slice_near_max_buffer_size_stays_in_staging_when_page_span_overflo
         &mut desc_cache,
     )
     .unwrap_or_else(|err| panic!("snapshot_uma_staging failed: {err:?}"));
-    assert!(staging.is_some());
+    assert!(staging.staging.is_some());
 }
 
 #[test]

@@ -21,6 +21,7 @@ use crate::abi::{
 use crate::resource_materialize::ensure_resource_backing_gpu;
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
+use crate::tests_raw_uma_bound_fixture::PageAlignedGuestBuffer;
 use crate::tests_uma_image_sync_state::{create_placed_tex, guest_buf, placed_tex_desc};
 
 #[test]
@@ -133,14 +134,14 @@ fn per_param_limits_bound_buffer_flushes() {
 fn per_param_limits_bound_raw_uma_staging() {
     let interleaved_limit = 2 * DESCRIPTOR_BINDING_PARAM_STRIDE + 1;
     let h_raw = ScanHarness::new(Some(interleaved_limit), Some(vec![(0, 2), (1, 1)]), true);
-    let raw_mem: Vec<GuestBuffer> = (0..7u8)
+    let raw_mem: Vec<PageAlignedGuestBuffer> = (0..7u8)
         .map(|idx| {
-            let mem = guest_buf(64);
+            let mem = PageAlignedGuestBuffer::new(1);
             assert!(mem.write_at(0, &[0xB0 + idx; 64]));
             write_cbv(
                 &h_raw.module,
                 h_raw.dev,
-                mem.addr(),
+                mem.va(),
                 64,
                 h_raw.slot_cpu(u64::from(idx)),
             );

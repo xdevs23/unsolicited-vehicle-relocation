@@ -7,7 +7,11 @@ use uvr_gfx_core::{BufferHandle, ImageHandle, RecordedGpuOp};
 use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_SIZE, coalesce_page_ranges};
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::queue_write_value::PendingValueWrite;
-use crate::state::{CbvSrvUavDescriptor, ObjectTables, RecordedDrawState, RootBindingView};
+use crate::raw_uma_bindings::PooledRawUmaBindings;
+use crate::state::{
+    CbvSrvUavDescriptor, ObjectTables, RecordedDrawState, RootBindingView, RootViewKind,
+    RootViewSource,
+};
 
 pub(crate) struct TranslatedOps {
     pub ops: Vec<RecordedGpuOp>,
@@ -107,27 +111,48 @@ impl WrittenResources {
     }
 }
 
-pub(crate) fn collect_uav_image_writes(
+pub(crate) fn collect_uav_writes(
     tables: &ObjectTables,
     dev_handle: u64,
     desc_cache: &mut DescriptorTableCache,
+    pooled_raw_uma: &PooledRawUmaBindings,
     bindings: RootBindingView<'_>,
     live_guest_mem: bool,
     written: &mut WrittenResources,
 ) {
-    desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| {
-        if let CbvSrvUavDescriptor::Image {
+    for view in bindings.root_views {
+        if view.kind == RootViewKind::Uav
+            && let RootViewSource::RawUma { gpu_va } = view.source
+            && let Some((buf, offset, range)) = pooled_raw_uma.resolve_root_view(gpu_va)
+        {
+            written.push_buffer_range(buf, offset, range);
+        }
+    }
+    desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| match desc {
+        CbvSrvUavDescriptor::Image {
             resource_handle,
             is_uav: true,
             ..
-        } = desc
-            && let Some(img) = tables
+        } => {
+            if let Some(img) = tables
                 .resources
                 .get(&resource_handle)
                 .and_then(|r| r.gpu_image)
-        {
-            written.push_image(img);
+            {
+                written.push_image(img);
+            }
         }
+        CbvSrvUavDescriptor::RawUmaBuffer {
+            gpu_va,
+            size,
+            is_uav: true,
+            ..
+        } => {
+            if let Some((buf, offset)) = pooled_raw_uma.resolve_descriptor(gpu_va, size) {
+                written.push_buffer_range(buf, offset, size);
+            }
+        }
+        _ => {}
     });
     written.record_resource_heap(tables, dev_handle, bindings);
 }
@@ -136,6 +161,7 @@ pub(crate) fn collect_draw_written_resources(
     tables: &ObjectTables,
     dev_handle: u64,
     desc_cache: &mut DescriptorTableCache,
+    pooled_raw_uma: &PooledRawUmaBindings,
     state: &RecordedDrawState,
     live_guest_mem: bool,
     written: &mut WrittenResources,
@@ -151,10 +177,11 @@ pub(crate) fn collect_draw_written_resources(
             written.push_image(img);
         }
     }
-    collect_uav_image_writes(
+    collect_uav_writes(
         tables,
         dev_handle,
         desc_cache,
+        pooled_raw_uma,
         state.root_bindings(),
         live_guest_mem,
         written,

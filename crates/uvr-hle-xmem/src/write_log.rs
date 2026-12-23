@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::arena::{PageState, XMemArena};
 
-const EXTERNAL_WRITE_LOG_CAPACITY: usize = 8192;
+const EXTERNAL_WRITE_LOG_CAPACITY: usize = 65_536;
 
 fn coalesce_va_ranges(ranges: &mut Vec<(u64, u64)>) {
     ranges.retain(|&(start, end)| end > start);
@@ -30,6 +30,8 @@ pub(crate) struct ExternalWriteLog {
     cursor: u64,
     min_retained_cursor: u64,
     entries: VecDeque<(u64, u64, u64)>,
+    open_batches: usize,
+    batched_ranges: Vec<(u64, u64)>,
 }
 
 impl ExternalWriteLog {
@@ -39,11 +41,32 @@ impl ExternalWriteLog {
             cursor: 0,
             min_retained_cursor: 0,
             entries: VecDeque::new(),
+            open_batches: 0,
+            batched_ranges: Vec::new(),
+        }
+    }
+
+    pub(crate) const fn begin_batch(&mut self) {
+        self.open_batches = self.open_batches.saturating_add(1);
+    }
+
+    pub(crate) fn finish_batch(&mut self) {
+        self.open_batches = self.open_batches.saturating_sub(1);
+        if self.open_batches == 0 {
+            let ranges = std::mem::take(&mut self.batched_ranges);
+            self.append_coalesced(ranges);
         }
     }
 
     pub(crate) fn record_ranges(&mut self, raw_ranges: &[(u64, u64)]) {
-        let mut merged = raw_ranges.to_vec();
+        if self.open_batches > 0 {
+            self.batched_ranges.extend_from_slice(raw_ranges);
+        } else {
+            self.append_coalesced(raw_ranges.to_vec());
+        }
+    }
+
+    fn append_coalesced(&mut self, mut merged: Vec<(u64, u64)>) {
         coalesce_va_ranges(&mut merged);
         if merged.is_empty() {
             return;
@@ -55,15 +78,44 @@ impl ExternalWriteLog {
             self.min_retained_cursor = 1;
             return;
         }
+        let previous_cursor = self.cursor;
         self.cursor = next_cursor;
-        for (start, end) in merged {
-            if self.entries.len() >= EXTERNAL_WRITE_LOG_CAPACITY
-                && let Some((evicted_cursor, _, _)) = self.entries.pop_front()
-            {
-                self.min_retained_cursor = self.min_retained_cursor.max(evicted_cursor);
+        if self.entries.len().saturating_add(merged.len()) > EXTERNAL_WRITE_LOG_CAPACITY {
+            self.fold_entries_into_cursor(previous_cursor);
+            if self.entries.len() > EXTERNAL_WRITE_LOG_CAPACITY / 2 {
+                self.evict_oldest_cursor();
             }
-            self.entries.push_back((next_cursor, start, end));
         }
+        self.entries.extend(
+            merged
+                .into_iter()
+                .map(|(start, end)| (next_cursor, start, end)),
+        );
+        while self.entries.len() > EXTERNAL_WRITE_LOG_CAPACITY {
+            self.evict_oldest_cursor();
+        }
+    }
+
+    fn fold_entries_into_cursor(&mut self, cursor: u64) {
+        let mut folded: Vec<(u64, u64)> = self
+            .entries
+            .drain(..)
+            .map(|(_, start, end)| (start, end))
+            .collect();
+        coalesce_va_ranges(&mut folded);
+        self.entries
+            .extend(folded.into_iter().map(|(start, end)| (cursor, start, end)));
+    }
+
+    fn evict_oldest_cursor(&mut self) {
+        let Some(&(evicted_cursor, _, _)) = self.entries.front() else {
+            return;
+        };
+        self.min_retained_cursor = self.min_retained_cursor.max(evicted_cursor);
+        let evicted = self
+            .entries
+            .partition_point(|&(cursor, _, _)| cursor <= evicted_cursor);
+        drop(self.entries.drain(..evicted));
     }
 
     #[must_use]
@@ -74,12 +126,14 @@ impl ExternalWriteLog {
         if since_cursor > self.cursor || since_cursor < self.min_retained_cursor {
             return (self.cursor, None);
         }
-        let mut ranges = Vec::new();
-        for &(entry_cursor, start, end) in &self.entries {
-            if entry_cursor > since_cursor {
-                ranges.push((start, end));
-            }
-        }
+        let first_newer = self
+            .entries
+            .partition_point(|&(entry_cursor, _, _)| entry_cursor <= since_cursor);
+        let mut ranges: Vec<(u64, u64)> = self
+            .entries
+            .range(first_newer..)
+            .map(|&(_, start, end)| (start, end))
+            .collect();
         coalesce_va_ranges(&mut ranges);
         (self.cursor, Some(ranges))
     }
@@ -267,6 +321,13 @@ impl XMemArena {
         }
     }
 
+    pub(crate) fn with_write_log_batch<T>(&mut self, update: impl FnOnce(&mut Self) -> T) -> T {
+        self.external_write_log.begin_batch();
+        let outcome = update(self);
+        self.external_write_log.finish_batch();
+        outcome
+    }
+
     pub(crate) fn record_virtual_write_ranges(&mut self, ranges: &[(u64, u64)]) {
         self.external_write_log.record_ranges(ranges);
     }
@@ -388,3 +449,7 @@ impl XMemArena {
         out
     }
 }
+
+#[cfg(test)]
+#[path = "write_log_tests.rs"]
+mod tests;

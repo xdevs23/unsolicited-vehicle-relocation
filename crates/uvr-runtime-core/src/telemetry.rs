@@ -6,6 +6,16 @@ use std::sync::Arc;
 use uvr_registry_core::Capability;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UmaUploadSource {
+    RawStaging,
+    HeapSpans,
+    Buffers,
+    Images,
+    RootViews,
+    LookupTables,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DxMetricKind {
     Present,
     Submit,
@@ -22,6 +32,9 @@ pub enum DxMetricKind {
     PageMappingBatch,
     UmaUpload,
     UmaUploadBytes,
+    UmaSourceBytes(UmaUploadSource),
+    DirtyLogOverflow,
+    PageDirtyTrackerActive,
     ShaderCompiled,
     ShaderCacheHit,
     ShaderCompileFailed,

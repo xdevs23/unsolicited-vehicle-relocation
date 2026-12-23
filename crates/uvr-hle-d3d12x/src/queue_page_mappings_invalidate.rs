@@ -3,13 +3,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use uvr_gfx_core::{BufferHandle, ImageHandle};
+use uvr_gfx_core::{BufferHandle, GraphicsDevice, ImageHandle};
 
 use crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER;
 use crate::buffer_dirty_track::{overlaps_sorted, punch_out_armed_spans, update_remapped_spans};
 use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_SIZE, coalesce_page_ranges};
 use crate::state::{BufferSyncState, ObjectTables, evict_map_key};
-use crate::uma_image_sync::{GPU_WRITABLE_IMAGE_FLAGS, mark_cpu_dirty_image};
+use crate::uma_image_sync::{GPU_WRITABLE_IMAGE_FLAGS, mark_remapped_image};
 
 #[derive(Default)]
 pub(crate) struct RemappedVaSpans {
@@ -241,7 +241,6 @@ fn process_remapped_images(
                 if !gpu_written {
                     let sync = dev.image_sync.entry(gpu_image).or_default();
                     sync.heap_unreadable_checked = false;
-                    sync.last_uma_image_digest = None;
                     sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
                 }
             }
@@ -250,21 +249,33 @@ fn process_remapped_images(
     dirty_images
 }
 
+pub(crate) type EvictedRawUmaBuffers = (Arc<dyn GraphicsDevice>, Vec<BufferHandle>);
+
 pub(crate) fn invalidate_remapped_uma_resources_on_tables(
     tables: &mut ObjectTables,
     dev_handle: u64,
     spans: &RemappedVaSpans,
-) {
+) -> Option<EvictedRawUmaBuffers> {
     if spans.is_empty() {
-        return;
+        return None;
     }
-    let dirty_images = {
+    let (dirty_images, evicted) = {
         let ObjectTables {
             devices, resources, ..
         } = tables;
-        let Some(dev) = devices.get_mut(&dev_handle) else {
-            return;
-        };
+        let dev = devices.get_mut(&dev_handle)?;
+        let evicted_bufs = dev
+            .raw_uma_heap_buffers
+            .remove_bound_only_overlapping(&spans.unmapped);
+        for &buf in &evicted_bufs {
+            evict_map_key(&mut dev.buffer_refcounts, &buf);
+            evict_map_key(&mut dev.buffer_sync, &buf);
+        }
+        let evicted = dev
+            .gpu_device
+            .as_ref()
+            .filter(|_| !evicted_bufs.is_empty())
+            .map(|gpu| (Arc::clone(gpu), evicted_bufs));
         let dirty_tracker_active = dev.uma_dirty_tracker.is_available();
         let mut targets = OverlappingRemapTargets::default();
         targets.collect_spans(dev, resources, dev_handle, &spans.mapped, false);
@@ -280,10 +291,11 @@ pub(crate) fn invalidate_remapped_uma_resources_on_tables(
             let sync = dev.buffer_sync.entry(gpu_buffer).or_default();
             invalidate_buffer_sync_pages(sync, &page_ranges, dirty_tracker_active);
         }
-        dirty_images
+        (dirty_images, evicted)
     };
 
     for gpu_image in dirty_images {
-        mark_cpu_dirty_image(tables, dev_handle, gpu_image);
+        mark_remapped_image(tables, dev_handle, gpu_image);
     }
+    evicted
 }

@@ -153,8 +153,14 @@ fn assert_fill_flush_is_baseline_only(
         size: 64,
         value: 0xDEAD_BEEF,
     }];
-    let Ok(snap) = snapshot_source_flushes(&dt.tables, dev.handle, &fill_only, false, &mut cache)
-    else {
+    let Ok(snap) = snapshot_source_flushes(
+        &dt.tables,
+        dev.handle,
+        &fill_only,
+        false,
+        &crate::raw_uma_bindings::PooledRawUmaBindings::default(),
+        &mut cache,
+    ) else {
         panic!("snapshot source flushes");
     };
     assert_eq!(

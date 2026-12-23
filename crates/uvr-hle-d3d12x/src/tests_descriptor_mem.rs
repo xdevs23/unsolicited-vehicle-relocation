@@ -24,6 +24,7 @@ use crate::tests::mock_gfx::MockGpuHandle;
 use crate::tests::render_present_tests::{ok_slot, tex2d_desc};
 use crate::tests::{make_proxy, ptr_u64};
 use crate::tests_buffer_element::raw_element;
+use crate::tests_raw_uma_bound_fixture::uploaded_descriptor_bytes;
 
 const LIVE_CTX: ComInvokeContext = ComInvokeContext {
     has_host_allocator: true,
@@ -111,8 +112,7 @@ fn assert_live_memcpy_results(
 ) {
     let snap = mock.snapshot();
     assert_eq!(snap.uploads.len(), 1);
-    assert_eq!(snap.uploads[0].2, uma_payload);
-    let staging_buf = snap.uploads[0].0;
+    let span_buf = snap.uploads[0].0;
     let Some(&(srv_img, _)) = snap.created_image_usages.iter().find(|(_, u)| {
         !u.contains(ImageUsageFlags::COLOR_ATTACHMENT) && !u.contains(ImageUsageFlags::STORAGE)
     }) else {
@@ -127,6 +127,9 @@ fn assert_live_memcpy_results(
     };
     let binds = submitted_binds(mock);
     assert_eq!(binds.len(), 1);
+    let (uma_offset, uma_bytes) =
+        uploaded_descriptor_bytes(&snap, &binds[0].writes, span_buf, uma_payload.len());
+    assert_eq!(uma_bytes, uma_payload);
     assert_eq!(
         binds[0].writes,
         vec![
@@ -143,8 +146,8 @@ fn assert_live_memcpy_results(
                 set: 0,
                 binding: 1,
                 resource: DescriptorResourceRef::Buffer {
-                    buffer: staging_buf,
-                    offset: 0,
+                    buffer: span_buf,
+                    offset: uma_offset,
                     range: 64,
                 },
             },

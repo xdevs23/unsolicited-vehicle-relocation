@@ -9,6 +9,7 @@ use crate::abi::{
 };
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{make_proxy, ptr_u64};
+use crate::tests_raw_uma_bound_fixture::uploaded_vertex_bytes;
 use crate::tests_srv_views::{DrawHarness, create_live_cbv_heap, ok_live};
 
 #[test]
@@ -60,9 +61,12 @@ fn bogus_huge_raw_uma_vsharp_is_skipped_without_aborting_execute_command_lists()
     let lists = [ptr_u64(&raw const cmd_p)];
     ok_live(&h.module, h.queue, 10, &[1, ptr_u64(lists.as_ptr())]);
 
-    let uploads = h.mock.snapshot().uploads;
-    assert_eq!(uploads.len(), 1);
-    assert_eq!(uploads[0].2, valid_vb_bytes);
+    let snap = h.mock.snapshot();
+    assert_eq!(snap.uploads.len(), 1);
+    assert_eq!(
+        uploaded_vertex_bytes(&snap, valid_vb_bytes.len()),
+        vec![valid_vb_bytes]
+    );
 
     h.module.release_com(cbv_heap.iface_id, cbv_heap.handle);
     h.release();

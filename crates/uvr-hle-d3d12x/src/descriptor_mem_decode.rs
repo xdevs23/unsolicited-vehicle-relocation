@@ -27,6 +27,7 @@ const KIND_NULL: u32 = 5;
 const KIND_BUFFER_UAV: u32 = 6;
 const KIND_IMAGE_SRV_VIEW: u32 = 7;
 const KIND_IMAGE_UAV_VIEW: u32 = 8;
+const KIND_RAW_UMA_BUFFER_UAV: u32 = 9;
 const MIN_GFX10_BUFFER_VA: u64 = 0x1_0000;
 const GFX10_VA_HI_MASK: u32 = 0xFFFF;
 const GFX10_BUF_VA_NONCANONICAL_BIT: u32 = 0x8000;
@@ -82,7 +83,7 @@ const _: () = {
     assert!(
         BUFFER_ELEMENT_STRIDE_BITS + BUFFER_ELEMENT_FORMAT_BITS + TAGGED_ELEMENT_SHIFT <= u32::BITS
     );
-    assert!(KIND_IMAGE_UAV_VIEW <= TAGGED_KIND_MASK);
+    assert!(KIND_RAW_UMA_BUFFER_UAV <= TAGGED_KIND_MASK);
 };
 
 impl TaggedGuestDescriptor {
@@ -114,9 +115,15 @@ impl TaggedGuestDescriptor {
             Some(CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va,
                 size,
+                is_uav,
                 element,
             }) => Self::new(
-                (element.pack() << TAGGED_ELEMENT_SHIFT) | KIND_RAW_UMA_BUFFER,
+                (element.pack() << TAGGED_ELEMENT_SHIFT)
+                    | if is_uav {
+                        KIND_RAW_UMA_BUFFER_UAV
+                    } else {
+                        KIND_RAW_UMA_BUFFER
+                    },
                 gpu_va,
                 size,
                 0,
@@ -179,10 +186,11 @@ impl TaggedGuestDescriptor {
                     element,
                 }))
             }
-            KIND_RAW_UMA_BUFFER => Some(DescriptorSlotState::Valid(
+            KIND_RAW_UMA_BUFFER | KIND_RAW_UMA_BUFFER_UAV => Some(DescriptorSlotState::Valid(
                 CbvSrvUavDescriptor::RawUmaBuffer {
                     gpu_va: self.field0,
                     size: self.field1,
+                    is_uav: base_kind == KIND_RAW_UMA_BUFFER_UAV,
                     element,
                 },
             )),
@@ -282,6 +290,7 @@ fn decode_gfx10_buffer_descriptor(
         None => CbvSrvUavDescriptor::RawUmaBuffer {
             gpu_va,
             size: byte_size,
+            is_uav: false,
             element,
         },
     };

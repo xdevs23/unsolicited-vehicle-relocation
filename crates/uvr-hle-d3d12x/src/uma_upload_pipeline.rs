@@ -6,7 +6,7 @@ use uvr_actor::fork_join;
 use uvr_gfx_core::{
     BufferHandle, GraphicsDevice, MemoryPressure, QueueRole, RecordedGpuOp, SubmissionTicket,
 };
-use uvr_runtime_core::{DxMetricKind, PhysicalPageStore, SurfaceLayoutCalculator};
+use uvr_runtime_core::{PhysicalPageStore, SurfaceLayoutCalculator, UmaUploadSource};
 
 use crate::abi::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 use crate::error::D3D12XError;
@@ -24,6 +24,7 @@ use crate::uma_mirror::{UmaStagingPrep, UmaStagingSnapshot, pack_uma_staging};
 use crate::uma_staging_pool::{
     UmaChunkStagingSlot, create_uma_staging_buffer, destroy_uma_staging_buffer,
 };
+use crate::uma_upload_metrics::record_uma_upload;
 
 #[derive(Default)]
 pub(crate) struct UmaImagePreuploadResult {
@@ -65,7 +66,7 @@ pub(crate) fn chunk_upload_role(
     }
 }
 
-fn is_memory_pressure_elevated(gpu_dev: &dyn GraphicsDevice) -> bool {
+pub(crate) fn is_memory_pressure_elevated(gpu_dev: &dyn GraphicsDevice) -> bool {
     match gpu_dev.refresh_memory_budgets() {
         Ok(snapshot) => matches!(
             snapshot.pressure,
@@ -271,9 +272,11 @@ impl ChunkUploader<'_> {
         self.tickets.push(ticket);
         self.digest_commits.extend(packed.digest_commits);
         self.unreadable_commits.extend(packed.unreadable_commits);
-        self.inner.record_dx_metric(DxMetricKind::UmaUpload, 1);
-        self.inner
-            .record_dx_metric(DxMetricKind::UmaUploadBytes, upload_info.bytes_copied);
+        record_uma_upload(
+            self.inner,
+            UmaUploadSource::Images,
+            upload_info.bytes_copied,
+        );
         Ok(())
     }
 

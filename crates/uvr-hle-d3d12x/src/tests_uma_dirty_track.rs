@@ -27,7 +27,9 @@ use crate::buffer_page_sync::{
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::fast_views::FastTableViews;
 use crate::queue_flush::snapshot_source_flushes;
-use crate::raw_uma_heap_buffers::{RawUmaHeapSpan, commit_raw_uma_heap_spans_on_tables};
+use crate::raw_uma_heap_buffers::{
+    RawUmaHeapSpan, RawUmaHeapSpanCommit, commit_raw_uma_heap_spans_on_tables,
+};
 use crate::state::{DeviceState, ObjectTables, RecordedCmdOp};
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 #[cfg(target_os = "linux")]
@@ -224,14 +226,21 @@ pub(crate) fn resolve_and_commit(
     store: Option<&dyn PhysicalPageStore>,
 ) -> Vec<(BufferHandle, u64, Vec<u8>)> {
     let mut cache = DescriptorTableCache::new(tables, dev_handle);
-    let snap = snapshot_source_flushes(tables, dev_handle, ops, true, &mut cache)
-        .unwrap_or_else(|err| panic!("snapshot_source_flushes failed: {err:?}"));
+    let snap = snapshot_source_flushes(
+        tables,
+        dev_handle,
+        ops,
+        true,
+        &crate::raw_uma_bindings::PooledRawUmaBindings::default(),
+        &mut cache,
+    )
+    .unwrap_or_else(|err| panic!("snapshot_source_flushes failed: {err:?}"));
     let resolved = resolve_source_flushes(&snap, store)
         .unwrap_or_else(|err| panic!("resolve_source_flushes failed: {err:?}"));
     let flushes = resolved
         .flushes
         .into_iter()
-        .map(|(_, buf, off, data)| (buf, off, data))
+        .map(|(_, buf, off, data, _)| (buf, off, data))
         .collect();
     commit_uma_buffer_sync(
         tables,
@@ -333,11 +342,17 @@ fn raw_uma_span_skips_clean_reads_and_catches_cpu_and_xmem_writes_and_map_fixed(
     let redundant = commit_raw_uma_heap_spans_on_tables(
         &mut tables,
         dev_handle,
-        vec![RawUmaHeapSpan {
-            base_va: pages.addr(),
-            byte_size: u64::try_from(total_bytes).unwrap_or(0),
-            buffer: span_buf,
-        }],
+        RawUmaHeapSpanCommit {
+            spans: vec![(
+                RawUmaHeapSpan {
+                    base_va: pages.addr(),
+                    byte_size: u64::try_from(total_bytes).unwrap_or(0),
+                    buffer: span_buf,
+                },
+                true,
+            )],
+            evict_bound_cap: None,
+        },
     );
     assert_eq!(redundant, Vec::new());
 

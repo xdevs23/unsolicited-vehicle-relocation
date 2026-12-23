@@ -10,9 +10,10 @@ use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::pso_resolve::PendingAsyncPipelines;
 use crate::queue_ops::{
     ActiveRenderPass, WrittenResources, close_active_pass, collect_draw_written_resources,
-    collect_uav_image_writes,
+    collect_uav_writes,
 };
 use crate::queue_ops_draw::{DrawEmitOut, DrawTranslateCtx, emit_dispatch_bindings, emit_draw_ops};
+use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::state::{
     IndirectActionKind, ObjectTables, RecordedIndirectState, RecordedIndirectTarget,
 };
@@ -29,6 +30,7 @@ pub(super) struct IndirectTranslateTarget<'a> {
     pub dev_handle: u64,
     pub op_index: usize,
     pub uma_staging: Option<UmaStagingView<'a>>,
+    pub pooled_raw_uma: &'a PooledRawUmaBindings,
     pub global_va_table: Option<(BufferHandle, u64)>,
     pub live_guest_mem: bool,
     pub pending_async: &'a PendingAsyncPipelines,
@@ -149,6 +151,7 @@ fn emit_indirect_compute(
         tables,
         dev_handle: target.dev_handle,
         uma_staging: target.uma_staging,
+        pooled_raw_uma: target.pooled_raw_uma,
         global_va_table: target.global_va_table,
         live_guest_mem: target.live_guest_mem,
     };
@@ -178,10 +181,11 @@ fn emit_indirect_compute(
                 offset,
             }));
     }
-    collect_uav_image_writes(
+    collect_uav_writes(
         tables,
         target.dev_handle,
         out.desc_cache,
+        target.pooled_raw_uma,
         state.root_bindings(),
         target.live_guest_mem,
         out.written,
@@ -263,6 +267,7 @@ fn emit_indirect_graphics(
         tables,
         dev_handle: target.dev_handle,
         uma_staging: target.uma_staging,
+        pooled_raw_uma: target.pooled_raw_uma,
         global_va_table: target.global_va_table,
         live_guest_mem: target.live_guest_mem,
     };
@@ -277,6 +282,7 @@ fn emit_indirect_graphics(
             tables,
             target.dev_handle,
             out.desc_cache,
+            target.pooled_raw_uma,
             state,
             target.live_guest_mem,
             out.written,

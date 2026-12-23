@@ -335,3 +335,50 @@ fn copy_page_mappings_rejects_invalid_ranges_unaligned_dst_and_unmapped_pool() {
         &pfns,
     );
 }
+
+#[test]
+fn remapping_thousands_of_aliased_pages_keeps_the_write_log_complete_and_coalesced() {
+    const REMAPPED: usize = 3200;
+    let space = XMemAddressSpace::new();
+    let module = XMemModule::new(space.clone());
+    let (pool_va, pfns) = setup_mapped_pool(&module, REMAPPED + 1);
+    let pool_pages = u32::try_from(REMAPPED + 1).unwrap_or(0);
+    let dst_va = reserve_physical_region(&module, len_u64(REMAPPED * 2), PAGE_READWRITE);
+    let spread_from = |pool_start: u32| -> Vec<PageMappingRange> {
+        (0..REMAPPED)
+            .flat_map(|page| {
+                [
+                    PageMappingRange::CopyFromPool {
+                        pool_page_start: pool_start + u32::try_from(page).unwrap_or(0),
+                        page_count: 1,
+                    },
+                    PageMappingRange::LeaveUnchanged { page_count: 1 },
+                ]
+            })
+            .collect()
+    };
+    copy_single_batch(&space, pool_va, pool_pages, dst_va, &spread_from(0));
+
+    let written_since = |cursor: u64| {
+        space
+            .written_virtual_ranges_since(cursor)
+            .unwrap_or_else(|err| panic!("written_virtual_ranges_since failed: {err}"))
+    };
+    let (before, _) = written_since(0);
+    copy_single_batch(&space, pool_va, pool_pages, dst_va, &spread_from(1));
+    let (after, Some(ranges)) = written_since(before) else {
+        panic!("remapping {REMAPPED} pages must not overflow the write log");
+    };
+    assert_eq!(after, before + 1);
+    let mut expected: Vec<(u64, u64)> = (0..REMAPPED)
+        .map(|page| {
+            let start = dst_va + PAGE_64K_U64 * len_u64(page * 2);
+            (start, start + PAGE_64K_U64)
+        })
+        .collect();
+    expected.push((pool_va, pool_va + PAGE_64K_U64 * len_u64(REMAPPED + 1)));
+    expected.sort_unstable();
+    assert_eq!(ranges, expected);
+
+    free_regions_and_pfns(&module, &[dst_va, pool_va], &pfns);
+}

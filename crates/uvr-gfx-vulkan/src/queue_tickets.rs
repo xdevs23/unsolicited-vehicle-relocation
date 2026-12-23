@@ -82,13 +82,6 @@ impl QueueTicketSet {
         Ok(None)
     }
 
-    pub fn first_pending(
-        &self,
-        completion: &CompletionEngine,
-    ) -> Result<Option<SubmissionTicket>, VulkanError> {
-        self.first_pending_with(|ticket| completion.is_completed(ticket))
-    }
-
     pub fn all_completed_with<F>(&self, is_completed: F) -> Result<bool, VulkanError>
     where
         F: FnMut(SubmissionTicket) -> Result<bool, VulkanError>,

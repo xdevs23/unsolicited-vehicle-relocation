@@ -150,6 +150,7 @@ pub fn handle_create_cbv(
                 Some(CbvSrvUavDescriptor::RawUmaBuffer {
                     gpu_va: desc.buffer_location,
                     size: u64::from(desc.size_in_bytes),
+                    is_uav: false,
                     element: BufferElement::UNSPECIFIED,
                 })
             } else {

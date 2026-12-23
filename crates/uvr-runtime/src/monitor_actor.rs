@@ -108,7 +108,7 @@ pub(crate) enum MonitorCmd {
         reply: ReplySender<Vec<MissingApiEntryJson>>,
     },
     PollHudSample {
-        totals: CounterTotals,
+        totals: Box<CounterTotals>,
         reply: ReplySender<HudMetricsSample>,
     },
     ShutdownFlush {

@@ -203,6 +203,7 @@ fn make_flush_snapshot(
 ) -> SourceFlushSnapshot {
     SourceFlushSnapshot {
         candidates: vec![BufferFlushCandidate {
+            source_kind: crate::buffer_page_sync::FlushSourceKind::Resource,
             gpu_device,
             gpu_buffer: buf_handle,
             byte_size: 4096,
@@ -442,6 +443,7 @@ fn concurrent_preupload_and_resolve_source_flushes_preserves_outputs_without_dea
             live_guest_mem: false,
             pending_async: PendingAsyncPipelines::new(),
             desc_cache: snap_out.desc_cache,
+            pooled_raw_uma: snap_out.pooled_raw_uma,
             uma_prep,
             new_uma_staging: None,
             resolved_flushes,

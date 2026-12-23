@@ -14,7 +14,7 @@ use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::fast_cmd_ops::{ClearDepthStencilOp, CopyBufferRegionOp, PipelinedRenderTargets};
 use crate::object_com::{com_err, com_ok};
 use crate::resource_materialize::mark_resource_attachment_usage;
-use crate::state::{BoundRootView, ObjectTables, RecordedCmdOp, RootViewSource};
+use crate::state::{BoundRootView, ObjectTables, RecordedCmdOp, RootViewKind, RootViewSource};
 use crate::state_ops::RecordedWriteValue;
 use crate::state_services::D3D12XServices;
 
@@ -310,6 +310,11 @@ pub(crate) fn apply_bind_root_view_va(
                 }
             })
     });
+    let kind = match slot {
+        41 | 42 => RootViewKind::Cbv,
+        43 | 44 => RootViewKind::Srv,
+        _ => RootViewKind::Uav,
+    };
     if let Some(cmd) = tables.command_lists.get_mut(&handle) {
         let views = if is_graphics {
             &mut cmd.graphics_root_views
@@ -320,6 +325,7 @@ pub(crate) fn apply_bind_root_view_va(
         if let Some(source) = source {
             views.push(BoundRootView {
                 param_index: param_u32,
+                kind,
                 source,
             });
         }

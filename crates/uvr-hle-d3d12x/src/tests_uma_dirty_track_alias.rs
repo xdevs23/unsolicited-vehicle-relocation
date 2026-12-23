@@ -17,7 +17,9 @@ mod linux_x86_64 {
     use crate::buffer_dirty_track::UmaDirtyTracker;
     use crate::descriptor_mem::encode_tagged_descriptor_bytes;
     use crate::fast_views::FastTableViews;
-    use crate::raw_uma_heap_buffers::{RawUmaHeapSpan, commit_raw_uma_heap_spans_on_tables};
+    use crate::raw_uma_heap_buffers::{
+        RawUmaHeapSpan, RawUmaHeapSpanCommit, commit_raw_uma_heap_spans_on_tables,
+    };
     use crate::resource_heap_sync::refresh_resource_heap_slots;
     use crate::state::{CbvSrvUavDescriptor, DeviceState, ObjectTables};
     use crate::tests_buffer_element::raw_element;
@@ -290,11 +292,17 @@ mod linux_x86_64 {
         let redundant = commit_raw_uma_heap_spans_on_tables(
             &mut tables,
             dev_handle,
-            vec![RawUmaHeapSpan {
-                base_va: pair.va1,
-                byte_size: PAGE_64K,
-                buffer: span_buf,
-            }],
+            RawUmaHeapSpanCommit {
+                spans: vec![(
+                    RawUmaHeapSpan {
+                        base_va: pair.va1,
+                        byte_size: PAGE_64K,
+                        buffer: span_buf,
+                    },
+                    true,
+                )],
+                evict_bound_cap: None,
+            },
         );
         assert_eq!(redundant, Vec::new());
         let ops = [make_dispatch_op(digest, variant, heap_handle)];
@@ -350,6 +358,7 @@ mod linux_x86_64 {
         let desc0 = CbvSrvUavDescriptor::RawUmaBuffer {
             gpu_va: 0x6000_0000,
             size: 256,
+            is_uav: false,
             element: raw_element(16),
         };
         let raw0 = encode_tagged_descriptor_bytes(Some(desc0));
@@ -395,6 +404,7 @@ mod linux_x86_64 {
         let desc300 = CbvSrvUavDescriptor::RawUmaBuffer {
             gpu_va: 0x7100_0000,
             size: 512,
+            is_uav: false,
             element: raw_element(32),
         };
         let raw300 = encode_tagged_descriptor_bytes(Some(desc300));

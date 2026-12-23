@@ -13,12 +13,15 @@ mod spans;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_actor::{Actor, ActorHandle, Flow, Intake, OnceInit, ReplySender, spawn};
 use uvr_guest_mem::PageDirtyTracker;
 use uvr_runtime_core::{PhysicalPageStore, WrittenVirtualRanges};
 
-use self::alias::{AliasSync, abort_alias_expand, expand_dirty_aliases, query_page_store};
+use self::alias::{
+    AliasSync, PageStoreSyncState, abort_alias_expand, expand_dirty_aliases, query_page_store,
+};
 use self::log::DirtyTrackLogState;
 use self::plan::{
     LiveUmaRunInput, PendingLiveUmaPlan, PlanLiveUmaStep, plan_live_uma_finish, plan_live_uma_start,
@@ -241,6 +244,7 @@ impl Actor for UmaDirtyTrackerActor {
 pub(crate) struct UmaDirtyTracker {
     page_tracker: Option<Arc<PageDirtyTracker>>,
     actor: OnceInit<Option<ActorHandle<DirtyTrackerCmd>>>,
+    write_log_overflows: AtomicU64,
 }
 
 impl UmaDirtyTracker {
@@ -249,7 +253,25 @@ impl UmaDirtyTracker {
         Self {
             page_tracker: shared_page_tracker(),
             actor: OnceInit::new(),
+            write_log_overflows: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn take_write_log_overflows(&self) -> u64 {
+        self.write_log_overflows.swap(0, Ordering::Relaxed)
+    }
+
+    fn sync_page_store(
+        &self,
+        actor: &ActorHandle<DirtyTrackerCmd>,
+        page_store: Option<&dyn PhysicalPageStore>,
+    ) -> Result<PageStoreSyncState, D3D12XError> {
+        let sync = query_page_store(actor, page_store)?;
+        if matches!(sync.xmem_sync, Some((_, None))) {
+            let earlier = self.write_log_overflows.fetch_add(1, Ordering::Relaxed);
+            debug_assert!(earlier < u64::MAX);
+        }
+        Ok(sync)
     }
 
     #[must_use]
@@ -332,7 +354,7 @@ impl UmaDirtyTracker {
         let Some(actor) = self.actor() else {
             return Ok(None);
         };
-        let sync = query_page_store(actor, page_store)?;
+        let sync = self.sync_page_store(actor, page_store)?;
         let step = actor
             .ask(|reply| DirtyTrackerCmd::ScanVaRangeSinceStart {
                 start_va,
@@ -384,7 +406,7 @@ impl UmaDirtyTracker {
         let Some(actor) = self.actor() else {
             return Ok(HashMap::new());
         };
-        let sync = query_page_store(actor, page_store)?;
+        let sync = self.sync_page_store(actor, page_store)?;
         let step = actor
             .ask(|reply| DirtyTrackerCmd::PlanLiveUmaStart {
                 runs,

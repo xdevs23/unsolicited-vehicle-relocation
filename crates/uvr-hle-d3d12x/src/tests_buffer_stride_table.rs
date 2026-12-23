@@ -350,6 +350,7 @@ fn decode_gfx10_vsharp_extracts_stride_for_all_oob_select_modes() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va: va,
                 size: 128,
+                is_uav: false,
                 element: byte_unorm_element(8),
             }
         ))
@@ -401,10 +402,10 @@ fn dispatch_submission_binds_sorted_deduped_stride_table_only_when_pipeline_uses
     assert_eq!(len2, BUFFER_STRIDE_TABLE_HEADER_BYTES as u64);
     assert_eq!(bindings[3], None);
 
-    let Some((_, _, _, packed)) = prepared
+    let Some((_, _, _, packed, _)) = prepared
         .flushes
         .iter()
-        .find(|(_, b, off, _)| *b == buf0 && *off == 0)
+        .find(|(_, b, off, ..)| *b == buf0 && *off == 0)
     else {
         panic!("stride table flush missing");
     };

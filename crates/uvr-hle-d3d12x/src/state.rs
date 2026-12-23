@@ -44,7 +44,8 @@ pub use crate::state_ops::{
     BoundIndexBuffer, BoundRootView, BoundVertexBuffer, BufferSource, BundleRootConstantOverlay,
     CbvSrvUavDescriptor, DsvDescriptor, RecordedBufferImageCopy, RecordedCmdOp,
     RecordedDispatchState, RecordedDrawState, RecordedIndirectState, RecordedIndirectTarget,
-    RecordedTouch, RootBindingView, RootViewSource, RtvDescriptor, apply_root_constant_overlay,
+    RecordedTouch, RootBindingView, RootViewKind, RootViewSource, RtvDescriptor,
+    apply_root_constant_overlay,
 };
 use crate::uma_staging_pool::{UmaChunkStagingSlot, destroy_device_uma_staging};
 use crate::va_map::GpuVaMap;
@@ -294,6 +295,7 @@ pub struct ImageSyncState {
     pub heap_unreadable_checked: bool,
     pub dirty_generation: u64,
     pub last_uma_image_digest: Option<[u8; 32]>,
+    pub last_subresource_digests: Option<Arc<[[u8; 32]]>>,
 }
 
 pub struct ResourceState {

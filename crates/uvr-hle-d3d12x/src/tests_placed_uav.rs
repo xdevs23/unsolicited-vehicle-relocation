@@ -175,6 +175,7 @@ fn placed_uav_buffer_resolves_existing_buffer_and_raw_uma_va() {
     let expected_raw = CbvSrvUavDescriptor::RawUmaBuffer {
         gpu_va: raw_va + 8,
         size: 64,
+        is_uav: true,
         element: typed_element(4, BufferFormatLayout::R32, BufferNumericFormat::Uint),
     };
     assert_eq!(fx.tracked(0), Some(expected_raw));

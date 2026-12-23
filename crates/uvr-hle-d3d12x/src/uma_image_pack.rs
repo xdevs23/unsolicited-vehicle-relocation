@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use uvr_actor::fork_join_all;
 use uvr_runtime_core::{
@@ -14,6 +15,7 @@ use crate::parallel_work::{run_indexed_parallel, worker_count};
 use crate::uma_image_layout::{
     ImagePackPlan, LinearImagePlan, PreparedImageLayout, TiledImagePlan, prepare_image_layouts,
 };
+use crate::uma_image_subresources::{PackedSubresource, compact_changed_subresources};
 use crate::uma_image_sync::{
     ImageDigestCommit, ImageSourceInput, ImageUnreadableCommit, PackedUmaImages, UmaImageCandidate,
 };
@@ -21,6 +23,7 @@ use crate::uma_read::read_live_uma_bytes;
 
 enum Phase1Outcome<'a> {
     Ready(ReadyImage<'a>),
+    Unchanged(ImageDigestCommit),
     Unreadable(ImageUnreadableCommit),
     Skip,
 }
@@ -42,6 +45,7 @@ enum Phase2Outcome {
         idx: usize,
         base_offset: usize,
         digest: [u8; 32],
+        subresource_digests: Arc<[[u8; 32]]>,
     },
     Unreadable(ImageUnreadableCommit),
     Skip,
@@ -95,8 +99,19 @@ fn prepare_candidate_source<'a>(
         }
     };
     let digest = *blake3::hash(src_bytes.as_ref()).as_bytes();
-    if !cand.cpu_image_dirty && cand.last_digest == Some(digest) {
-        return Ok(Phase1Outcome::Skip);
+    if cand.last_digest == Some(digest) {
+        return Ok(if cand.cpu_image_dirty {
+            Phase1Outcome::Unchanged(ImageDigestCommit {
+                resource_handle: cand.resource_handle,
+                image: cand.gpu_image,
+                dirty_generation: cand.dirty_generation,
+                digest,
+                subresource_digests: None,
+                uploaded: false,
+            })
+        } else {
+            Phase1Outcome::Skip
+        });
     }
     if layout.staging_align.is_none() {
         return Ok(skip_or_unreadable_p1(cand));
@@ -226,51 +241,55 @@ fn execute_write_job(
     dst_slice: &mut [u8],
     inner_workers: NonZeroUsize,
 ) -> Phase2Outcome {
-    match &layout.pack_plan {
-        Some(ImagePackPlan::Linear(plan)) => {
-            pack_linear_into_slice(plan, job.ready.src_bytes.as_ref(), dst_slice);
-            Phase2Outcome::Packed {
-                idx: job.ready.idx,
-                base_offset: job.base_offset,
-                digest: job.ready.digest,
-            }
+    let Some(plan) = &layout.pack_plan else {
+        return skip_or_unreadable_p2(cand);
+    };
+    match plan {
+        ImagePackPlan::Linear(linear) => {
+            pack_linear_into_slice(linear, job.ready.src_bytes.as_ref(), dst_slice);
         }
-        Some(ImagePackPlan::Tiled(plan)) => {
+        ImagePackPlan::Tiled(tiled) => {
             let Some(calc) = layout_calc else {
                 return skip_or_unreadable_p2(cand);
             };
-            match detile_tiled_jobs(
+            if let Err(err) = detile_tiled_jobs(
                 calc,
-                plan,
+                tiled,
                 job.ready.src_bytes.as_ref(),
                 dst_slice,
                 inner_workers,
             ) {
-                Ok(()) => Phase2Outcome::Packed {
-                    idx: job.ready.idx,
-                    base_offset: job.base_offset,
-                    digest: job.ready.digest,
-                },
-                Err(err) => {
-                    eprintln!(
-                        "uvr-hle-d3d12x: tiled image detile failed for va=0x{:x}: {err}",
-                        cand.gpu_va
-                    );
-                    skip_or_unreadable_p2(cand)
-                }
+                eprintln!(
+                    "uvr-hle-d3d12x: tiled image detile failed for va=0x{:x}: {err}",
+                    cand.gpu_va
+                );
+                return skip_or_unreadable_p2(cand);
             }
         }
-        None => skip_or_unreadable_p2(cand),
     }
+    Phase2Outcome::Packed {
+        idx: job.ready.idx,
+        base_offset: job.base_offset,
+        digest: job.ready.digest,
+        subresource_digests: plan.digest_packed_subresources(dst_slice),
+    }
+}
+
+struct CollectedWriteJobs<'a> {
+    write_jobs: Vec<WriteJob<'a>>,
+    unchanged_commits: Vec<ImageDigestCommit>,
+    unreadable_commits: Vec<ImageUnreadableCommit>,
+    end_offset: usize,
 }
 
 fn collect_write_jobs<'a>(
     phase1: Vec<Phase1Outcome<'a>>,
     layouts: &[PreparedImageLayout],
     initial_len: usize,
-) -> Result<(Vec<WriteJob<'a>>, Vec<ImageUnreadableCommit>, usize), D3D12XError> {
+) -> Result<CollectedWriteJobs<'a>, D3D12XError> {
     let mut cursor = initial_len;
     let mut write_jobs = Vec::new();
+    let mut unchanged_commits = Vec::new();
     let mut unreadable_commits = Vec::new();
     for outcome in phase1 {
         match outcome {
@@ -293,69 +312,68 @@ fn collect_write_jobs<'a>(
                     end_offset,
                 });
             }
+            Phase1Outcome::Unchanged(commit) => unchanged_commits.push(commit),
             Phase1Outcome::Unreadable(commit) => unreadable_commits.push(commit),
             Phase1Outcome::Skip => {}
         }
     }
-    Ok((write_jobs, unreadable_commits, cursor))
+    Ok(CollectedWriteJobs {
+        write_jobs,
+        unchanged_commits,
+        unreadable_commits,
+        end_offset: cursor,
+    })
 }
 
-fn collect_phase2_packed(
+fn collect_changed_subresources(
     phase2: Vec<(usize, Phase2Outcome)>,
     candidates: &[UmaImageCandidate],
     layouts: &[PreparedImageLayout],
+    digest_commits: &mut Vec<ImageDigestCommit>,
     unreadable_commits: &mut Vec<ImageUnreadableCommit>,
-) -> Result<
-    (
-        Vec<crate::uma_image_sync::PendingImageUpload>,
-        Vec<ImageDigestCommit>,
-    ),
-    D3D12XError,
-> {
-    let mut uploads = Vec::new();
-    let mut digest_commits = Vec::new();
+) -> Vec<PackedSubresource> {
+    let mut changed = Vec::new();
     for (_, outcome) in phase2 {
         match outcome {
             Phase2Outcome::Packed {
                 idx,
                 base_offset,
                 digest,
+                subresource_digests,
             } => {
-                let base_u64 = u64::try_from(base_offset).map_err(|_| D3D12XError::OutOfMemory)?;
                 let cand = &candidates[idx];
-                match &layouts[idx].pack_plan {
-                    Some(ImagePackPlan::Linear(plan)) => {
-                        for sub in &plan.subresources {
-                            let mut upload = sub.upload;
-                            upload.buffer_offset = base_u64
-                                .checked_add(upload.buffer_offset)
-                                .ok_or(D3D12XError::OutOfMemory)?;
-                            uploads.push(upload);
-                        }
+                let layout = &layouts[idx];
+                let (Some(align), Some(plan)) = (layout.staging_align, layout.pack_plan.as_ref())
+                else {
+                    continue;
+                };
+                let previous = cand.last_subresource_digests.as_deref().unwrap_or_default();
+                let changed_before = changed.len();
+                for (sub_idx, (offset, byte_len, upload)) in plan.packed_subresources().enumerate()
+                {
+                    if previous.get(sub_idx) != Some(&subresource_digests[sub_idx]) {
+                        changed.push(PackedSubresource {
+                            upload,
+                            byte_offset: base_offset + offset,
+                            byte_len,
+                            align,
+                        });
                     }
-                    Some(ImagePackPlan::Tiled(plan)) => {
-                        for &sub_upload in &plan.uploads {
-                            let mut upload = sub_upload;
-                            upload.buffer_offset = base_u64
-                                .checked_add(upload.buffer_offset)
-                                .ok_or(D3D12XError::OutOfMemory)?;
-                            uploads.push(upload);
-                        }
-                    }
-                    None => continue,
                 }
                 digest_commits.push(ImageDigestCommit {
                     resource_handle: cand.resource_handle,
                     image: cand.gpu_image,
                     dirty_generation: cand.dirty_generation,
                     digest,
+                    subresource_digests: Some(subresource_digests),
+                    uploaded: changed.len() > changed_before,
                 });
             }
             Phase2Outcome::Unreadable(commit) => unreadable_commits.push(commit),
             Phase2Outcome::Skip => {}
         }
     }
-    Ok((uploads, digest_commits))
+    changed
 }
 
 pub(crate) fn pack_uma_image_candidates_prepared(
@@ -378,12 +396,16 @@ pub(crate) fn pack_uma_image_candidates_prepared(
         prepare_candidate_source(idx, &candidates[idx], &layouts[idx], has_calc, page_store)
     })?;
     let initial_len = bytes.len();
-    let (write_jobs, mut unreadable_commits, final_len) =
-        collect_write_jobs(phase1, layouts, initial_len)?;
+    let CollectedWriteJobs {
+        write_jobs,
+        unchanged_commits: mut digest_commits,
+        mut unreadable_commits,
+        end_offset: final_len,
+    } = collect_write_jobs(phase1, layouts, initial_len)?;
     let Some(job_count) = NonZeroUsize::new(write_jobs.len()) else {
         return Ok(PackedUmaImages {
             uploads: Vec::new(),
-            digest_commits: Vec::new(),
+            digest_commits,
             unreadable_commits,
         });
     };
@@ -436,11 +458,14 @@ pub(crate) fn pack_uma_image_candidates_prepared(
     };
     phase2.sort_unstable_by_key(|(order, _)| *order);
 
-    let (uploads, digest_commits) =
-        collect_phase2_packed(phase2, candidates, layouts, &mut unreadable_commits)?;
-    if uploads.is_empty() {
-        bytes.truncate(initial_len);
-    }
+    let changed = collect_changed_subresources(
+        phase2,
+        candidates,
+        layouts,
+        &mut digest_commits,
+        &mut unreadable_commits,
+    );
+    let uploads = compact_changed_subresources(bytes, initial_len, changed)?;
     Ok(PackedUmaImages {
         uploads,
         digest_commits,

@@ -148,6 +148,7 @@ pub(super) fn assert_direct_indirect_diagnostics(prefix_args: &[D3D12IndirectArg
     let translated = translate_recorded_ops(
         &mut dt.tables,
         TranslateOpsCtx {
+            pooled_raw_uma: &crate::raw_uma_bindings::PooledRawUmaBindings::default(),
             dev_handle: dev.handle,
             services: &services,
             page_store: None,

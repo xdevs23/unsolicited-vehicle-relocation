@@ -33,6 +33,22 @@ pub struct UploadTarget {
     pub tickets: QueueTicketSet,
 }
 
+impl UploadTarget {
+    #[must_use]
+    pub const fn accepts_staged_copy(&self) -> bool {
+        self.usage.contains(BufferUsageFlags::TRANSFER_DST)
+    }
+
+    #[must_use]
+    pub fn route_for_pending(&self, pending: QueueTicketSet) -> UploadRoute {
+        if pending.is_empty() || !self.accepts_staged_copy() {
+            self.route
+        } else {
+            UploadRoute::StagedCopy
+        }
+    }
+}
+
 pub fn map_buffer_usage(usage: BufferUsageFlags) -> vk::BufferUsageFlags {
     let mut out = vk::BufferUsageFlags::empty();
     let pairs = [

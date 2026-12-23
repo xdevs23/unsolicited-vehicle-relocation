@@ -44,9 +44,9 @@ pub(crate) struct DrawHarness {
     rt: CreatedComObject,
     rtv_heap: CreatedComObject,
     pub rtv_cpu: u64,
-    pso: CreatedComObject,
+    pub pso: CreatedComObject,
     pub queue: CreatedComObject,
-    alloc: CreatedComObject,
+    pub alloc: CreatedComObject,
     pub cmd: CreatedComObject,
 }
 

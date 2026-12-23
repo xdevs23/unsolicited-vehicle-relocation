@@ -429,23 +429,25 @@ impl D3D12TablesActor {
             MaterializeTablesMsg::PrepareRawUmaHeapSpans {
                 dev_handle,
                 recorded_ops,
+                bound_slices,
                 reply,
             } => {
                 reply.send(prepare_raw_uma_heap_spans_on_tables(
                     &self.tables,
                     dev_handle,
                     &recorded_ops,
+                    bound_slices,
                 ));
             }
             MaterializeTablesMsg::CommitRawUmaHeapSpans {
                 dev_handle,
-                spans,
+                commit,
                 reply,
             } => {
                 reply.send(commit_raw_uma_heap_spans_on_tables(
                     &mut self.tables,
                     dev_handle,
-                    spans,
+                    commit,
                 ));
             }
         }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use uvr_actor::{ActorHandle, Intake, ReplyReceiver, ReplySender, spawn};
-use uvr_gfx_core::{QueueRole, RecordedGpuOp};
+use uvr_gfx_core::{QueueRole, RecordedGpuOp, SubmissionTicket};
 
 use super::{
     BdaSupport, MockControlMsg, MockExecutionMsg, MockGpuActor, MockGpuMsg, MockGpuMutation,
@@ -105,6 +105,10 @@ impl MockGpuHandle {
 
     pub fn set_completed_point(&self, point: u64) {
         self.mutate(MockGpuMutation::SetCompletedPoint(point));
+    }
+
+    pub fn stage_next_upload_with(&self, ticket: SubmissionTicket) {
+        self.mutate(MockGpuMutation::StageNextUploadWith(ticket));
     }
 
     pub fn set_role_completed_point(&self, role: QueueRole, point: u64) {

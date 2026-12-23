@@ -21,7 +21,7 @@ use crate::rootsig::{
     DescriptorRangeModel, RootParameterKind, RootParameterModel, RootSignatureModel,
     RootSignatureVersion,
 };
-use crate::state::{BoundRootView, RecordedCmdOp, RootViewSource};
+use crate::state::{BoundRootView, RecordedCmdOp, RootViewKind, RootViewSource};
 use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
@@ -384,10 +384,12 @@ fn bundle_deferred_and_overlay_graphics_root_constants_tables_and_views_merge_wi
         vec![
             BoundRootView {
                 param_index: 3,
+                kind: RootViewKind::Cbv,
                 source: RootViewSource::RawUma { gpu_va: 0x3000 },
             },
             BoundRootView {
                 param_index: 5,
+                kind: RootViewKind::Srv,
                 source: RootViewSource::RawUma { gpu_va: 0x5000 },
             },
         ]
@@ -467,10 +469,12 @@ fn bundle_compute_dispatch_inherits_and_carries_back_root_sig_constants_tables_a
     let expected_views = vec![
         BoundRootView {
             param_index: 3,
+            kind: RootViewKind::Cbv,
             source: RootViewSource::RawUma { gpu_va: 0x8300 },
         },
         BoundRootView {
             param_index: 5,
+            kind: RootViewKind::Srv,
             source: RootViewSource::RawUma { gpu_va: 0x8500 },
         },
     ];

@@ -90,12 +90,11 @@ fn call_placed_srv(
 }
 
 fn decode_slot(buf: &GuestBuffer, slot_index: usize) -> Option<DescriptorSlotState> {
-    let Some(bytes) = buf.read_at(slot_index * 32, 32) else {
-        panic!("failed reading descriptor slot {slot_index}");
-    };
-    let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) else {
-        panic!("descriptor slot length mismatch");
-    };
+    let bytes = buf
+        .read_at(slot_index * 32, 32)
+        .unwrap_or_else(|| panic!("failed reading descriptor slot {slot_index}"));
+    let arr = <[u8; 32]>::try_from(bytes.as_slice())
+        .unwrap_or_else(|_| panic!("descriptor slot length mismatch"));
     decode_raw_descriptor_bytes_with_va(arr, |_| None)
 }
 
@@ -194,6 +193,7 @@ fn placed_srv_buffer_resolves_raw_uma_va_and_existing_placed_buffer() {
     let expected_raw = CbvSrvUavDescriptor::RawUmaBuffer {
         gpu_va: raw_va + 128,
         size: 512,
+        is_uav: false,
         element: raw_element(32),
     };
     assert_eq!(fx.tracked(0), Some(expected_raw));

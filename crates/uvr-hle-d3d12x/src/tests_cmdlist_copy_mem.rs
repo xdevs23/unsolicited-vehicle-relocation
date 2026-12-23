@@ -221,19 +221,21 @@ fn copy_memory_slot_62_validates_args_bounds_and_cmdlist_state() {
 #[test]
 fn copy_memory_slot_62_resolves_va_offsets_syncs_uma_src_and_tracks_gpu_written_dst() {
     let h = CopyMemHarness::new();
-    let src_mem = guest_buf_filled(4096, 0xAA);
-    let dst_mem = guest_buf_filled(4096, 0x11);
-    let sink_mem = guest_buf_filled(4096, 0x00);
+    let src_mem = crate::tests_raw_uma_bound_fixture::PageAlignedGuestBuffer::new(1);
+    let dst_mem = crate::tests_raw_uma_bound_fixture::PageAlignedGuestBuffer::new(1);
+    let sink_mem = crate::tests_raw_uma_bound_fixture::PageAlignedGuestBuffer::new(1);
+    assert!(src_mem.write_at(0, &[0xAA; 4096]));
+    assert!(dst_mem.write_at(0, &[0x11; 4096]));
 
-    let src_res = h.placed_buffer(src_mem.addr(), 4096);
-    let dst_res = h.placed_buffer(dst_mem.addr(), 4096);
-    let sink_res = h.placed_buffer(sink_mem.addr(), 4096);
+    let src_res = h.placed_buffer(src_mem.va(), 4096);
+    let dst_res = h.placed_buffer(dst_mem.va(), 4096);
+    let sink_res = h.placed_buffer(sink_mem.va(), 4096);
 
     ok_slot(
         &h.module,
         h.cmd,
         62,
-        &[dst_mem.addr() + 64, src_mem.addr() + 128, 96, 0x3],
+        &[dst_mem.va() + 64, src_mem.va() + 128, 96, 0x3],
     );
     h.execute_live();
 

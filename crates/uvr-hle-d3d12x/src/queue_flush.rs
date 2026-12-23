@@ -21,6 +21,7 @@ use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::global_va_table::recorded_ops_use_global_va_table;
 use crate::queue_ops_query::{resolve_buffer_resource_va, resolve_copy_memory_dst};
+use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::raw_uma_heap_buffers::RawUmaHeapSpan;
 use crate::resource_heap_sync::collect_resource_heap_handles;
 use crate::state::{
@@ -205,6 +206,13 @@ impl FlushCollector<'_> {
         Ok(())
     }
 
+    fn push_pooled_raw_uma(&mut self, pooled: &PooledRawUmaBindings) -> Result<(), D3D12XError> {
+        for (span, gpu_va, size) in pooled.buffer_slices().chain(pooled.root_view_slices()) {
+            self.push_raw_uma_span_range(span, gpu_va - span.base_va, Some(size), true)?;
+        }
+        Ok(())
+    }
+
     fn push_raw_uma_heap_spans(&mut self) -> Result<(), D3D12XError> {
         let Some(dev) = self.tables.devices.get(&self.dev_handle) else {
             return Ok(());
@@ -212,7 +220,7 @@ impl FlushCollector<'_> {
         if dev.raw_uma_heap_buffers.is_empty() {
             return Ok(());
         }
-        for &span in dev.raw_uma_heap_buffers.spans() {
+        for &span in dev.raw_uma_heap_buffers.resource_heap_spans() {
             self.push_raw_uma_span_range(span, 0, None, true)?;
         }
         Ok(())
@@ -404,6 +412,7 @@ pub(crate) fn snapshot_source_flushes(
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
     live_guest_mem: bool,
+    pooled_raw_uma: &PooledRawUmaBindings,
     desc_cache: &mut DescriptorTableCache,
 ) -> Result<SourceFlushSnapshot, D3D12XError> {
     let mut collector = FlushCollector {
@@ -419,6 +428,7 @@ pub(crate) fn snapshot_source_flushes(
     if recorded_ops_use_global_va_table(tables, dev_handle, recorded_ops) {
         collector.push_global_va_buffers()?;
     }
+    collector.push_pooled_raw_uma(pooled_raw_uma)?;
     let heap_handles = collect_resource_heap_handles(tables, dev_handle, recorded_ops);
     if !heap_handles.is_empty() {
         collector.push_resource_heap_buffers(&heap_handles)?;

@@ -2,6 +2,8 @@
 
 #[path = "staging_batch_test_env.rs"]
 mod env;
+#[path = "staging_batch_overlap_tests.rs"]
+mod overlap_tests;
 
 use uvr_gfx_core::{
     BufferUsageFlags, GfxError, QueueRole, StagingUploadResult, SubmissionTicket, UploadRoute,

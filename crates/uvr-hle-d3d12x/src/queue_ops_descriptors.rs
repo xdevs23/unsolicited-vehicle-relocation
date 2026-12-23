@@ -13,10 +13,9 @@ use crate::descriptor_mem::{SamplerSlotState, read_heap_slot_sampler};
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::queue_ops_draw::DrawTranslateCtx;
 use crate::state::{
-    BoundRootView, CbvSrvUavDescriptor, DescriptorHeapState, ObjectTables, RootViewSource,
+    BoundRootView, CbvSrvUavDescriptor, DescriptorHeapState, RootViewSource,
     resource_table_scan_limit, table_scan_limit,
 };
-use crate::uma_mirror::UmaStagingView;
 
 pub(crate) struct WriteCollector {
     pub(crate) writes: Vec<DescriptorBindingWrite>,
@@ -233,8 +232,7 @@ const fn buf_ref(buffer: BufferHandle, offset: u64, range: u64) -> DescriptorRes
 }
 
 fn resolve_descriptor_resource(
-    tables: &ObjectTables,
-    uma_staging: Option<UmaStagingView<'_>>,
+    ctx: DrawTranslateCtx<'_>,
     desc: CbvSrvUavDescriptor,
 ) -> Option<(u32, DescriptorResourceRef, BufferElement)> {
     match desc {
@@ -245,7 +243,7 @@ fn resolve_descriptor_resource(
             element,
             ..
         } => {
-            let res = tables.resources.get(&resource_handle)?;
+            let res = ctx.tables.resources.get(&resource_handle)?;
             let buffer = res.gpu_buffer?;
             let remaining = res.byte_size.saturating_sub(offset).max(1);
             let range = if size == 0 {
@@ -259,8 +257,9 @@ fn resolve_descriptor_resource(
             gpu_va,
             size,
             element,
+            ..
         } => {
-            let (buffer, offset) = uma_staging?.resolve(gpu_va, size)?;
+            let (buffer, offset) = ctx.resolve_raw_descriptor(gpu_va, size)?;
             Some((0, buf_ref(buffer, offset, size.max(1)), element))
         }
         CbvSrvUavDescriptor::Image {
@@ -268,7 +267,7 @@ fn resolve_descriptor_resource(
             is_uav,
             view,
         } => {
-            let image = tables.resources.get(&resource_handle)?.gpu_image?;
+            let image = ctx.tables.resources.get(&resource_handle)?.gpu_image?;
             let set = if is_uav { 3 } else { 1 };
             Some((
                 set,
@@ -313,8 +312,7 @@ fn append_root_view_writes(
                 })
             }
             (RootViewPass::RawUma, RootViewSource::RawUma { gpu_va }) => ctx
-                .uma_staging
-                .and_then(|s| s.resolve_root_view(gpu_va))
+                .resolve_raw_root_view(gpu_va)
                 .map(|(buffer, offset, range)| (0, buf_ref(buffer, offset, range))),
             _ => None,
         };
@@ -352,9 +350,7 @@ fn append_resource_table_entries(
         }) else {
             continue;
         };
-        if let Some((set, resource, element)) =
-            resolve_descriptor_resource(ctx.tables, ctx.uma_staging, desc)
-        {
+        if let Some((set, resource, element)) = resolve_descriptor_resource(ctx, desc) {
             out.push_with_element(set, binding, resource, element);
         }
     }

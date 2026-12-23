@@ -43,6 +43,7 @@ fn raw_uma_desc(gpu_va: u64, size: u64) -> CbvSrvUavDescriptor {
     CbvSrvUavDescriptor::RawUmaBuffer {
         gpu_va,
         size,
+        is_uav: false,
         element: raw_element(16),
     }
 }

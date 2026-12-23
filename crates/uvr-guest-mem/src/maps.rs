@@ -95,6 +95,29 @@ impl ReadableVmaMap {
         let idx = self.ranges.partition_point(|&(s, _)| s < end);
         idx > 0 && self.ranges[idx - 1].1 > start
     }
+
+    #[must_use]
+    pub fn readable_subranges(&self, start: u64, len: u64) -> Vec<(u64, u64)> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let Some(end) = start.checked_add(len) else {
+            return Vec::new();
+        };
+        let idx = self.ranges.partition_point(|&(_, e)| e <= start);
+        let mut out = Vec::new();
+        for &(vma_start, vma_end) in &self.ranges[idx..] {
+            if vma_start >= end {
+                break;
+            }
+            let s = vma_start.max(start);
+            let e = vma_end.min(end);
+            if e > s {
+                out.push((s, e));
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -136,6 +159,14 @@ mod tests {
         assert!(map.overlaps_range(0x3000, 0x2001));
         assert!(map.overlaps_range(0x0, 0x1_0000));
         assert!(!map.overlaps_range(0x8000, 0x1000));
+        assert_eq!(
+            map.readable_subranges(0x0, 0xA000),
+            vec![(0x1000, 0x3000), (0x5000, 0x8000)]
+        );
+        assert_eq!(
+            map.readable_subranges(0x2000, 0x4000),
+            vec![(0x2000, 0x3000), (0x5000, 0x6000)]
+        );
     }
 
     #[test]

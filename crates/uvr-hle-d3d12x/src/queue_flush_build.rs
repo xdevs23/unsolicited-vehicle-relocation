@@ -5,7 +5,7 @@ use std::sync::Arc;
 use uvr_gfx_core::{BufferHandle, GraphicsDevice};
 
 use crate::buffer_page_sync::{
-    BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun, BufferRunData,
+    BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun, BufferRunData, FlushSourceKind,
     coalesce_page_ranges, subtract_page_ranges,
 };
 use crate::error::D3D12XError;
@@ -105,6 +105,10 @@ pub(super) fn build_flush_candidates(
                 gpu_device: item.target.gpu_device,
                 gpu_buffer: item.target.gpu_buffer,
                 byte_size: item.target.byte_size,
+                source_kind: match item.target.source {
+                    PendingSyncSource::Resource(_) => FlushSourceKind::Resource,
+                    PendingSyncSource::RawUmaSpan(_) => FlushSourceKind::ProbedRawSpan,
+                },
                 dirty_generation: sync.map_or(0, |s| s.dirty_generation),
                 remap_seq: sync.map_or(0, |s| s.remap_seq),
                 prev_digests: sync.map(|s| Arc::clone(&s.page_digests)),

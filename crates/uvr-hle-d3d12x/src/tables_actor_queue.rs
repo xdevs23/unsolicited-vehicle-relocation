@@ -131,8 +131,11 @@ impl D3D12TablesActor {
                 spans,
                 reply,
             } => {
-                invalidate_remapped_uma_resources_on_tables(&mut self.tables, dev_handle, &spans);
-                reply.send(());
+                reply.send(invalidate_remapped_uma_resources_on_tables(
+                    &mut self.tables,
+                    dev_handle,
+                    &spans,
+                ));
             }
             QueueTablesMsg::PreparePresent {
                 handle,

@@ -438,6 +438,10 @@ impl XMemArena {
             }
         }
 
+        self.with_write_log_batch(|arena| arena.commit_applied_slots(applied))
+    }
+
+    fn commit_applied_slots(&mut self, applied: Vec<AppliedPhysicalSlot>) -> Result<(), XmemError> {
         let mut remapped_ranges = Vec::with_capacity(applied.len());
         for slot in applied {
             let next = match slot.new_pfn {

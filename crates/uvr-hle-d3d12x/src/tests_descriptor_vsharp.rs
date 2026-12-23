@@ -34,6 +34,7 @@ use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurf
 use crate::tests::render_present_tests::{ok_slot, tex2d_desc};
 use crate::tests::{create_device_with_iid, make_proxy, ptr_u64};
 use crate::tests_buffer_element::packed_float_element;
+use crate::tests_raw_uma_bound_fixture::uploaded_descriptor_bytes;
 
 const LIVE_CTX: ComInvokeContext = ComInvokeContext {
     has_host_allocator: true,
@@ -241,6 +242,7 @@ fn decode_gfx10_vsharp_with_stride_zero_stride_and_vertex_rejection() {
             CbvSrvUavDescriptor::RawUmaBuffer {
                 gpu_va,
                 size,
+                is_uav: false,
                 element: packed_float_element(stride),
             },
         ))
@@ -356,6 +358,7 @@ fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounde
                 CbvSrvUavDescriptor::RawUmaBuffer {
                     gpu_va: uma_va,
                     size: 480,
+                    is_uav: false,
                     element: packed_float_element(16),
                 },
             ),
@@ -429,17 +432,19 @@ fn draw_uses_pipeline_slot_limit_to_bind_mixed_zeroed_uvrd_and_vsharp_uma_table(
         panic!("missing srv_tex GPU image");
     };
     assert_eq!(snap.uploads.len(), 1);
-    assert_eq!(snap.uploads[0].2, uma_payload);
-    let staging_buf = snap.uploads[0].0;
+    let uma_buffer = snap.uploads[0].0;
     let binds: Vec<BindDescriptorsOp> = snap
         .submitted_ops
-        .into_iter()
+        .iter()
         .filter_map(|op| match op {
-            RecordedGpuOp::BindDescriptors(b) => Some(b),
+            RecordedGpuOp::BindDescriptors(b) => Some(b.clone()),
             _ => None,
         })
         .collect();
     assert_eq!(binds.len(), 1);
+    let (uma_offset, uma_bytes) =
+        uploaded_descriptor_bytes(&snap, &binds[0].writes, uma_buffer, uma_payload.len());
+    assert_eq!(uma_bytes, uma_payload);
     assert_eq!(
         binds[0].writes,
         vec![
@@ -455,8 +460,8 @@ fn draw_uses_pipeline_slot_limit_to_bind_mixed_zeroed_uvrd_and_vsharp_uma_table(
                 set: 0,
                 binding: 2,
                 resource: DescriptorResourceRef::Buffer {
-                    buffer: staging_buf,
-                    offset: 0,
+                    buffer: uma_buffer,
+                    offset: uma_offset,
                     range: 480,
                 },
             },

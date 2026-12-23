@@ -22,9 +22,12 @@ use crate::abi::{
 };
 use crate::buffer_page_sync::BUFFER_SYNC_PAGE_SIZE;
 use crate::error::D3D12XError;
+use crate::raw_uma_bindings::plan_bound_slice_page_ranges;
 use crate::resource_heap_sync::collect_resource_heap_handles;
-use crate::state::{CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp};
+use crate::state::{CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp, evict_map_key};
+use crate::uma_image_chunks::uma_image_chunk_budget_bytes;
 use crate::uma_read::probe_live_uma_ranges;
+use crate::uma_upload_pipeline::is_memory_pressure_elevated;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UncoveredHeapStaging {
@@ -76,34 +79,45 @@ pub(crate) fn collect_uncovered_resource_heap_raw_uma_slices(
 pub(crate) struct RawUmaHeapSpanPrep {
     pub(crate) gpu_device: Arc<dyn GraphicsDevice>,
     pub(crate) uncovered_slices: BTreeSet<(u64, u64)>,
+    pub(crate) bound_slices: Vec<(u64, u64)>,
     pub(crate) existing_intervals: Vec<(u64, u64)>,
+    pub(crate) bound_only_bytes: u64,
     pub(crate) has_staging_only_slices: bool,
+}
+
+pub(crate) struct RawUmaHeapSpanCommit {
+    pub(crate) spans: Vec<(RawUmaHeapSpan, bool)>,
+    pub(crate) evict_bound_cap: Option<u64>,
 }
 
 pub(crate) fn prepare_raw_uma_heap_spans_on_tables(
     tables: &ObjectTables,
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
+    mut bound_slices: Vec<(u64, u64)>,
 ) -> Option<RawUmaHeapSpanPrep> {
     let dev = tables.devices.get(&dev_handle)?;
     let gpu_device = dev.gpu_device.as_ref().map(Arc::clone)?;
     let caps = gpu_device.capabilities();
-    if !caps
-        .features
-        .contains(GpuFeatureFlags::RESOURCE_HEAP_INDEXING)
-        || caps.max_resource_heap_descriptors() == 0
-    {
-        return None;
-    }
     let (_, max_buffer_size) = raw_uma_span_limits(caps);
     let mut stageable_slices = BTreeSet::new();
-    collect_uncovered_resource_heap_raw_uma_slices(
-        tables,
-        dev_handle,
-        recorded_ops,
-        max_buffer_size,
-        &mut stageable_slices,
-    );
+    if caps
+        .features
+        .contains(GpuFeatureFlags::RESOURCE_HEAP_INDEXING)
+        && caps.max_resource_heap_descriptors() > 0
+    {
+        collect_uncovered_resource_heap_raw_uma_slices(
+            tables,
+            dev_handle,
+            recorded_ops,
+            max_buffer_size,
+            &mut stageable_slices,
+        );
+    }
+    bound_slices.retain(|&(gpu_va, size)| {
+        is_page_span_eligible_raw_uma_slice(gpu_va, size, max_buffer_size)
+            && dev.raw_uma_heap_buffers.resolve(gpu_va, size).is_none()
+    });
     let mut uncovered_slices = BTreeSet::new();
     let mut has_staging_only_slices = false;
     for (gpu_va, size) in stageable_slices {
@@ -113,14 +127,17 @@ pub(crate) fn prepare_raw_uma_heap_spans_on_tables(
             has_staging_only_slices = true;
         }
     }
-    if uncovered_slices.is_empty() {
+    if uncovered_slices.is_empty() && bound_slices.is_empty() {
         return None;
     }
     let existing_intervals = dev.raw_uma_heap_buffers.existing_intervals();
+    let bound_only_bytes = dev.raw_uma_heap_buffers.bound_only_bytes();
     Some(RawUmaHeapSpanPrep {
         gpu_device,
         uncovered_slices,
+        bound_slices,
         existing_intervals,
+        bound_only_bytes,
         has_staging_only_slices,
     })
 }
@@ -128,17 +145,24 @@ pub(crate) fn prepare_raw_uma_heap_spans_on_tables(
 pub(crate) fn commit_raw_uma_heap_spans_on_tables(
     tables: &mut ObjectTables,
     dev_handle: u64,
-    spans: Vec<RawUmaHeapSpan>,
+    commit: RawUmaHeapSpanCommit,
 ) -> Vec<BufferHandle> {
     let Some(dev) = tables.devices.get_mut(&dev_handle) else {
-        return spans.into_iter().map(|span| span.buffer).collect();
+        return commit
+            .spans
+            .into_iter()
+            .map(|(span, _)| span.buffer)
+            .collect();
     };
     let mut redundant = Vec::new();
     let mut newly_inserted = RawUmaHeapBufferPool::default();
-    for span in spans {
-        if dev.raw_uma_heap_buffers.try_insert(span) {
+    for (span, in_resource_heap) in commit.spans {
+        if dev
+            .raw_uma_heap_buffers
+            .try_insert_with_kind(span, in_resource_heap)
+        {
             dev.buffer_refcounts.extend([(span.buffer, 1)]);
-            let inserted = newly_inserted.try_insert(span);
+            let inserted = newly_inserted.try_insert_with_kind(span, in_resource_heap);
             debug_assert!(inserted);
         } else {
             redundant.push(span.buffer);
@@ -155,11 +179,19 @@ pub(crate) fn commit_raw_uma_heap_spans_on_tables(
             }
             let mut newly_covered = Vec::new();
             heap.uncovered_raw_uma_slots.retain(|&slot_idx| {
-                let covered = matches!(
-                    heap.decoded_guest_slots.get(&slot_idx),
+                let covered = match heap.decoded_guest_slots.get(&slot_idx) {
                     Some(&CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size, .. })
-                        if newly_inserted.resolve(gpu_va, size).is_some()
-                );
+                        if newly_inserted.resolve(gpu_va, size).is_some() =>
+                    {
+                        let upgraded = dev
+                            .raw_uma_heap_buffers
+                            .mark_in_resource_heap(gpu_va, size)
+                            .is_some();
+                        debug_assert!(upgraded);
+                        true
+                    }
+                    _ => false,
+                };
                 if covered {
                     newly_covered.push(slot_idx);
                 }
@@ -167,6 +199,14 @@ pub(crate) fn commit_raw_uma_heap_spans_on_tables(
             });
             heap.dirty_resource_slots.extend(newly_covered);
         }
+    }
+    if let Some(cap) = commit.evict_bound_cap {
+        let evicted = dev.raw_uma_heap_buffers.evict_lru_bound_only(cap);
+        for &buf in &evicted {
+            evict_map_key(&mut dev.buffer_refcounts, &buf);
+            evict_map_key(&mut dev.buffer_sync, &buf);
+        }
+        redundant.extend(evicted);
     }
     redundant
 }
@@ -212,13 +252,17 @@ fn filter_and_probe_page_ranges(
 
 fn create_planned_span_buffers(
     gpu_dev: &dyn GraphicsDevice,
-    planned: &[(u64, u64)],
-) -> Result<(Vec<RawUmaHeapSpan>, bool), D3D12XError> {
+    planned: &[(u64, u64, bool)],
+) -> Result<(Vec<(RawUmaHeapSpan, bool)>, bool), D3D12XError> {
     if planned.is_empty() {
         return Ok((Vec::new(), false));
     }
-    let mut usage =
-        BufferUsageFlags::STORAGE | BufferUsageFlags::TRANSFER_SRC | BufferUsageFlags::TRANSFER_DST;
+    let mut usage = BufferUsageFlags::STORAGE
+        | BufferUsageFlags::UNIFORM
+        | BufferUsageFlags::VERTEX
+        | BufferUsageFlags::INDEX
+        | BufferUsageFlags::TRANSFER_SRC
+        | BufferUsageFlags::TRANSFER_DST;
     if gpu_dev
         .capabilities()
         .features
@@ -229,9 +273,9 @@ fn create_planned_span_buffers(
     let mut valid_planned = Vec::with_capacity(planned.len());
     let mut descs = Vec::with_capacity(planned.len());
     let mut any_failed = false;
-    for &(base_va, byte_size) in planned {
+    for &(base_va, byte_size, in_resource_heap) in planned {
         if let Some(size) = NonZeroU64::new(byte_size) {
-            valid_planned.push((base_va, byte_size));
+            valid_planned.push((base_va, byte_size, in_resource_heap));
             descs.push(BufferDesc {
                 size,
                 usage,
@@ -258,13 +302,16 @@ fn create_planned_span_buffers(
         return Err(D3D12XError::from(GfxError::AllocatorStateCorrupted));
     }
     let mut created = Vec::with_capacity(results.len());
-    for ((base_va, byte_size), res) in valid_planned.into_iter().zip(results) {
+    for ((base_va, byte_size, in_resource_heap), res) in valid_planned.into_iter().zip(results) {
         match res {
-            Ok(buffer) => created.push(RawUmaHeapSpan {
-                base_va,
-                byte_size,
-                buffer,
-            }),
+            Ok(buffer) => created.push((
+                RawUmaHeapSpan {
+                    base_va,
+                    byte_size,
+                    buffer,
+                },
+                in_resource_heap,
+            )),
             Err(err) => {
                 any_failed = true;
                 eprintln!(
@@ -280,45 +327,87 @@ pub(crate) fn materialize_resource_heap_raw_uma_spans(
     inner: &D3D12XInner,
     dev_handle: u64,
     recorded_ops: Arc<[RecordedCmdOp]>,
+    bound_slices: Vec<(u64, u64)>,
 ) -> Result<UncoveredHeapStaging, D3D12XError> {
-    let Some(prep) = inner
-        .tables
-        .prepare_raw_uma_heap_spans(dev_handle, recorded_ops)?
+    let Some(prep) =
+        inner
+            .tables
+            .prepare_raw_uma_heap_spans(dev_handle, recorded_ops, bound_slices)?
     else {
         return Ok(UncoveredHeapStaging::Collect);
     };
-    let fallback_mode = if prep.has_staging_only_slices {
+    let fallback_mode = if prep.has_staging_only_slices || prep.uncovered_slices.is_empty() {
         UncoveredHeapStaging::Collect
     } else {
         UncoveredHeapStaging::Skip
     };
     let (max_span_bytes, max_buffer_size) = raw_uma_span_limits(prep.gpu_device.capabilities());
     let page_store = inner.physical_page_store();
-    let readable = filter_and_probe_page_ranges(
+    let heap_readable = filter_and_probe_page_ranges(
         &prep.uncovered_slices,
         max_buffer_size,
         page_store.as_deref(),
     )?;
-    if readable.is_empty() {
-        return Ok(fallback_mode);
+    let mut bound_readable = if prep.bound_slices.is_empty() {
+        Vec::new()
+    } else {
+        plan_bound_slice_page_ranges(&prep.bound_slices, max_buffer_size, page_store.as_deref())?
+    };
+    let mut evict_bound_cap = None;
+    if !bound_readable.is_empty() {
+        if is_memory_pressure_elevated(prep.gpu_device.as_ref()) {
+            bound_readable.clear();
+            if prep.bound_only_bytes > 0 {
+                evict_bound_cap = Some(0);
+            }
+        } else {
+            evict_bound_cap = Some(uma_image_chunk_budget_bytes(prep.gpu_device.capabilities()));
+        }
     }
-    let planned = plan_raw_uma_heap_spans(
-        readable,
+    let heap_planned = plan_raw_uma_heap_spans(
+        heap_readable,
         &prep.existing_intervals,
         max_span_bytes,
         max_buffer_size,
     );
+    let mut combined_existing = prep.existing_intervals;
+    combined_existing.extend(
+        heap_planned
+            .iter()
+            .map(|&(base, size)| (base, base.saturating_add(size))),
+    );
+    crate::buffer_page_sync::coalesce_page_ranges(&mut combined_existing);
+    bound_readable.retain(|&(start, end)| {
+        !heap_planned
+            .iter()
+            .any(|&(h_base, h_size)| start >= h_base && end <= h_base.saturating_add(h_size))
+    });
+    let bound_planned = plan_raw_uma_heap_spans(
+        bound_readable,
+        &combined_existing,
+        max_span_bytes,
+        max_buffer_size,
+    );
+    let mut planned = Vec::with_capacity(heap_planned.len() + bound_planned.len());
+    planned.extend(heap_planned.into_iter().map(|(b, s)| (b, s, true)));
+    planned.extend(bound_planned.into_iter().map(|(b, s)| (b, s, false)));
     let (created, any_failed) = create_planned_span_buffers(prep.gpu_device.as_ref(), &planned)?;
     let staging_mode = if any_failed {
         UncoveredHeapStaging::Collect
     } else {
         fallback_mode
     };
-    if created.is_empty() {
+    if created.is_empty() && evict_bound_cap.is_none() {
         return Ok(staging_mode);
     }
-    let created_handles: Vec<BufferHandle> = created.iter().map(|span| span.buffer).collect();
-    let redundant = match inner.tables.commit_raw_uma_heap_spans(dev_handle, created) {
+    let created_handles: Vec<BufferHandle> = created.iter().map(|(span, _)| span.buffer).collect();
+    let redundant = match inner.tables.commit_raw_uma_heap_spans(
+        dev_handle,
+        RawUmaHeapSpanCommit {
+            spans: created,
+            evict_bound_cap,
+        },
+    ) {
         Ok(redundant) => redundant,
         Err(err) => {
             for buf in created_handles {

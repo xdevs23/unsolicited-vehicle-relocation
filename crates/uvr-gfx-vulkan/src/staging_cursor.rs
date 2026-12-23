@@ -75,6 +75,30 @@ impl RingCursor {
     }
 
     #[must_use]
+    pub(crate) fn growth_target(
+        &self,
+        desired_bytes: u64,
+        max_capacity: u64,
+        grow_when_idle: bool,
+    ) -> Option<u64> {
+        if self.capacity >= max_capacity {
+            return None;
+        }
+        let in_flight = self.in_flight_bytes();
+        if in_flight == 0 {
+            return (grow_when_idle && desired_bytes > self.capacity)
+                .then(|| desired_bytes.min(max_capacity));
+        }
+        let wrap_safe_bytes = desired_bytes.saturating_mul(2);
+        (self.capacity.saturating_sub(in_flight) < wrap_safe_bytes).then(|| {
+            in_flight
+                .saturating_add(wrap_safe_bytes)
+                .max(self.capacity.saturating_mul(2))
+                .min(max_capacity)
+        })
+    }
+
+    #[must_use]
     pub fn last_ticket(&self) -> Option<SubmissionTicket> {
         self.in_flight.back().map(|batch| batch.ticket)
     }
@@ -349,5 +373,26 @@ mod tests {
             Err(GfxError::AllocatorStateCorrupted)
         );
         assert_eq!(new_ring.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn grows_past_in_flight_batches_instead_of_waiting_until_capacity_limit() {
+        let mut cursor = RingCursor::new(1024);
+        assert_eq!(cursor.growth_target(1024, 8192, true), None);
+        assert_eq!(cursor.growth_target(2048, 8192, true), Some(2048));
+        assert_eq!(cursor.growth_target(2048, 8192, false), None);
+
+        let mut batch = cursor.begin_batch();
+        assert_eq!(
+            cursor.reserve_in_batch(&mut batch, 512, 64, 64),
+            Ok(SlotAttempt::Reserved { phys_offset: 0 })
+        );
+        assert_eq!(cursor.commit_built_batch(ticket(1), batch), Ok(()));
+
+        assert_eq!(cursor.growth_target(256, 8192, false), None);
+        assert_eq!(cursor.growth_target(257, 8192, false), Some(2048));
+        assert_eq!(cursor.growth_target(2048, 8192, true), Some(4608));
+        assert_eq!(cursor.growth_target(8192, 8192, true), Some(8192));
+        assert_eq!(cursor.growth_target(8192, 1024, true), None);
     }
 }

@@ -12,26 +12,47 @@ use super::log::{DIRTY_VA_LOG_MAX_EPOCHS, DirtyTrackLogState};
 #[cfg(target_os = "linux")]
 use super::{ArmedPageSpan, BufferSyncCommits, UmaDirtyTracker, update_armed_spans};
 #[cfg(target_os = "linux")]
-use crate::buffer_page_sync::{
-    BUFFER_SYNC_PAGE_LEN, BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun,
-    BufferRunData, SourceFlushSnapshot, commit_uma_buffer_sync, resolve_source_flushes,
+use crate::{
+    buffer_page_sync::{
+        BUFFER_SYNC_PAGE_LEN, BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun,
+        BufferRunData, SourceFlushSnapshot, commit_uma_buffer_sync, resolve_source_flushes,
+    },
+    descriptor_table_cache::DescriptorTableCache,
+    fast_views::FastTableViews,
+    queue_flush::snapshot_source_flushes,
+    raw_uma_bindings::PooledRawUmaBindings,
+    raw_uma_heap_buffers::{
+        RawUmaHeapSpan, RawUmaHeapSpanCommit, commit_raw_uma_heap_spans_on_tables,
+    },
+    state::{DeviceState, ObjectTables, RecordedCmdOp},
+    tests_guarded_pages::GuardedPages,
+    tests_raw_uma_heap_buffers::{make_dispatch_op, make_resource_heap},
+    tests_uma_dirty_track::{CountingLivePageStore, buffer_handle, make_mock_device},
 };
+
 #[cfg(target_os = "linux")]
-use crate::descriptor_table_cache::DescriptorTableCache;
+fn commit_heap_spans(tables: &mut ObjectTables, dev: u64, spans: Vec<RawUmaHeapSpan>) {
+    let commit = RawUmaHeapSpanCommit {
+        spans: spans.into_iter().map(|s| (s, true)).collect(),
+        evict_bound_cap: None,
+    };
+    assert_eq!(
+        commit_raw_uma_heap_spans_on_tables(tables, dev, commit),
+        Vec::new()
+    );
+}
+
 #[cfg(target_os = "linux")]
-use crate::fast_views::FastTableViews;
-#[cfg(target_os = "linux")]
-use crate::queue_flush::snapshot_source_flushes;
-#[cfg(target_os = "linux")]
-use crate::raw_uma_heap_buffers::{RawUmaHeapSpan, commit_raw_uma_heap_spans_on_tables};
-#[cfg(target_os = "linux")]
-use crate::state::{DeviceState, ObjectTables};
-#[cfg(target_os = "linux")]
-use crate::tests_guarded_pages::GuardedPages;
-#[cfg(target_os = "linux")]
-use crate::tests_raw_uma_heap_buffers::{make_dispatch_op, make_resource_heap};
-#[cfg(target_os = "linux")]
-use crate::tests_uma_dirty_track::{CountingLivePageStore, buffer_handle, make_mock_device};
+fn snapshot_heap_flushes(
+    tables: &ObjectTables,
+    dev_handle: u64,
+    ops: &[RecordedCmdOp],
+) -> SourceFlushSnapshot {
+    let mut cache = DescriptorTableCache::new(tables, dev_handle);
+    let pooled = PooledRawUmaBindings::default();
+    snapshot_source_flushes(tables, dev_handle, ops, true, &pooled, &mut cache)
+        .unwrap_or_else(|err| panic!("snapshot_source_flushes failed: {err:?}"))
+}
 
 #[test]
 fn record_armed_ranges_skips_fresh_non_overlapping_spans_and_logs_only_overlaps() {
@@ -108,30 +129,24 @@ fn scale_live_uma_spans_dirty_one_page_reads_only_one_page_without_clean_commit_
         .extend([(heap_handle, make_resource_heap(dev_handle, 8))]);
 
     let spans: Vec<RawUmaHeapSpan> = (0..span_count)
-        .map(|idx| {
-            let offset = u64::try_from(idx * page_len).unwrap_or(0);
-            RawUmaHeapSpan {
-                base_va: aligned_base_va + offset,
-                byte_size: page_len_u64,
-                buffer: buffer_handle(10_000 + u64::try_from(idx).unwrap_or(0)),
-            }
+        .map(|idx| RawUmaHeapSpan {
+            base_va: aligned_base_va + u64::try_from(idx * page_len).unwrap_or(0),
+            byte_size: page_len_u64,
+            buffer: buffer_handle(10_000 + u64::try_from(idx).unwrap_or(0)),
         })
         .collect();
-    let redundant = commit_raw_uma_heap_spans_on_tables(&mut tables, dev_handle, spans);
-    assert_eq!(redundant, Vec::new());
+    commit_heap_spans(&mut tables, dev_handle, spans);
 
     let ops = [make_dispatch_op(digest, variant, heap_handle)];
     let run_submit = |tables: &mut ObjectTables| {
-        let mut cache = DescriptorTableCache::new(tables, dev_handle);
-        let snap = snapshot_source_flushes(tables, dev_handle, &ops, true, &mut cache)
-            .unwrap_or_else(|err| panic!("snapshot_source_flushes failed: {err:?}"));
+        let snap = snapshot_heap_flushes(tables, dev_handle, &ops);
         let resolved = resolve_source_flushes(&snap, Some(&store))
             .unwrap_or_else(|err| panic!("resolve_source_flushes failed: {err:?}"));
         let armed_count = resolved.armed_commits.len();
         let flushes: Vec<_> = resolved
             .flushes
             .into_iter()
-            .map(|(_, buf, off, data)| (buf, off, data))
+            .map(|(_, buf, off, data, _)| (buf, off, data))
             .collect();
         commit_uma_buffer_sync(
             tables,
@@ -192,6 +207,7 @@ fn batched_arm_failure_falls_back_to_individual_sub_runs() {
         buffer_handle(20_003),
     );
     let make_cand = |buf, page_idx: u64, armed| BufferFlushCandidate {
+        source_kind: crate::buffer_page_sync::FlushSourceKind::Resource,
         gpu_device: Arc::clone(&gpu_dev),
         gpu_buffer: buf,
         byte_size: page_u64,
@@ -276,7 +292,7 @@ fn setup_single_span_table(
     tables
         .descriptor_heaps
         .extend([(heap_handle, make_resource_heap(dev_handle, 8))]);
-    let redundant = commit_raw_uma_heap_spans_on_tables(
+    commit_heap_spans(
         &mut tables,
         dev_handle,
         vec![RawUmaHeapSpan {
@@ -285,7 +301,6 @@ fn setup_single_span_table(
             buffer: span_buf,
         }],
     );
-    assert_eq!(redundant, Vec::new());
     (
         tables,
         dev_handle,
@@ -320,9 +335,7 @@ fn sparse_live_uma_span_arms_readable_pages_leaving_only_hole_unarmed() {
         span_buf,
     );
     let submit = |tables: &mut ObjectTables| {
-        let mut cache = DescriptorTableCache::new(tables, dev_handle);
-        let snap = snapshot_source_flushes(tables, dev_handle, &ops, true, &mut cache)
-            .unwrap_or_else(|err| panic!("snapshot_source_flushes failed: {err:?}"));
+        let snap = snapshot_heap_flushes(tables, dev_handle, &ops);
         let resolved = resolve_source_flushes(&snap, None)
             .unwrap_or_else(|err| panic!("resolve_source_flushes failed: {err:?}"));
         let armed_commits = resolved.armed_commits.clone();
@@ -330,7 +343,7 @@ fn sparse_live_uma_span_arms_readable_pages_leaving_only_hole_unarmed() {
         let flushes: Vec<_> = resolved
             .flushes
             .into_iter()
-            .map(|(_, buf, off, data)| (buf, off, data))
+            .map(|(_, buf, off, data, _)| (buf, off, data))
             .collect();
         commit_uma_buffer_sync(
             tables,
@@ -403,6 +416,7 @@ fn sparse_live_uma_span_arms_readable_pages_leaving_only_hole_unarmed() {
 fn make_live_uma_snapshot(buf_id: u64, base_addr: u64, page_count: u64) -> SourceFlushSnapshot {
     SourceFlushSnapshot {
         candidates: vec![BufferFlushCandidate {
+            source_kind: crate::buffer_page_sync::FlushSourceKind::Resource,
             gpu_device: make_mock_device(),
             gpu_buffer: buffer_handle(buf_id),
             byte_size: page_count * BUFFER_SYNC_PAGE_SIZE,

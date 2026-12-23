@@ -184,6 +184,13 @@ fn tagged_descriptors_round_trip_typed_elements() {
         CbvSrvUavDescriptor::RawUmaBuffer {
             gpu_va: 0x7000_0000,
             size: 128,
+            is_uav: false,
+            element,
+        },
+        CbvSrvUavDescriptor::RawUmaBuffer {
+            gpu_va: 0x7000_1000,
+            size: 256,
+            is_uav: true,
             element,
         },
     ] {

@@ -46,6 +46,7 @@ fn build_candidates(
             let end_page = byte_size.div_ceil(BUFFER_SYNC_PAGE_SIZE);
             let armed = armed_map.get(&buf).cloned().unwrap_or_default();
             BufferFlushCandidate {
+                source_kind: crate::buffer_page_sync::FlushSourceKind::Resource,
                 gpu_device: Arc::clone(gpu_dev),
                 gpu_buffer: buf,
                 byte_size,
@@ -317,7 +318,7 @@ fn wide_window_map_fixed_remap_falls_back_only_on_remapped_buffer() {
     let by_buf: HashMap<BufferHandle, Vec<(u64, Vec<u8>)>> =
         res2.flushes
             .into_iter()
-            .fold(HashMap::new(), |mut acc, (_, buf, off, data)| {
+            .fold(HashMap::new(), |mut acc, (_, buf, off, data, _)| {
                 acc.entry(buf).or_default().push((off, data));
                 acc
             });

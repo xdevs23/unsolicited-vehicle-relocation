@@ -208,6 +208,7 @@ pub(crate) fn resolve_resource_heap_slot(
             gpu_va,
             size,
             element,
+            ..
         } => {
             let resolved = tables
                 .devices

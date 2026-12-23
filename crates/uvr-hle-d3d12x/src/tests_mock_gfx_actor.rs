@@ -123,6 +123,9 @@ impl MockGpuActor {
             MockGpuMutation::SetFailNextResourceHeapUpdate(count) => {
                 self.state.fail_next_resource_heap_update = count;
             }
+            MockGpuMutation::StageNextUploadWith(ticket) => {
+                self.state.staged_upload_tickets.push_back(Some(ticket));
+            }
             MockGpuMutation::SetCompletedPoint(point) => {
                 self.state.completed_point = point;
                 self.wake_ready_waiters();

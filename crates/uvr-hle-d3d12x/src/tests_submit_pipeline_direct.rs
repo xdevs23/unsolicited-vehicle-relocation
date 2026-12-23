@@ -12,6 +12,7 @@ use crate::buffer_page_sync::commit_uma_buffer_digests;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
 use crate::queue_flush::{resolve_source_flushes, snapshot_source_flushes};
+use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
@@ -95,7 +96,9 @@ pub(super) fn assert_direct_ring_buffer_page_digest_count(ring_mem: &GuestBuffer
             .map(|c| c.recorded_ops.clone())
             .unwrap_or_default();
         let mut cache = DescriptorTableCache::new(&dt.tables, dev.handle);
-        let Ok(snap) = snapshot_source_flushes(&dt.tables, dev.handle, &ops, true, &mut cache)
+        let pooled = PooledRawUmaBindings::default();
+        let Ok(snap) =
+            snapshot_source_flushes(&dt.tables, dev.handle, &ops, true, &pooled, &mut cache)
         else {
             panic!("snapshot_source_flushes failed");
         };

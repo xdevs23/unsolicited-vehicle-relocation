@@ -27,7 +27,7 @@ use crate::rootsig::{
     DescriptorRangeModel, RootParameterKind, RootParameterModel, RootSignatureModel,
     RootSignatureVersion,
 };
-use crate::state::{BoundRootView, RootViewSource};
+use crate::state::{BoundRootView, RootViewKind, RootViewSource};
 use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::create_test_root_sig;
@@ -228,6 +228,7 @@ fn verify_direct_root_sig_invalidation() {
 
     let view_a = BoundRootView {
         param_index: 0,
+        kind: RootViewKind::Srv,
         source: RootViewSource::Resource {
             handle: buf_a.handle,
             offset: 0,

@@ -55,7 +55,7 @@ pub use surface::{
 pub use telemetry::{
     AudioPlaybackTelemetry, DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent,
     MissingApiKind, ShaderCompileActivity, ShaderCompileKind, TelemetryConsumer,
-    TelemetryConsumerSlot, TelemetrySink,
+    TelemetryConsumerSlot, TelemetrySink, UmaUploadSource,
 };
 
 #[cfg(test)]

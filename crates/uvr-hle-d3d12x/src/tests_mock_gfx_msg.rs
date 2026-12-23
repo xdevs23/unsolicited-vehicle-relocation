@@ -22,6 +22,7 @@ pub(in super::super) enum MockGpuMutation {
     SetFailNextSubmit(bool),
     SetFailNextResourceHeapUpdate(u32),
     SetCompletedPoint(u64),
+    StageNextUploadWith(SubmissionTicket),
     SetRoleCompletedPoint(QueueRole, u64),
     ReleaseHeldTickets(Option<u64>),
     ClearSubmittedOps,

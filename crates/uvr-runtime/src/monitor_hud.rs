@@ -114,7 +114,7 @@ impl HudRates {
     };
 
     fn from_delta(
-        prev: RateBaseline,
+        prev: &RateBaseline,
         t_ms: u64,
         dx: DxTotals,
         io: IoTotals,
@@ -247,7 +247,7 @@ impl LiveMonitor {
         });
         let rates = prev.map_or(HudRates::ZERO, |baseline| {
             HudRates::from_delta(
-                baseline,
+                &baseline,
                 snap.t_ms,
                 snap.dx,
                 snap.io,

@@ -14,6 +14,8 @@ use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 use super::{
     commit_submitted_state_on_tables, execute_prepared_submission, flush_prepared_buffers,
 };
+use uvr_runtime_core::UmaUploadSource;
+
 use crate::D3D12XModule;
 use crate::abi::{D3D12_COMMAND_LIST_TYPE_COPY, D3D12CommandQueueDesc};
 use crate::fence_cascade::dedup_tickets_by_role;
@@ -26,6 +28,7 @@ use crate::tests::mock_gfx::{MockGpuHandle, MockGpuState, MockGraphicsBackend, T
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 use crate::tests_uma_image_sync_state::release_all;
+use crate::uma_upload_metrics::FlushAttribution;
 
 fn make_ticket(role: QueueRole, point: u64) -> SubmissionTicket {
     let Some(nz) = NonZeroU64::new(point) else {
@@ -96,6 +99,10 @@ fn submit_single_cmd(module: &D3D12XModule, queue: CreatedComObject, cmd: Create
     let cmd_proxy = make_proxy(ComInterfaceId::D3D12GraphicsCommandList, cmd.handle);
     let lists = [ptr_u64(&raw const cmd_proxy)];
     ok_slot(module, queue, 10, &[1, ptr_u64(lists.as_ptr())]);
+}
+
+const fn buffer_flush() -> FlushAttribution {
+    FlushAttribution::Source(UmaUploadSource::Buffers)
 }
 
 #[test]
@@ -184,10 +191,34 @@ fn flush_prepared_buffers_returns_deduped_upload_tickets_by_role() {
     let flush_only = flush_prepared_buffers(
         &module.inner,
         vec![
-            (Arc::clone(&gpu_dev), make_buffer_handle(1), 0, vec![1; 16]),
-            (Arc::clone(&gpu_dev), make_buffer_handle(2), 0, vec![2; 16]),
-            (Arc::clone(&gpu_dev), make_buffer_handle(3), 0, vec![3; 16]),
-            (Arc::clone(&gpu_dev), make_buffer_handle(4), 0, vec![4; 16]),
+            (
+                Arc::clone(&gpu_dev),
+                make_buffer_handle(1),
+                0,
+                vec![1; 16],
+                buffer_flush(),
+            ),
+            (
+                Arc::clone(&gpu_dev),
+                make_buffer_handle(2),
+                0,
+                vec![2; 16],
+                buffer_flush(),
+            ),
+            (
+                Arc::clone(&gpu_dev),
+                make_buffer_handle(3),
+                0,
+                vec![3; 16],
+                buffer_flush(),
+            ),
+            (
+                Arc::clone(&gpu_dev),
+                make_buffer_handle(4),
+                0,
+                vec![4; 16],
+                buffer_flush(),
+            ),
         ],
     );
     assert_eq!(
@@ -241,8 +272,20 @@ fn execute_prepared_submission_merges_flush_tickets_without_corrupting_consumed_
         active_staging: None,
         obsolete_staging: None,
         flushes: vec![
-            (Arc::clone(&gpu_dev), make_buffer_handle(5), 0, vec![5; 16]),
-            (Arc::clone(&gpu_dev), make_buffer_handle(6), 0, vec![6; 16]),
+            (
+                Arc::clone(&gpu_dev),
+                make_buffer_handle(5),
+                0,
+                vec![5; 16],
+                buffer_flush(),
+            ),
+            (
+                Arc::clone(&gpu_dev),
+                make_buffer_handle(6),
+                0,
+                vec![6; 16],
+                buffer_flush(),
+            ),
         ],
         preupload_tickets: Vec::new(),
         digest_commits: Vec::new(),

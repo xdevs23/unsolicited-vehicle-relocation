@@ -20,6 +20,28 @@ use crate::state::{ObjectTables, RecordedCmdOp};
 use crate::state_services::D3D12XServices;
 use crate::uma_read::append_aligned_uma_slice;
 
+pub(crate) fn compute_copy_scratch_slice(
+    bytes_len: usize,
+    copy_scratch_bytes: u64,
+    align: usize,
+    max_buffer_size: Option<u64>,
+) -> Result<Option<(u64, u64)>, D3D12XError> {
+    if copy_scratch_bytes == 0 {
+        return Ok(None);
+    }
+    let align = u64::try_from(align).map_err(|_| D3D12XError::OutOfMemory)?;
+    let raw_len = u64::try_from(bytes_len).map_err(|_| D3D12XError::OutOfMemory)?;
+    let scratch_offset = raw_len
+        .checked_next_multiple_of(align)
+        .ok_or(D3D12XError::OutOfMemory)?;
+    let scratch_end = scratch_offset
+        .checked_add(copy_scratch_bytes)
+        .ok_or(D3D12XError::OutOfMemory)?;
+    Ok(max_buffer_size
+        .is_none_or(|limit| scratch_end <= limit)
+        .then_some((scratch_offset, copy_scratch_bytes)))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct QueryStagingView<'a> {
     pub buffer: BufferHandle,

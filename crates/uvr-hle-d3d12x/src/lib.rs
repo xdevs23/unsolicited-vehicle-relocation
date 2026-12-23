@@ -109,6 +109,8 @@ mod queue_submit_diag;
 mod queue_submit_prepare;
 mod queue_write_value;
 #[forbid(unsafe_code)]
+mod raw_uma_bindings;
+#[forbid(unsafe_code)]
 mod raw_uma_heap_buffers;
 #[forbid(unsafe_code)]
 mod rectlist;
@@ -235,6 +237,9 @@ mod tests_pso_metrics;
 mod tests_queue_sync;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_raw_uma_bound_fixture;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_raw_uma_heap_buffers;
 #[cfg(test)]
 #[forbid(unsafe_code)]
@@ -302,6 +307,8 @@ mod uma_image_layout;
 #[forbid(unsafe_code)]
 mod uma_image_pack;
 #[forbid(unsafe_code)]
+mod uma_image_subresources;
+#[forbid(unsafe_code)]
 mod uma_image_sync;
 #[forbid(unsafe_code)]
 mod uma_mirror;
@@ -309,7 +316,11 @@ mod uma_mirror;
 mod uma_raw_pack;
 mod uma_read;
 #[forbid(unsafe_code)]
+mod uma_readable_run;
+#[forbid(unsafe_code)]
 mod uma_staging_pool;
+#[forbid(unsafe_code)]
+mod uma_upload_metrics;
 #[forbid(unsafe_code)]
 mod uma_upload_pipeline;
 #[forbid(unsafe_code)]

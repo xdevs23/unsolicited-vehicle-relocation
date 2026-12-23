@@ -11,6 +11,7 @@ use uvr_gfx_core::{
     BufferStrideTableEntry, DescriptorBindingWrite, DescriptorResourceRef, GraphicsDevice,
     RecordedGpuOp, pack_buffer_stride_table,
 };
+use uvr_runtime_core::UmaUploadSource;
 
 pub(crate) use self::pool::{
     BufferStrideTableReleaseToken, BufferStrideTableReservation, BufferStrideTableReservationGuard,
@@ -19,6 +20,7 @@ pub(crate) use self::pool::{
 use crate::error::D3D12XError;
 use crate::queue_flush::PersistentFlushJob;
 use crate::state::ObjectTables;
+use crate::uma_upload_metrics::FlushAttribution;
 
 pub(crate) struct BufferStrideBatch {
     alignment: usize,
@@ -114,6 +116,7 @@ pub(crate) fn sync_buffer_stride_table(
             reservation.buffer,
             0,
             uploaded.clone(),
+            FlushAttribution::Source(UmaUploadSource::LookupTables),
         ));
     }
     for (op_idx, offset, range) in batch.pending_binds {

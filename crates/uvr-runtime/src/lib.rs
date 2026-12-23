@@ -20,6 +20,7 @@ mod monitor_metrics;
 mod monitor_missing;
 mod monitor_socket;
 mod monitor_socket_client;
+mod monitor_uma;
 mod profile_actor;
 mod profile_headroom;
 mod profile_phase;
