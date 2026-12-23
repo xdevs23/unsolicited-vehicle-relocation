@@ -53,6 +53,7 @@ pub(crate) fn task_job(
         tertiary_rank: 0,
         tier2_key: None,
         counts_as_prewarm_pipeline,
+        estimated_cost: None,
         work: Box::new(move || {
             work();
             None
@@ -338,6 +339,7 @@ fn registration_backlog_retains_burst_and_deduplicates_without_dropping() {
             tier: RegistrationTier::Graphics,
             desc: Arc::clone(&gfx_desc),
             stages: gfx_stages.clone(),
+            estimated_cost: None,
         };
         if backlog.push(entry) {
             accepted += 1;
@@ -351,6 +353,7 @@ fn registration_backlog_retains_burst_and_deduplicates_without_dropping() {
         tier: RegistrationTier::Graphics,
         desc: Arc::clone(&gfx_desc),
         stages: gfx_stages,
+        estimated_cost: None,
     };
     assert!(!backlog.push(duplicate));
 
@@ -365,6 +368,7 @@ fn registration_backlog_retains_burst_and_deduplicates_without_dropping() {
         tier: RegistrationTier::Compute,
         desc: Arc::new(cs_desc),
         stages: owned_stages(&[cs_stage]),
+        estimated_cost: None,
     }));
 
     let mut popped_compute = 0usize;

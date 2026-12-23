@@ -119,7 +119,10 @@ pub(crate) fn locate_inner_binary(
     }
 }
 
-pub(crate) fn inflate_xbch(xbch: &[u8], base_offset: usize) -> Result<Vec<u8>, ShaderError> {
+pub(crate) fn read_xbch_uncompressed_len(
+    xbch: &[u8],
+    base_offset: usize,
+) -> Result<u64, ShaderError> {
     if xbch.len() < XBCH_HEADER_LEN {
         return Err(invalid(base_offset, ContainerErrorKind::TruncatedHeader));
     }
@@ -145,7 +148,11 @@ pub(crate) fn inflate_xbch(xbch: &[u8], base_offset: usize) -> Result<Vec<u8>, S
             ContainerErrorKind::MalformedHeader,
         ));
     }
-    let uncompressed_u64 = read_u64(xbch, 16, base_offset)?;
+    read_u64(xbch, 16, base_offset)
+}
+
+pub(crate) fn inflate_xbch(xbch: &[u8], base_offset: usize) -> Result<Vec<u8>, ShaderError> {
+    let uncompressed_u64 = read_xbch_uncompressed_len(xbch, base_offset)?;
     let expected_len = usize::try_from(uncompressed_u64).map_err(|_| {
         invalid(
             base_offset.saturating_add(16),

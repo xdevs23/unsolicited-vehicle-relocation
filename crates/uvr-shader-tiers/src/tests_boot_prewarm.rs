@@ -396,14 +396,13 @@ fn graphics_pso_registration_persists_stages_without_observed_or_fast_links_when
     let stages = gfx.stages();
     resolver.hint_pipeline_registered(&Arc::new(gfx.desc.clone()), &owned_stages(&stages));
 
-    while_workers_fenced(
-        &resolver.worker,
-        derive_pool_worker_count().get(),
-        0xC0,
-        || {
-            assert_eq!(emits.load(Ordering::SeqCst), 0);
-        },
-    );
+    let initial_fence =
+        crate::lane_budget::AdaptiveLaneBudget::for_host(uvr_actor::default_parallelism())
+            .lane_limit(None)
+            .min(derive_pool_worker_count().get());
+    while_workers_fenced(&resolver.worker, initial_fence, 0xC0, || {
+        assert_eq!(emits.load(Ordering::SeqCst), 0);
+    });
 
     assert!(
         resolver

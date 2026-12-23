@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rspirv::binary::Assemble;
-use rspirv::dr::{Builder, Operand};
+use rspirv::dr::Builder;
 use spirv::{AddressingModel, FunctionControl, MemoryModel, Word};
 use uvr_shader_core::{
     BlockId, EmissionErrorKind, IrBlock, IrErrorKind, IrModule, IrOp, LoweringProfile, ShaderError,
@@ -11,6 +11,7 @@ use uvr_shader_core::{
 };
 
 use crate::barrier_uniformity::compute_non_uniform_barrier_blocks;
+use crate::buffer_dword_offsets::collect_strided_load_offsets;
 use crate::cfg_order::{
     block_splits_inline, collect_const_scalars, find_block_loop_merge, order_blocks_rpo,
 };
@@ -18,13 +19,13 @@ use crate::dual_analysis::compute_dual_values;
 use crate::emit_buffer_format::emit_buffer_format_fns;
 use crate::emit_buffer_stride_table::emit_table_lookup_helpers;
 use crate::emit_global::collect_u64_add_const;
-use crate::emit_ops::{Emitter, PendingPhi, PhiHalf};
+use crate::emit_ops::Emitter;
 use crate::policy::plan_lowering_with_profile;
 use crate::resources::{
     declare_resources, emit_capabilities_and_extensions, emit_execution_modes,
     execution_model_for_stage,
 };
-use crate::types::{EmittedValue, TypeCache};
+use crate::types::TypeCache;
 
 impl Emitter<'_> {
     fn entry_label(&self, block: BlockId) -> Result<Word, ShaderError> {
@@ -50,80 +51,6 @@ impl Emitter<'_> {
         }
         self.edge_exits
             .extend([((src_block, target_block), self.current_label)]);
-    }
-
-    fn push_pending_phi(
-        &mut self,
-        block_id: BlockId,
-        block_index: usize,
-        phi_ty: Word,
-        incoming: &[(BlockId, uvr_shader_core::ValueId)],
-        half: Option<PhiHalf>,
-    ) -> Result<Word, ShaderError> {
-        let word = self
-            .builder
-            .phi(phi_ty, None, [])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let inst_index = self.current_block_inst_len(block_index)? - 1;
-        self.pending_phis.push(PendingPhi {
-            block_id,
-            block_index,
-            inst_index,
-            incoming: incoming.to_vec(),
-            half,
-        });
-        Ok(word)
-    }
-
-    fn emit_block_phis(&mut self, block: &IrBlock) -> Result<(), ShaderError> {
-        let emulate = self.plan.wave_lowering.is_emulate_wave64();
-        for inst in &block.instructions {
-            let IrOp::Phi { incoming } = &inst.op else {
-                continue;
-            };
-            let Some(result_id) = inst.result else {
-                return Err(self.err(EmissionErrorKind::InvalidBlockStructure));
-            };
-            let phi_ty = self.types.ir_type(&mut self.builder, inst.result_type)?;
-            let Some(block_index) = self.builder.selected_block() else {
-                return Err(self.err(EmissionErrorKind::BuilderFailed));
-            };
-            let emitted = if emulate && self.dual_values.contains(&result_id) {
-                let lo = self.push_pending_phi(
-                    block.id,
-                    block_index,
-                    phi_ty,
-                    incoming,
-                    Some(PhiHalf::Lo),
-                )?;
-                let hi = self.push_pending_phi(
-                    block.id,
-                    block_index,
-                    phi_ty,
-                    incoming,
-                    Some(PhiHalf::Hi),
-                )?;
-                EmittedValue::Dual { lo, hi }
-            } else {
-                let phi_word =
-                    self.push_pending_phi(block.id, block_index, phi_ty, incoming, None)?;
-                EmittedValue::Single(phi_word)
-            };
-            self.values
-                .extend([(result_id, (inst.result_type, emitted))]);
-        }
-        Ok(())
-    }
-
-    fn current_block_inst_len(&self, block_index: usize) -> Result<usize, ShaderError> {
-        let Some(fn_idx) = self.builder.selected_function() else {
-            return Err(self.err(EmissionErrorKind::BuilderFailed));
-        };
-        Ok(
-            self.builder.module_ref().functions[fn_idx].blocks[block_index]
-                .instructions
-                .len(),
-        )
     }
 
     fn resolve_target_label(
@@ -243,10 +170,15 @@ impl Emitter<'_> {
                 Ok(true)
             }
             other => {
-                let emitted = self.emit_value_op(other, inst.result, inst.result_type)?;
+                if !self.is_unused_byte_math(inst.result) {
+                    let emitted = self.emit_value_op(other, inst.result, inst.result_type)?;
+                    if let Some(res_id) = inst.result {
+                        self.decorate_relaxed_value(res_id, emitted);
+                        self.values.extend([(res_id, (inst.result_type, emitted))]);
+                    }
+                }
                 if let Some(res_id) = inst.result {
-                    self.decorate_relaxed_value(res_id, emitted);
-                    self.values.extend([(res_id, (inst.result_type, emitted))]);
+                    self.emit_scaled_buffer_index(res_id)?;
                 }
                 Ok(false)
             }
@@ -324,59 +256,6 @@ impl Emitter<'_> {
 
         Ok(())
     }
-
-    fn patch_phis(&mut self, fn_idx: usize) -> Result<(), ShaderError> {
-        let known_blocks: BTreeSet<BlockId> = self.module.blocks.iter().map(|b| b.id).collect();
-        let pending = std::mem::take(&mut self.pending_phis);
-        for phi in pending {
-            self.current_block = phi.block_id;
-            let mut operands = Vec::with_capacity(phi.incoming.len() * 2);
-            let mut seen_preds = BTreeSet::new();
-            for (pred_block, val_id) in phi.incoming {
-                if !self.entry_labels.contains_key(&pred_block) {
-                    if known_blocks.contains(&pred_block) {
-                        continue;
-                    }
-                    return Err(ShaderError::InvalidIr {
-                        block: phi.block_id,
-                        reason: IrErrorKind::InvalidBranchTarget {
-                            target_block: pred_block,
-                        },
-                    });
-                }
-                let pred_label = self
-                    .edge_exits
-                    .get(&(pred_block, phi.block_id))
-                    .copied()
-                    .ok_or(ShaderError::InvalidIr {
-                        block: pred_block,
-                        reason: IrErrorKind::InvalidBranchTarget {
-                            target_block: phi.block_id,
-                        },
-                    })?;
-                if !seen_preds.insert(pred_label) {
-                    continue;
-                }
-                let (_, emitted) = self.lookup(val_id)?;
-                let val_word = match phi.half {
-                    Some(PhiHalf::Hi) => emitted.hi(),
-                    Some(PhiHalf::Lo) => emitted.lo(),
-                    None => {
-                        if emitted.is_dual() {
-                            return Err(self.err(EmissionErrorKind::UnsupportedWaveLowering));
-                        }
-                        emitted.lo()
-                    }
-                };
-                operands.push(Operand::IdRef(val_word));
-                operands.push(Operand::IdRef(pred_label));
-            }
-            self.builder.module_mut().functions[fn_idx].blocks[phi.block_index].instructions
-                [phi.inst_index]
-                .operands = operands;
-        }
-        Ok(())
-    }
 }
 
 pub fn emit_module_with_profile(
@@ -432,6 +311,8 @@ pub fn emit_module_with_profile(
     };
     let const_ints = collect_const_scalars(&ordered_blocks);
     let u64_add_const = collect_u64_add_const(&ordered_blocks, &const_ints);
+    let strided_loads =
+        collect_strided_load_offsets(&ordered_blocks, &const_ints, &resources.read_buffers);
     let non_uniform_barrier_blocks = compute_non_uniform_barrier_blocks(module);
 
     let mut emitter = Emitter {
@@ -456,6 +337,10 @@ pub fn emit_module_with_profile(
         block_resolved_va: BTreeMap::new(),
         hoisted_buffer_elements: BTreeMap::new(),
         buffer_format_fns,
+        hoisted_buffer_strides: BTreeMap::new(),
+        hoisted_stride_offsets: BTreeMap::new(),
+        strided_loads,
+        scaled_buffer_indices: BTreeMap::new(),
     };
 
     for block in ordered_blocks {

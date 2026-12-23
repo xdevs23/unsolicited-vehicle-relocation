@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
-
 use uvr_shader_core::{
     BinaryOp, BlockId, IrBlock, IrErrorKind, IrInst, IrOp, IrType, ScalarType, ShaderError,
     SubgroupOp, ValueId, WaveSize,
 };
 
+use crate::reg_table::BlockRegDefs;
 pub use crate::ssa_fold::RegKey;
 use crate::ssa_fold::{InstLoc, SsaFoldCache};
 use crate::ssa_phi::PhiStore;
@@ -24,7 +23,7 @@ pub struct SsaBuilder {
     blocks: Vec<IrBlock>,
     entry_prefix: Vec<IrInst>,
     preds: Vec<Vec<BlockId>>,
-    current_def: Vec<BTreeMap<RegKey, ValueId>>,
+    current_def: BlockRegDefs,
     sealed: Vec<bool>,
     incomplete_phis: Vec<Vec<(RegKey, ValueId)>>,
     value_types: Vec<IrType>,
@@ -48,7 +47,7 @@ impl SsaBuilder {
             blocks,
             entry_prefix: Vec::new(),
             preds,
-            current_def: vec![BTreeMap::new(); count],
+            current_def: BlockRegDefs::default(),
             sealed: vec![false; count],
             incomplete_phis: vec![Vec::new(); count],
             value_types: Vec::new(),
@@ -275,8 +274,7 @@ impl SsaBuilder {
     fn write_reg_inner(&mut self, reg: RegKey, block: BlockId, value: ValueId) {
         debug_assert_eq!(self.value_type(value), reg.canonical_type());
         let resolved = self.phis.resolve_mut(value);
-        let idx = block_idx(block);
-        *self.current_def[idx].entry(reg).or_insert(resolved) = resolved;
+        self.current_def.set(reg, block_idx(block), resolved);
     }
 
     pub fn write_reg(&mut self, reg: RegKey, block: BlockId, value: ValueId) {
@@ -288,12 +286,10 @@ impl SsaBuilder {
 
     pub fn read_reg(&mut self, reg: RegKey, block: BlockId) -> ValueId {
         let idx = block_idx(block);
-        if let Some(&val) = self.current_def[idx].get(&reg) {
+        if let Some(val) = self.current_def.get(reg, idx) {
             let resolved = self.phis.resolve_mut(val);
-            if resolved != val
-                && let Some(slot) = self.current_def[idx].get_mut(&reg)
-            {
-                *slot = resolved;
+            if resolved != val {
+                self.current_def.set(reg, idx, resolved);
             }
             return resolved;
         }
@@ -371,10 +367,10 @@ impl SsaBuilder {
                 let hi = self.push_entry_inst(u32_ty, IrOp::Convert { value: hi64 });
                 self.fold.record_split_u64(lo, hi, ballot64);
                 self.fold.record_u64_pair(ballot64, (lo, hi));
-                if !self.current_def[0].contains_key(&RegKey::ExecLo) {
+                if self.current_def.get(RegKey::ExecLo, 0).is_none() {
                     self.write_reg_inner(RegKey::ExecLo, entry, lo);
                 }
-                if !self.current_def[0].contains_key(&RegKey::ExecHi) {
+                if self.current_def.get(RegKey::ExecHi, 0).is_none() {
                     self.write_reg_inner(RegKey::ExecHi, entry, hi);
                 }
                 if reg == RegKey::ExecLo { lo } else { hi }
@@ -395,9 +391,10 @@ impl SsaBuilder {
 
     fn add_phi_operands(&mut self, reg: RegKey, block: BlockId, phi: ValueId) -> ValueId {
         let idx = block_idx(block);
-        let preds = self.preds[idx].clone();
-        let mut incoming = Vec::with_capacity(preds.len());
-        for pred in preds {
+        let pred_count = self.preds[idx].len();
+        let mut incoming = Vec::with_capacity(pred_count);
+        for pred_pos in 0..pred_count {
+            let pred = self.preds[idx][pred_pos];
             let val = self.read_reg(reg, pred);
             incoming.push((pred, val));
         }
@@ -421,7 +418,6 @@ impl SsaBuilder {
             instructions: Vec::new(),
         });
         self.preds.push(preds);
-        self.current_def.push(BTreeMap::new());
         self.sealed.push(sealed);
         self.incomplete_phis.push(Vec::new());
         self.phis.push_block();
@@ -453,11 +449,8 @@ impl SsaBuilder {
         self.sealed[idx] = true;
         for (reg, phi) in pending {
             let resolved = self.add_phi_operands(reg, block, phi);
-            if resolved != phi
-                && let Some(slot) = self.current_def[idx].get_mut(&reg)
-                && *slot == phi
-            {
-                *slot = resolved;
+            if resolved != phi && self.current_def.get(reg, idx) == Some(phi) {
+                self.current_def.set(reg, idx, resolved);
             }
         }
     }

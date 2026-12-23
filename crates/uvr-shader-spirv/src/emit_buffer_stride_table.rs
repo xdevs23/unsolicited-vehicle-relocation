@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rspirv::dr::Builder;
 use spirv::{StorageClass, Word};
@@ -12,10 +12,18 @@ use uvr_shader_core::{
     IrErrorKind, IrModule, IrOp, IrType, ResourceRef, ScalarType, ShaderError, ShaderStage,
 };
 
+use crate::buffer_dword_offsets::TableStrideKey;
+use crate::emit_buffer_load::StrideDwordScale;
 use crate::emit_global_va_table::{ResolveGlobalVaFn, maybe_emit_resolve_global_va_fn};
 use crate::emit_ops::Emitter;
 use crate::resources::Resources;
 use crate::types::{EmittedValue, TypeCache};
+
+#[derive(Debug, Clone, Copy)]
+pub struct HoistedBufferStride {
+    stride_bytes: Word,
+    pub(crate) dword_scale: Option<StrideDwordScale>,
+}
 
 pub fn emit_table_lookup_helpers(
     builder: &mut Builder,
@@ -26,55 +34,42 @@ pub fn emit_table_lookup_helpers(
     maybe_emit_resolve_global_va_fn(builder, types, stage, resources.global_va_table_var)
 }
 
-fn bindings_with_element_lookup(module: &IrModule) -> BTreeSet<u32> {
-    module
-        .blocks
-        .iter()
-        .flat_map(|block| &block.instructions)
-        .filter_map(|inst| match inst.op {
+fn collect_table_element_bindings(module: &IrModule) -> BTreeMap<u32, BTreeSet<u32>> {
+    let mut fallbacks_by_binding: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for inst in module.blocks.iter().flat_map(|b| &b.instructions) {
+        match inst.op {
             IrOp::BufferStride {
                 buffer: ResourceRef::Binding(binding_index),
-                ..
+                fallback_stride,
+            } => {
+                fallbacks_by_binding
+                    .entry(binding_index)
+                    .or_default()
+                    .extend([fallback_stride]);
             }
-            | IrOp::BufferFormatLoad {
+            IrOp::BufferFormatLoad {
                 buffer: ResourceRef::Binding(binding_index),
                 ..
             }
             | IrOp::BufferFormatStore {
                 buffer: ResourceRef::Binding(binding_index),
                 ..
-            } => Some(binding_index),
-            _ => None,
-        })
-        .collect()
+            } if !fallbacks_by_binding.contains_key(&binding_index) => {
+                fallbacks_by_binding.extend([(binding_index, BTreeSet::new())]);
+            }
+            _ => {}
+        }
+    }
+    fallbacks_by_binding
 }
 
 impl Emitter<'_> {
-    pub(crate) fn load_stride_table_word(
-        &mut self,
-        table_var: Word,
-        word_idx: Word,
-    ) -> Result<Word, ShaderError> {
-        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
-        let c0 = self.types.const_u32(&mut self.builder, 0);
-        let ptr_ty = self
-            .types
-            .pointer_ty(&mut self.builder, StorageClass::StorageBuffer, u32_ty);
-        let ptr = self
-            .builder
-            .access_chain(ptr_ty, None, table_var, [c0, word_idx])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        self.builder
-            .load(u32_ty, None, ptr, None, [])
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
-    }
-
     pub fn hoist_entry_buffer_elements(&mut self) -> Result<(), ShaderError> {
         let Some(table_var) = self.resources.buffer_stride_table_var else {
             return Ok(());
         };
-        let unique_bindings = bindings_with_element_lookup(self.module);
-        if unique_bindings.is_empty() {
+        let fallbacks_by_binding = collect_table_element_bindings(self.module);
+        if fallbacks_by_binding.is_empty() {
             return Ok(());
         }
 
@@ -86,9 +81,10 @@ impl Emitter<'_> {
         let c_lane_count_idx = self
             .types
             .const_u32(&mut self.builder, BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD);
-        let lane_count = self.load_stride_table_word(table_var, c_lane_count_idx)?;
+        let lane_count =
+            self.load_u32_element(StorageClass::StorageBuffer, table_var, &[c_lane_count_idx])?;
 
-        for binding_index in unique_bindings {
+        for (binding_index, fallback_strides) in fallbacks_by_binding {
             let lane = binding_index % DESCRIPTOR_BINDING_PARAM_STRIDE;
             let group = binding_index / DESCRIPTOR_BINDING_PARAM_STRIDE;
             let dir_off =
@@ -126,9 +122,12 @@ impl Emitter<'_> {
                 .select(u32_ty, None, in_lanes, c_len_idx, c_zero_idx)
                 .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
 
-            let base = self.load_stride_table_word(table_var, base_word_idx)?;
-            let min_group = self.load_stride_table_word(table_var, min_word_idx)?;
-            let group_len = self.load_stride_table_word(table_var, len_word_idx)?;
+            let base =
+                self.load_u32_element(StorageClass::StorageBuffer, table_var, &[base_word_idx])?;
+            let min_group =
+                self.load_u32_element(StorageClass::StorageBuffer, table_var, &[min_word_idx])?;
+            let group_len =
+                self.load_u32_element(StorageClass::StorageBuffer, table_var, &[len_word_idx])?;
 
             let rel_group = self
                 .builder
@@ -154,10 +153,54 @@ impl Emitter<'_> {
                 .builder
                 .select(u32_ty, None, in_range, payload_idx, c_zero_idx)
                 .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-            let element = self.load_stride_table_word(table_var, safe_idx)?;
+            let element =
+                self.load_u32_element(StorageClass::StorageBuffer, table_var, &[safe_idx])?;
             self.hoisted_buffer_elements
                 .extend([(binding_index, element)]);
+            for fallback_stride in fallback_strides {
+                self.hoist_effective_stride(
+                    TableStrideKey {
+                        binding_index,
+                        fallback_stride,
+                    },
+                    element,
+                )?;
+            }
         }
+        Ok(())
+    }
+
+    fn hoist_effective_stride(
+        &mut self,
+        key: TableStrideKey,
+        element: Word,
+    ) -> Result<(), ShaderError> {
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let stride_bytes = self.element_stride_or(element, key.fallback_stride)?;
+        let dword_scale = if self.strided_loads.uses_table_stride(key) {
+            let scale = self.emit_stride_dword_scale(key, stride_bytes)?;
+            let const_offsets = self.strided_loads.table_const_offsets(key);
+            for const_bytes in const_offsets {
+                let dwords = self.types.const_u32(&mut self.builder, const_bytes >> 2);
+                let bytes = self.types.const_u32(&mut self.builder, const_bytes);
+                let selected = self
+                    .builder
+                    .select(u32_ty, None, scale.is_dword_multiple, dwords, bytes)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                self.hoisted_stride_offsets
+                    .extend([((key, const_bytes), selected)]);
+            }
+            Some(scale)
+        } else {
+            None
+        };
+        self.hoisted_buffer_strides.extend([(
+            key,
+            HoistedBufferStride {
+                stride_bytes,
+                dword_scale,
+            },
+        )]);
         Ok(())
     }
 
@@ -179,9 +222,14 @@ impl Emitter<'_> {
                 reason: IrErrorKind::TypeMismatch,
             });
         }
-        let element = self.bound_buffer_element(binding_index)?;
-        self.element_stride_or(element, fallback_stride)
-            .map(EmittedValue::Single)
+        let key = TableStrideKey {
+            binding_index,
+            fallback_stride,
+        };
+        let Some(hoisted) = self.hoisted_buffer_strides.get(&key) else {
+            return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+        };
+        Ok(EmittedValue::Single(hoisted.stride_bytes))
     }
 
     pub(crate) fn bound_buffer_element(&self, binding_index: u32) -> Result<Word, ShaderError> {

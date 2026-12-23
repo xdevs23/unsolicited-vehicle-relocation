@@ -7,7 +7,8 @@ use uvr_actor::Flow;
 
 use crate::cost_model::Tier2Key;
 use crate::prewarm::build_registration_compile_job;
-use crate::worker_coord::{CompileCoordinatorActor, InFlightEntry};
+use crate::worker_coord::CompileCoordinatorActor;
+use crate::worker_coord_leases::LaneHolder;
 use crate::worker_types::{
     CompileJob, CompileKey, CompilePriority, JobOutcome, WorkerBuildMsg, WorkerDrain,
     send_first_or_default,
@@ -34,33 +35,57 @@ impl CompileCoordinatorActor {
         let count = self
             .in_flight
             .values()
-            .filter(|entry| entry.priority.is_background())
-            .count();
+            .filter(|entry| entry.holder.is_background())
+            .count()
+            .saturating_add(self.superseded_background.len());
         self.counters
             .active_background
             .store(count, Ordering::Relaxed);
     }
 
-    fn pop_next_eligible(&mut self) -> Option<CompileJob> {
-        let active = self.in_flight.len();
-        let urgent_active = self
-            .in_flight
+    fn urgent_active_count(&self) -> usize {
+        self.in_flight
             .values()
-            .filter(|entry| entry.priority == CompilePriority::UrgentAsyncDraw)
-            .count();
+            .filter(|entry| entry.holder.is_urgent_async())
+            .count()
+    }
+
+    fn can_dispatch_urgent(&self) -> bool {
+        let priority = CompilePriority::UrgentAsyncDraw;
+        if !self.pending.has_priority(priority) || !self.idle_workers.has_worker_for(priority) {
+            return false;
+        }
+        let limit = priority.concurrency_limit(
+            self.regime,
+            self.workers.len(),
+            !self.flush_waiters.is_empty(),
+        );
+        self.urgent_active_count() < limit
+    }
+
+    fn pop_eligible_urgent(&mut self) -> Option<CompileJob> {
+        if !self.can_dispatch_urgent() {
+            return None;
+        }
+        self.pending
+            .pop_eligible(CompilePriority::UrgentAsyncDraw, |key| {
+                self.in_flight.contains_key(&key)
+            })
+    }
+
+    fn pop_next_eligible_background(&mut self) -> Option<CompileJob> {
+        let active = self.in_flight.len();
         let flushing = !self.flush_waiters.is_empty();
         let worker_count = self.workers.len();
         for priority in CompilePriority::DISPATCH_ORDER {
-            if !self.idle_workers.has_worker_for(priority) {
+            if !priority.is_background() {
+                continue;
+            }
+            if !self.has_background_lane() || !self.idle_workers.has_worker_for(priority) {
                 continue;
             }
             let limit = priority.concurrency_limit(self.regime, worker_count, flushing);
-            let lane_active = if priority == CompilePriority::UrgentAsyncDraw {
-                urgent_active
-            } else {
-                active
-            };
-            if lane_active >= limit {
+            if active >= limit {
                 continue;
             }
             if let Some(job) = self
@@ -76,48 +101,104 @@ impl CompileCoordinatorActor {
         None
     }
 
-    fn maybe_dispatch_next(&mut self) {
-        while !self.idle_workers.is_empty() && !self.shutting_down && self.cancel_waiters.is_empty()
-        {
-            let Some(job) = self.pop_next_eligible() else {
-                break;
-            };
-            let Some(worker_idx) = self.idle_workers.take(job.priority) else {
-                self.pending.insert(job);
-                break;
-            };
-            let (key, priority, tier2_key) = (job.key, job.priority, job.tier2_key);
-            self.in_flight.extend([(
-                key,
-                InFlightEntry {
-                    priority,
-                    has_tier2: tier2_key.is_some(),
-                },
-            )]);
-            self.sync_active_background();
-            if let Err(err) = self.workers[worker_idx].tell(WorkerBuildMsg {
+    fn dispatch_worker_job(&mut self, job: CompileJob) -> bool {
+        let Some(worker_idx) = self.idle_workers.take(job.priority) else {
+            self.pending.insert(job);
+            return false;
+        };
+        let (key, priority, tier2_key) = (job.key, job.priority, job.tier2_key);
+        self.open_lane(
+            key,
+            LaneHolder::Worker {
+                priority,
                 worker_idx,
-                job: Box::new(job),
-                weak_coord: self.weak_self.clone(),
-            }) {
+            },
+            tier2_key.is_some(),
+            job.estimated_cost,
+        );
+        if let Err(err) = self.workers[worker_idx].tell(WorkerBuildMsg {
+            worker_idx,
+            job: Box::new(job),
+            weak_coord: self.weak_self.clone(),
+        }) {
+            eprintln!(
+                "uvr-shader-tiers: failed dispatching compile job {} to worker {worker_idx}: {err}",
+                key.digest()
+            );
+            if self.close_lane(key).is_none() {
                 eprintln!(
-                    "uvr-shader-tiers: failed dispatching compile job {} to worker {worker_idx}: {err}",
+                    "uvr-shader-tiers: compile job {} missing on dispatch error",
                     key.digest()
                 );
-                if self.in_flight.remove(&key).is_none() {
-                    eprintln!(
-                        "uvr-shader-tiers: compile job {} missing on dispatch error",
-                        key.digest()
-                    );
+            }
+            self.idle_workers.return_worker(worker_idx);
+            if let Some(t2_key) = tier2_key {
+                self.failed_keys.push(t2_key);
+            }
+            if priority == CompilePriority::UrgentAsyncDraw {
+                self.counters.record_async_graphics_failed();
+            }
+            return false;
+        }
+        true
+    }
+
+    fn maybe_dispatch_next(&mut self) {
+        if self.shutting_down {
+            return;
+        }
+        while self.has_foreground_lane() {
+            let has_lease = !self.leases.is_empty();
+            let can_urgent = self.cancel_waiters.is_empty() && self.can_dispatch_urgent();
+            match (has_lease, can_urgent) {
+                (true, true) => {
+                    if self.prefer_urgent_next {
+                        self.prefer_urgent_next = false;
+                        if let Some(job) = self.pop_eligible_urgent() {
+                            if !self.dispatch_worker_job(job) {
+                                break;
+                            }
+                        } else if !self.grant_one_waiting_lease() {
+                            break;
+                        }
+                    } else {
+                        self.prefer_urgent_next = true;
+                        if !self.grant_one_waiting_lease() {
+                            break;
+                        }
+                    }
                 }
-                self.sync_active_background();
-                self.idle_workers.return_worker(worker_idx);
-                if let Some(t2_key) = tier2_key {
-                    self.failed_keys.push(t2_key);
+                (false, true) => {
+                    let Some(job) = self.pop_eligible_urgent() else {
+                        break;
+                    };
+                    if !self.dispatch_worker_job(job) {
+                        break;
+                    }
                 }
-                if priority == CompilePriority::UrgentAsyncDraw {
-                    self.counters.record_async_graphics_failed();
+                (true, false) => {
+                    if !self.grant_one_waiting_lease() {
+                        break;
+                    }
                 }
+                (false, false) => break,
+            }
+        }
+        if !self.cancel_waiters.is_empty() {
+            return;
+        }
+        if self.urgent_active_count() == 0
+            && let Some(job) = self.pop_eligible_urgent()
+            && !self.dispatch_worker_job(job)
+        {
+            return;
+        }
+        while !self.idle_workers.is_empty() {
+            let Some(job) = self.pop_next_eligible_background() else {
+                break;
+            };
+            if !self.dispatch_worker_job(job) {
+                break;
             }
         }
     }
@@ -129,14 +210,20 @@ impl CompileCoordinatorActor {
         tier2_key: Option<Tier2Key>,
         outcome: JobOutcome,
     ) {
-        let finished = self.in_flight.remove(&key);
-        if finished.is_none() {
-            eprintln!(
-                "uvr-shader-tiers: finished compile job {} not tracked",
-                key.digest()
-            );
-        }
-        self.sync_active_background();
+        let was_superseded = self.superseded_background.remove(&(worker_idx, key));
+        let finished = if was_superseded {
+            self.sync_active_background();
+            None
+        } else {
+            let holder = self.close_lane(key);
+            if holder.is_none() {
+                eprintln!(
+                    "uvr-shader-tiers: finished compile job {} not tracked",
+                    key.digest()
+                );
+            }
+            holder
+        };
         self.idle_workers.return_worker(worker_idx);
         match outcome {
             JobOutcome::Tier2Built(completed) => self.ready_swaps.push(*completed),
@@ -146,7 +233,7 @@ impl CompileCoordinatorActor {
                 if let Some(t2_key) = tier2_key {
                     self.failed_keys.push(t2_key);
                 }
-                if finished.is_some_and(|e| e.priority == CompilePriority::UrgentAsyncDraw) {
+                if finished.is_some_and(LaneHolder::is_urgent_async) {
                     self.counters.record_async_graphics_failed();
                 }
             }
@@ -154,7 +241,7 @@ impl CompileCoordinatorActor {
     }
 
     pub(super) fn resolve_waiters(&mut self) -> Flow {
-        if self.shutting_down && self.in_flight.is_empty() {
+        if self.shutting_down && !self.has_worker_jobs() {
             for (cancelled, reply) in self.cancel_waiters.drain(..) {
                 reply.send(WorkerDrain {
                     completed: Vec::new(),
@@ -169,7 +256,7 @@ impl CompileCoordinatorActor {
             send_first_or_default(self.shutdown_waiters.drain(..), ready);
             return Flow::Stop;
         }
-        if self.in_flight.is_empty() && !self.cancel_waiters.is_empty() {
+        if !self.has_worker_jobs() && !self.cancel_waiters.is_empty() {
             let mut extra_cancelled = self.drain_pending_tier2_keys();
             let waiters = mem::take(&mut self.cancel_waiters);
             let mut first_drain = Some(self.take_drain());
@@ -183,7 +270,7 @@ impl CompileCoordinatorActor {
             }
         }
         self.maybe_dispatch_next();
-        if self.in_flight.is_empty()
+        if !self.has_worker_jobs()
             && self.pending.is_empty()
             && self.backlog.is_empty()
             && !self.flush_waiters.is_empty()
@@ -194,7 +281,7 @@ impl CompileCoordinatorActor {
         }
         let idle = self.pending.is_empty()
             && self.backlog.is_empty()
-            && self.in_flight.is_empty()
+            && !self.has_worker_jobs()
             && self.ready_swaps.is_empty()
             && self.failed_keys.is_empty();
         self.counters.idle_epoch.store(

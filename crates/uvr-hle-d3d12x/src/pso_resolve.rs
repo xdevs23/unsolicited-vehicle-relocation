@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeSet;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, GfxError, GraphicsResolveOutcome, PipelineKind,
-    PipelineResolver, PipelineStateDescriptor, ResolvedPipeline, ShaderStage, StageBytecodeOwned,
+    CompileActivityObserver, ContentDigest, DrawVariantKey, GfxError, GraphicsResolveOutcome,
+    PipelineKind, PipelineResolver, PipelineStateDescriptor, ResolvedPipeline, ShaderStage,
+    StageBytecodeOwned,
 };
 use uvr_runtime_core::{DxMetricKind, ShaderCompileActivity, ShaderCompileKind};
 
 use crate::error::D3D12XError;
+use crate::pso_resolve_batch::{PipelineJobBatch, run_pipeline_jobs};
 pub(crate) use crate::pso_resolve_state::{
     PendingAsyncPipelines, ResolvedPipelineEntry, ResolvedPipelineUsage,
     apply_resolved_pipelines_on_tables,
@@ -82,16 +83,47 @@ pub fn collect_submitted_pipeline_jobs(
 
 struct ShaderCompileGuard<'a> {
     inner: &'a D3D12XInner,
+    activity: Option<ShaderCompileActivity>,
     token: Option<u64>,
 }
 
-impl Drop for ShaderCompileGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(token) = self.token {
+impl<'a> ShaderCompileGuard<'a> {
+    fn new(inner: &'a D3D12XInner, activity: Option<ShaderCompileActivity>) -> Self {
+        Self {
+            inner,
+            activity: activity.filter(|_| inner.metrics_enabled()),
+            token: None,
+        }
+    }
+}
+
+impl CompileActivityObserver for ShaderCompileGuard<'_> {
+    fn compile_started(&mut self) {
+        if self.token.is_some() {
+            return;
+        }
+        let Some(current) = self.activity else {
+            return;
+        };
+        let token = self.inner.next_shader_compile_token();
+        self.token = Some(token);
+        self.inner
+            .record_dx_metric(DxMetricKind::ShaderCompileStart, 1);
+        self.inner.set_shader_compile_activity(token, Some(current));
+    }
+
+    fn compile_finished(&mut self) {
+        if let Some(token) = self.token.take() {
             self.inner
                 .record_dx_metric(DxMetricKind::ShaderCompileDone, 1);
             self.inner.set_shader_compile_activity(token, None);
         }
+    }
+}
+
+impl Drop for ShaderCompileGuard<'_> {
+    fn drop(&mut self) {
+        self.compile_finished();
     }
 }
 
@@ -108,7 +140,7 @@ const fn digest_prefix(digest: ContentDigest) -> [u8; 4] {
     [bytes[0], bytes[1], bytes[2], bytes[3]]
 }
 
-fn is_compilable_unresolved(job: &SubmittedPipelineJob) -> bool {
+pub(crate) fn is_compilable_unresolved(job: &SubmittedPipelineJob) -> bool {
     if job.already_resolved {
         return false;
     }
@@ -125,26 +157,7 @@ fn is_compilable_unresolved(job: &SubmittedPipelineJob) -> bool {
     }
 }
 
-fn with_shader_compile_guard<T>(
-    inner: &D3D12XInner,
-    activity: Option<ShaderCompileActivity>,
-    f: impl FnOnce() -> T,
-) -> T {
-    let active_activity = activity.filter(|_| inner.metrics_enabled());
-    let token = active_activity.map(|_| inner.next_shader_compile_token());
-    let guard = ShaderCompileGuard { inner, token };
-    if let (Some(token), Some(current)) = (guard.token, active_activity) {
-        guard
-            .inner
-            .record_dx_metric(DxMetricKind::ShaderCompileStart, 1);
-        guard
-            .inner
-            .set_shader_compile_activity(token, Some(current));
-    }
-    f()
-}
-
-enum SingleJobOutcome {
+pub(crate) enum SingleJobOutcome {
     Ready(ResolvedPipeline),
     PendingAsync(ContentDigest),
 }
@@ -163,6 +176,7 @@ fn resolve_single_job(
     job: &SubmittedPipelineJob,
     activity: Option<ShaderCompileActivity>,
 ) -> Option<Result<SingleJobOutcome, GfxError>> {
+    let mut guard = ShaderCompileGuard::new(inner, activity);
     match job.descriptor.kind {
         PipelineKind::Compute => {
             let stage = job
@@ -170,10 +184,9 @@ fn resolve_single_job(
                 .iter()
                 .find(|stage| stage.stage == ShaderStage::Compute)?;
             Some(
-                with_shader_compile_guard(inner, activity, || {
-                    resolver.resolve_compute(&job.descriptor, stage.as_ref())
-                })
-                .map(SingleJobOutcome::Ready),
+                resolver
+                    .resolve_compute_observed(&job.descriptor, stage.as_ref(), &mut guard)
+                    .map(SingleJobOutcome::Ready),
             )
         }
         PipelineKind::Graphics | PipelineKind::Mesh => {
@@ -185,13 +198,15 @@ fn resolve_single_job(
             {
                 return None;
             }
-            let call = || {
-                resolver.resolve_graphics_non_blocking(&job.descriptor, &job.variant, &job.stages)
-            };
             let result = if resolver.supports_async_graphics() {
-                call()
+                resolver.resolve_graphics_non_blocking(&job.descriptor, &job.variant, &job.stages)
             } else {
-                with_shader_compile_guard(inner, activity, call)
+                resolver.resolve_graphics_non_blocking_observed(
+                    &job.descriptor,
+                    &job.variant,
+                    &job.stages,
+                    &mut guard,
+                )
             };
             Some(result.map(|outcome| match outcome {
                 GraphicsResolveOutcome::Ready(pipe) => SingleJobOutcome::Ready(pipe),
@@ -203,9 +218,9 @@ fn resolve_single_job(
     }
 }
 
-type JobOutcome = (usize, Option<Result<SingleJobOutcome, GfxError>>);
+pub(crate) type JobOutcome = (usize, Option<Result<SingleJobOutcome, GfxError>>);
 
-fn execute_pipeline_job(
+pub(crate) fn execute_pipeline_job(
     inner: &D3D12XInner,
     resolver: &dyn PipelineResolver,
     job: &SubmittedPipelineJob,
@@ -242,61 +257,6 @@ fn execute_pipeline_job(
         }
     }
     outcome
-}
-
-struct ParallelJobBatch<'a> {
-    inner: &'a D3D12XInner,
-    resolver: &'a dyn PipelineResolver,
-    jobs: &'a [SubmittedPipelineJob],
-    job_indices: &'a [usize],
-    worker_count: usize,
-    track_activity: bool,
-    batch_total: u32,
-    next_batch_index: &'a AtomicU32,
-}
-
-fn run_pipeline_jobs_sequential(batch: &ParallelJobBatch<'_>) -> Vec<JobOutcome> {
-    batch
-        .job_indices
-        .iter()
-        .map(|&job_idx| {
-            let outcome = execute_pipeline_job(
-                batch.inner,
-                batch.resolver,
-                &batch.jobs[job_idx],
-                batch.track_activity,
-                batch.batch_total,
-                batch.next_batch_index,
-            );
-            (job_idx, outcome)
-        })
-        .collect()
-}
-
-fn run_pipeline_jobs_parallel(batch: &ParallelJobBatch<'_>) -> Vec<JobOutcome> {
-    let Some(workers) = NonZeroUsize::new(batch.worker_count) else {
-        return run_pipeline_jobs_sequential(batch);
-    };
-    match uvr_actor::fork_join_indexed(batch.job_indices.len(), workers, |pos| {
-        let job_idx = batch.job_indices[pos];
-        let outcome = execute_pipeline_job(
-            batch.inner,
-            batch.resolver,
-            &batch.jobs[job_idx],
-            batch.track_activity,
-            batch.batch_total,
-            batch.next_batch_index,
-        );
-        (job_idx, outcome)
-    }) {
-        Ok(outcomes) => outcomes,
-        Err(err) => {
-            eprintln!(
-                "uvr-hle-d3d12x: parallel pipeline compile spawn failed, running sequentially: {err}"
-            );
-            run_pipeline_jobs_sequential(batch)
-        }
-    }
 }
 
 fn apply_resolved_outcomes(
@@ -414,33 +374,18 @@ pub fn resolve_submitted_pipelines(
         } else {
             0
         };
-        let max_workers = uvr_actor::default_parallelism().get();
-        let worker_count = max_workers.min(unresolved_sync);
-        if worker_count <= 1 {
-            for job_idx in sync_indices {
-                let outcome = execute_pipeline_job(
-                    inner,
-                    resolver,
-                    &jobs[job_idx],
-                    track_activity,
-                    batch_total,
-                    &next_batch_index,
-                );
-                outcomes.push((job_idx, outcome));
-            }
-        } else {
-            let batch = ParallelJobBatch {
+        outcomes.extend(run_pipeline_jobs(
+            &PipelineJobBatch {
                 inner,
                 resolver,
                 jobs,
-                job_indices: &sync_indices,
-                worker_count,
                 track_activity,
                 batch_total,
                 next_batch_index: &next_batch_index,
-            };
-            outcomes.extend(run_pipeline_jobs_parallel(&batch));
-        }
+            },
+            sync_indices,
+            unresolved_sync,
+        ));
     }
     outcomes.sort_unstable_by_key(|&(job_idx, _)| job_idx);
     apply_resolved_outcomes(inner, dev_handle, resolver, jobs, outcomes)

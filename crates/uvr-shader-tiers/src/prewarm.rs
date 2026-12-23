@@ -20,7 +20,9 @@ use crate::keys::{compute_pipeline_key, pso_stage_set_key};
 use crate::observed_cache::ObservedPipelineEntry;
 use crate::registration_backlog::{RegistrationEntry, RegistrationTier};
 use crate::snapshot_worker::CacheSnapshotWorker;
-use crate::stage_cache::{StageArtifactKey, load_stage_artifact, stage_compiler_fingerprint};
+use crate::stage_cache::{
+    StageArtifactKey, load_stage_artifact, stage_artifact_path, stage_compiler_fingerprint,
+};
 use crate::worker::{CompileJob, CompileKey, CompilePriority, CompileWorkerPool};
 
 #[derive(Clone)]
@@ -248,9 +250,14 @@ pub(crate) fn schedule_observed_prewarm(
         Arc<ObservedPipelineEntry>,
     )>,
 ) {
-    if ctx.cache_dir.is_none() || ordered.is_empty() {
+    let Some(cache_dir) = ctx.cache_dir.as_deref() else {
+        return;
+    };
+    if ordered.is_empty() {
         return;
     }
+    let identity = ctx.device.capabilities().pipeline_cache_id;
+    let compiler_fingerprint = stage_compiler_fingerprint();
     ordered.sort_by_key(|(key, entry)| (entry.first_seen_ordinal, Reverse(entry.hit_count), *key));
     let mut jobs = Vec::with_capacity(ordered.len());
     for ((kind, pipe_key), entry) in ordered {
@@ -258,6 +265,26 @@ pub(crate) fn schedule_observed_prewarm(
         let secondary_rank = (u64::MAX >> 1).saturating_sub(entry.first_seen_ordinal);
         let tertiary_rank = entry.hit_count;
         let pipeline_digest = Some(entry.desc.pipeline_digest);
+        let stage_list = if entry.stage_digests.is_empty() {
+            &entry.desc.stage_digests
+        } else {
+            &entry.stage_digests
+        };
+        let estimated_cost = stage_list
+            .iter()
+            .filter_map(|&(_, stage_digest)| {
+                let path = stage_artifact_path(
+                    cache_dir,
+                    &identity,
+                    StageArtifactKey {
+                        stage_digest,
+                        target_fingerprint: ctx.target_fingerprint,
+                        compiler_fingerprint,
+                    },
+                );
+                std::fs::metadata(path).ok().map(|meta| meta.len())
+            })
+            .reduce(u64::saturating_add);
         jobs.push(CompileJob {
             key: CompileKey::Pipeline(kind, pipe_key),
             pipeline_digest,
@@ -266,6 +293,7 @@ pub(crate) fn schedule_observed_prewarm(
             tertiary_rank,
             tier2_key: None,
             counts_as_prewarm_pipeline: true,
+            estimated_cost,
             work: Box::new(move || {
                 execute_observed_prewarm(&job_ctx, kind, pipe_key, &entry);
                 None
@@ -365,6 +393,7 @@ pub(crate) fn build_registration_compile_job(
                 tertiary_rank: 0,
                 tier2_key: None,
                 counts_as_prewarm_pipeline: true,
+                estimated_cost: entry.estimated_cost,
                 work: Box::new(move || {
                     execute_compute_registration_warm(
                         &job_ctx,
@@ -389,6 +418,7 @@ pub(crate) fn build_registration_compile_job(
                 tertiary_rank: 0,
                 tier2_key: None,
                 counts_as_prewarm_pipeline: false,
+                estimated_cost: entry.estimated_cost,
                 work: Box::new(move || {
                     execute_graphics_stage_registration_warm(&job_ctx, &owned_desc, &owned_stages);
                     None
@@ -401,6 +431,7 @@ pub(crate) fn build_registration_compile_job(
 pub(crate) fn schedule_pso_registration_hint(
     cache: &CacheStore,
     worker: &CompileWorkerPool,
+    estimate_cost: impl FnOnce(&[StageBytecodeOwned]) -> Option<u64>,
     desc: &Arc<PipelineStateDescriptor>,
     stages: &[StageBytecodeOwned],
 ) {
@@ -417,6 +448,7 @@ pub(crate) fn schedule_pso_registration_hint(
             tier: RegistrationTier::Compute,
             desc: Arc::clone(desc),
             stages: vec![cs.clone()],
+            estimated_cost: estimate_cost(std::slice::from_ref(cs)),
         };
         if let Err(err) = worker.register_pso_hint(entry) {
             eprintln!(
@@ -454,6 +486,7 @@ pub(crate) fn schedule_pso_registration_hint(
         tier,
         desc: Arc::clone(desc),
         stages: stages.to_vec(),
+        estimated_cost: estimate_cost(stages),
     };
     if let Err(err) = worker.register_pso_hint(entry) {
         eprintln!(

@@ -5,7 +5,8 @@ use std::collections::{BTreeSet, HashSet};
 use uvr_shader_core::{ComparePredicate, ScalarType, WaveSize};
 
 use crate::cfg::{BranchCondKind, CfgTerminator, ControlFlowGraph};
-use crate::cfg_flow::{EdgeSide, RoutedFlowResult};
+use crate::cfg_flow::EdgeSide;
+use crate::cfg_flow_solve::RoutedFlowResult;
 use crate::cfg_scalar_effects::inst_scalar_effects;
 use crate::cfg_scalar_liveness::ScalarBits;
 use crate::decoder::{DecodedInst, DecodedProgram, Gfx10InstKind};

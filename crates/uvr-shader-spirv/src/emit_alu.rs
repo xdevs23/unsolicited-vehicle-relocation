@@ -108,38 +108,6 @@ impl Emitter<'_> {
         }
     }
 
-    fn emit_mul_legacy(
-        &mut self,
-        result_type: IrType,
-        res_ty: Word,
-        lhs: Word,
-        rhs: Word,
-    ) -> Result<Word, ShaderError> {
-        let zero = self
-            .types
-            .const_float_zero(&mut self.builder, result_type)?;
-        let bool_ty = self.types.bool_ty_for(&mut self.builder, result_type)?;
-        let lz = self
-            .builder
-            .f_ord_equal(bool_ty, None, lhs, zero)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let rz = self
-            .builder
-            .f_ord_equal(bool_ty, None, rhs, zero)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let either = self
-            .builder
-            .logical_or(bool_ty, None, lz, rz)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let prod = self
-            .builder
-            .f_mul(res_ty, None, lhs, rhs)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        self.builder
-            .select(res_ty, None, either, zero, prod)
-            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
-    }
-
     fn emit_bitwise_binary(
         &mut self,
         op: BinaryOp,

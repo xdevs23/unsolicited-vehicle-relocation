@@ -8,8 +8,8 @@ use uvr_gfx_core::{
     RootArgumentLayout, ShaderStage, StageBytecodeRef,
 };
 use uvr_shader_core::{
-    IrModule, LoweringProfile, RectListVaryingDesc, ResourceBinding, ShaderStageTools,
-    VertexInputSemantic,
+    DecodedContainer, IrModule, LoweringProfile, RectListVaryingDesc, ResourceBinding, ShaderError,
+    ShaderStageTools, VertexInputSemantic,
 };
 
 pub use crate::layout_desc::{LayoutHeapCaps, build_pipeline_layout_desc};
@@ -117,38 +117,38 @@ pub struct CompiledStageEntry {
     pub workgroup_size: [u32; 3],
 }
 
+pub fn decode_stage_container(
+    tools: &ShaderStageTools,
+    bytes: &[u8],
+) -> Result<DecodedContainer, Option<ShaderError>> {
+    let mut last_decode_err = None;
+    for decoder in &tools.decoders {
+        match decoder.decode(bytes) {
+            Ok(container) => return Ok(container),
+            Err(err) => last_decode_err = Some(err),
+        }
+    }
+    Err(last_decode_err)
+}
+
 pub fn lift_stage(
     tools: &ShaderStageTools,
     stage_ref: StageBytecodeRef<'_>,
     root_layout: Option<&RootArgumentLayout>,
 ) -> Result<LiftedStageEntry, GfxError> {
-    let mut decoded = None;
-    let mut last_decode_err = None;
-    for decoder in &tools.decoders {
-        match decoder.decode(stage_ref.bytes) {
-            Ok(container) => {
-                decoded = Some(container);
-                break;
-            }
-            Err(err) => {
-                last_decode_err = Some(err);
-            }
-        }
-    }
-    let Some(container) = decoded else {
+    let container = decode_stage_container(tools, stage_ref.bytes).map_err(|decode_err| {
         eprintln!(
-            "uvr-shader-tiers: decode failed stage={:?} digest={} len={} err={:?}",
+            "uvr-shader-tiers: decode failed stage={:?} digest={} len={} err={decode_err:?}",
             stage_ref.stage,
             stage_ref.digest,
             stage_ref.bytes.len(),
-            last_decode_err
         );
-        return Err(GfxError::PipelineFailed {
+        GfxError::PipelineFailed {
             reason: PipelineErrorKind::ShaderCompilationFailed {
                 stage: stage_ref.stage,
             },
-        });
-    };
+        }
+    })?;
 
     let module = tools.lifter.lift(&container, root_layout).map_err(|err| {
         eprintln!(

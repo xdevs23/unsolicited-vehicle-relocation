@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 #[path = "tests_pso_metrics_fixtures.rs"]
-mod fixtures;
+pub(crate) mod fixtures;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

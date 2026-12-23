@@ -6,7 +6,7 @@ use uvr_gfx10_desc::decode_gfx10_inline_sampler_descriptor;
 use uvr_shader_core::{BlockId, ResourceBinding, SamplerDesc, WaveSize};
 
 use crate::cfg::ControlFlowGraph;
-use crate::cfg_flow::solve_routed_flow;
+use crate::cfg_flow_solve::solve_routed_flow;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::descriptor_flow::{DescriptorFlowAnalysis, ResolvedBindings};
 use crate::descriptor_track::{
@@ -147,6 +147,18 @@ fn find_inline_sampler_pcs(
     program: &DecodedProgram,
     cfg: &ControlFlowGraph,
 ) -> HashMap<(BlockId, usize), SamplerDesc> {
+    let samples_images = program.instructions.iter().any(|inst| {
+        matches!(
+            inst.kind,
+            Gfx10InstKind::Mimg {
+                op: 0x20..=0x5F,
+                ..
+            }
+        )
+    });
+    if !samples_images {
+        return HashMap::new();
+    }
     let entry_states = solve_routed_flow(
         cfg,
         [SgprConst::Unknown; GFX10_SGPR_COUNT],

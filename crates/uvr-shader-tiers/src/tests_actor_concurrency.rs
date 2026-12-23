@@ -89,11 +89,8 @@ fn sample_tier2_job(device: &MockDevice, tag: u8, touch_count: u64) -> Tier2Job 
 }
 
 #[test]
-fn concurrent_duplicate_key_resolution_destroys_duplicate_handles_without_leaks() {
+fn concurrent_duplicate_key_resolution_compiles_once_and_shares_the_handle() {
     let (device, counters) = MockDevice::new(true);
-    counters.update(|c| {
-        c.fast_link_rendezvous = 2;
-    });
     let config = PipelineResolverConfig {
         enable_tier2: false,
         cache_dir: None,
@@ -127,8 +124,8 @@ fn concurrent_duplicate_key_resolution_destroys_duplicate_handles_without_leaks(
     assert_ne!(res1.cache_hit, res2.cache_hit);
 
     let mid = counters.snapshot();
-    assert_eq!(mid.fast_links, 2);
-    assert_eq!(mid.pipelines_destroyed, 1);
+    assert_eq!(mid.fast_links, 1);
+    assert_eq!(mid.pipelines_destroyed, 0);
 
     let input = SampleGraphicsInput::new(41);
     let stages = input.stages();

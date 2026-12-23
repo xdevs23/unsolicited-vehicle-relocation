@@ -56,6 +56,7 @@ fn make_order_job(
         tertiary_rank: 0,
         tier2_key: None,
         counts_as_prewarm_pipeline: priority == CompilePriority::ObservedPrewarm,
+        estimated_cost: None,
         work: Box::new(move || {
             log.modify(|cur| {
                 let mut next = cur.clone();
@@ -222,6 +223,7 @@ fn registration_backlog_o1_promote_keys_and_digests_preserve_order_and_cancel() 
             tier,
             desc: Arc::new(desc),
             stages,
+            estimated_cost: None,
         }
     };
 
@@ -344,6 +346,7 @@ fn make_signaling_order_job(
         tertiary_rank: 0,
         tier2_key: None,
         counts_as_prewarm_pipeline: false,
+        estimated_cost: None,
         work: Box::new(move || {
             log.modify(|cur| {
                 let mut next = cur.clone();

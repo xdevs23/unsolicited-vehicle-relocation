@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::sync::Arc;
 
@@ -8,18 +8,15 @@ use uvr_actor::{Actor, ActorHandle, Flow, ReplySender, WeakActorHandle};
 use uvr_gfx_core::{ContentDigest, GraphicsDevice};
 
 use crate::cost_model::Tier2Key;
+use crate::lane_budget::{AdaptiveLaneBudget, CompileMemorySample};
 use crate::pending_queue::PendingCompileQueue;
 use crate::prewarm::PrewarmContext;
 use crate::registration_backlog::{RegistrationBacklog, RegistrationEntry};
+use crate::worker_coord_leases::{InFlightCompile, LeaseQueue};
 use crate::worker_types::{
     CompileJob, CompileKey, CompilePriority, CompletedTier2, CoordCounters, CoordMessage,
     HeadroomRegime, WorkerBuildMsg, WorkerDrain, WorkerIdlePool,
 };
-
-pub(super) struct InFlightEntry {
-    pub(super) priority: CompilePriority,
-    pub(super) has_tier2: bool,
-}
 
 pub(crate) struct CompileCoordinatorActor {
     device: Arc<dyn GraphicsDevice>,
@@ -29,7 +26,13 @@ pub(crate) struct CompileCoordinatorActor {
     pub(super) pending: PendingCompileQueue,
     pub(super) backlog: RegistrationBacklog,
     pub(super) prewarm_ctx: Option<PrewarmContext>,
-    pub(super) in_flight: BTreeMap<CompileKey, InFlightEntry>,
+    pub(super) in_flight: BTreeMap<CompileKey, InFlightCompile>,
+    pub(super) superseded_background: BTreeSet<(usize, CompileKey)>,
+    pub(super) leases: LeaseQueue,
+    pub(super) lanes: AdaptiveLaneBudget,
+    pub(super) memory_sample: Option<CompileMemorySample>,
+    pub(super) raise_priority_denied: bool,
+    pub(super) prefer_urgent_next: bool,
     pub(super) counters: CoordCounters,
     pub(super) processed_enqueues: u64,
     pub(super) ready_swaps: Vec<CompletedTier2>,
@@ -48,6 +51,7 @@ impl CompileCoordinatorActor {
         idle_workers: WorkerIdlePool,
         weak_self: WeakActorHandle<CoordMessage>,
         counters: CoordCounters,
+        lanes: AdaptiveLaneBudget,
     ) -> Self {
         Self {
             device,
@@ -58,6 +62,12 @@ impl CompileCoordinatorActor {
             backlog: RegistrationBacklog::default(),
             prewarm_ctx: None,
             in_flight: BTreeMap::new(),
+            superseded_background: BTreeSet::new(),
+            leases: LeaseQueue::default(),
+            lanes,
+            memory_sample: None,
+            raise_priority_denied: false,
+            prefer_urgent_next: true,
             counters,
             processed_enqueues: 0,
             ready_swaps: Vec::new(),
@@ -129,6 +139,15 @@ impl CompileCoordinatorActor {
         }
     }
 
+    pub(super) fn cancel_queued_prewarm(&mut self, key: CompileKey) {
+        if self.pending.get(&key).is_some_and(|job| {
+            job.tier2_key.is_none() && job.priority != CompilePriority::UrgentAsyncDraw
+        }) {
+            drop(self.pending.remove(key));
+        }
+        self.cancel_backlog_key(key);
+    }
+
     pub(super) fn take_drain(&mut self) -> WorkerDrain {
         WorkerDrain {
             completed: mem::take(&mut self.ready_swaps),
@@ -182,7 +201,9 @@ impl CompileCoordinatorActor {
             if prev.priority == CompilePriority::UrgentAsyncDraw {
                 self.counters.record_async_graphics_cancelled();
             }
-            self.pending.insert(job);
+            let mut replacement = job;
+            replacement.estimated_cost = replacement.estimated_cost.max(prev.estimated_cost);
+            self.pending.insert(replacement);
         } else if job.priority == CompilePriority::UrgentAsyncDraw
             && prev.priority != CompilePriority::UrgentAsyncDraw
         {
@@ -193,6 +214,7 @@ impl CompileCoordinatorActor {
             promoted.pipeline_digest = promoted.pipeline_digest.or(prev.pipeline_digest);
             promoted.secondary_rank = prev.secondary_rank.max(promoted.secondary_rank);
             promoted.tertiary_rank = prev.tertiary_rank.max(promoted.tertiary_rank);
+            promoted.estimated_cost = prev.estimated_cost.max(promoted.estimated_cost);
             self.record_job_queued(&promoted);
             self.pending.insert(promoted);
         } else {
@@ -202,6 +224,7 @@ impl CompileCoordinatorActor {
             prev.pipeline_digest = prev.pipeline_digest.or(job.pipeline_digest);
             prev.secondary_rank = prev.secondary_rank.max(job.secondary_rank);
             prev.tertiary_rank = prev.tertiary_rank.max(job.tertiary_rank);
+            prev.estimated_cost = prev.estimated_cost.max(job.estimated_cost);
             self.pending.insert(prev);
         }
     }
@@ -228,16 +251,24 @@ impl CompileCoordinatorActor {
             }
             return;
         }
-        if let Some(active) = self.in_flight.get(&job.key) {
-            let allow_followup = (job.tier2_key.is_some() && !active.has_tier2)
-                || (job.priority == CompilePriority::UrgentAsyncDraw
-                    && active.priority != CompilePriority::UrgentAsyncDraw);
-            if !allow_followup {
+        let mut promote_background_key = None;
+        if let Some(active) = self.in_flight.get_mut(&job.key) {
+            let allow_tier2 = job.tier2_key.is_some() && !active.has_tier2;
+            let allow_urgent =
+                job.priority == CompilePriority::UrgentAsyncDraw && active.holder.is_background();
+            if !allow_tier2 && !allow_urgent {
                 return;
+            }
+            if allow_urgent {
+                active.urgent_waiting = true;
+                promote_background_key = Some(job.key);
             }
         }
         self.record_job_queued(&job);
         self.pending.insert(job);
+        if let Some(key) = promote_background_key {
+            self.try_promote_or_supersede(key);
+        }
     }
 
     pub(super) fn drain_pending_tier2_keys(&mut self) -> Vec<Tier2Key> {
@@ -269,14 +300,18 @@ impl Actor for CompileCoordinatorActor {
             }
             CoordMessage::BoostRanks(boosts) => self.boost_ranks(boosts),
             CoordMessage::BoostPipelineDigests(digests) => self.boost_pipeline_digests(digests),
-            CoordMessage::CancelKey(key) => {
-                if self.pending.get(&key).is_some_and(|job| {
-                    job.tier2_key.is_none() && job.priority != CompilePriority::UrgentAsyncDraw
-                }) {
-                    drop(self.pending.remove(key));
-                }
-                self.cancel_backlog_key(key);
-            }
+            CoordMessage::CancelKey(key) => self.cancel_queued_prewarm(key),
+            CoordMessage::AcquireLease {
+                key,
+                estimated_cost,
+                reply,
+            } => self.request_lease(key, estimated_cost, reply),
+            CoordMessage::ReleaseLease { key } => self.release_lease(key),
+            CoordMessage::JobStarted {
+                key,
+                thread,
+                raise_priority_denied,
+            } => self.record_worker_thread(key, thread, raise_priority_denied),
             CoordMessage::SetRegime(regime) => self.regime = regime,
             CoordMessage::SetRegimeAndDrain { regime, reply } => {
                 self.regime = regime;
@@ -303,6 +338,7 @@ impl Actor for CompileCoordinatorActor {
             } => self.handle_job_finished(worker_idx, key, tier2_key, outcome),
             CoordMessage::Shutdown { reply } => {
                 self.shutting_down = true;
+                self.leases.clear();
                 self.clear_pending();
                 self.clear_backlog();
                 self.prewarm_ctx = None;

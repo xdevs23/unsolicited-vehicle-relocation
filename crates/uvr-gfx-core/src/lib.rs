@@ -68,15 +68,16 @@ pub use global_va_table::{
     GLOBAL_VA_TABLE_HEADER_ENTRY_COUNT_DWORD, GlobalVaTableEntry, GlobalVaTableHeader,
 };
 pub use gpl::{
-    CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary, DescriptorBindingKind,
-    DescriptorBindingShape, DescriptorBindingSpec, FrameOptimizationReport, FramePaceSample,
-    GraphicsResolveOutcome, ImageComponentType, ImageViewKind, InlineSamplerBinding,
-    PipelineCacheStats, PipelineHandle, PipelineLayoutDesc, PipelineLayoutHandle,
-    PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineResolver,
-    PipelineResolverConfig, PipelineResolverFactory, PipelineResolverFactoryConsumer,
-    PipelineResolverFactoryConsumerSlot, PipelineTier, PipelineTimestampSample, ResolvedPipeline,
-    ResourceHeapSetHandle, ResourceHeapSlot, ResourceHeapUpdate, SamplerHeapSetHandle,
-    SamplerHeapUpdate, StageBytecodeOwned, StageBytecodeRef,
+    CompileActivityObserver, CompiledShaderStage, CreatedPipeline, CreatedPipelineLibrary,
+    DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec, FrameOptimizationReport,
+    FramePaceSample, GraphicsResolveOutcome, ImageComponentType, ImageViewKind,
+    InlineSamplerBinding, PipelineCacheStats, PipelineHandle, PipelineLayoutDesc,
+    PipelineLayoutHandle, PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode,
+    PipelineResolver, PipelineResolverConfig, PipelineResolverFactory,
+    PipelineResolverFactoryConsumer, PipelineResolverFactoryConsumerSlot, PipelineTier,
+    PipelineTimestampSample, ResolvedPipeline, ResourceHeapSetHandle, ResourceHeapSlot,
+    ResourceHeapUpdate, SamplerHeapSetHandle, SamplerHeapUpdate, StageBytecodeOwned,
+    StageBytecodeRef,
 };
 pub use hud::{
     HudActivityState, HudMissingApiEntry, HudOverlayConsumer, HudOverlayConsumerSlot,

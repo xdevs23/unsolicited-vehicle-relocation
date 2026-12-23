@@ -26,6 +26,7 @@ fn run_priority_probe(
             tertiary_rank: 0,
             tier2_key: None,
             counts_as_prewarm_pipeline: false,
+            estimated_cost: None,
             work: Box::new(move || {
                 let tid = rustix::thread::gettid();
                 let nice = rustix::process::getpriority_process(Some(tid));
@@ -126,6 +127,7 @@ fn urgent_draws_prefer_untouched_front_workers_while_background_reuses_back_work
                 tertiary_rank: 0,
                 tier2_key: None,
                 counts_as_prewarm_pipeline: false,
+                estimated_cost: None,
                 work: Box::new(move || {
                     tx.send(rustix::thread::gettid());
                     None
@@ -166,6 +168,7 @@ fn probe_urgent_tid_and_nice(
             tertiary_rank: 0,
             tier2_key: None,
             counts_as_prewarm_pipeline: false,
+            estimated_cost: None,
             work: Box::new(move || {
                 let tid = rustix::thread::gettid();
                 tx.send((tid, rustix::process::getpriority_process(Some(tid))));
@@ -224,6 +227,7 @@ fn multi_worker_pool_reserves_worker_zero_at_inherited_nice_under_heavy_backgrou
             tertiary_rank: 0,
             tier2_key: None,
             counts_as_prewarm_pipeline: false,
+            estimated_cost: None,
             work: Box::new(move || {
                 let tid = rustix::thread::gettid();
                 log.modify(|cur| {

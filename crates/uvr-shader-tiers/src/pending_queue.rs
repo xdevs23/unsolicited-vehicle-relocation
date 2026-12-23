@@ -9,7 +9,7 @@ use uvr_gfx_core::ContentDigest;
 use crate::cost_model::Tier2Key;
 use crate::worker_types::{CompileJob, CompileKey, CompilePriority};
 
-type PriorityOrderKey = (Reverse<u64>, Reverse<u64>, CompileKey);
+type PriorityOrderKey = (Reverse<u64>, Reverse<u64>, Reverse<Option<u64>>, CompileKey);
 
 pub(crate) struct PendingCompileQueue {
     jobs: BTreeMap<CompileKey, CompileJob>,
@@ -30,8 +30,13 @@ impl PendingCompileQueue {
         (
             Reverse(job.secondary_rank),
             Reverse(job.tertiary_rank),
+            Reverse(job.estimated_cost),
             job.key,
         )
+    }
+
+    pub(crate) fn has_priority(&self, priority: CompilePriority) -> bool {
+        !self.lanes[priority.dispatch_index()].is_empty()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -114,8 +119,8 @@ impl PendingCompileQueue {
         let lane = priority.dispatch_index();
         let key = self.lanes[lane]
             .iter()
-            .find(|(_, _, key)| !is_in_flight(*key))
-            .map(|(_, _, key)| *key)?;
+            .find(|(_, _, _, key)| !is_in_flight(*key))
+            .map(|(_, _, _, key)| *key)?;
         self.remove(key)
     }
 
@@ -123,7 +128,7 @@ impl PendingCompileQueue {
         let lane = priority.dispatch_index();
         let keys: Vec<CompileKey> = mem::take(&mut self.lanes[lane])
             .into_iter()
-            .map(|(_, _, key)| key)
+            .map(|(_, _, _, key)| key)
             .collect();
         let mut drained = Vec::with_capacity(keys.len());
         for key in keys {

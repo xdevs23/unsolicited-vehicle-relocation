@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use uvr_shader_core::BlockId;
 
@@ -13,7 +13,7 @@ pub(crate) enum EdgeSide {
     False,
 }
 
-type RouteKey = Vec<(u32, u32)>;
+pub(crate) type RouteKey = Vec<(u32, u32)>;
 
 fn writes_slot_on_edge(writes: &[CfgRouteWrite], slot: u32, side: EdgeSide) -> bool {
     writes.iter().any(|&write| match write {
@@ -31,7 +31,7 @@ fn writes_slot_on_edge(writes: &[CfgRouteWrite], slot: u32, side: EdgeSide) -> b
     })
 }
 
-fn block_edges(terminator: CfgTerminator) -> [Option<(BlockId, EdgeSide)>; 2] {
+pub(crate) fn block_edges(terminator: CfgTerminator) -> [Option<(BlockId, EdgeSide)>; 2] {
     match terminator {
         CfgTerminator::Branch { target } => [Some((target, EdgeSide::Unconditional)), None],
         CfgTerminator::CondBranch {
@@ -46,7 +46,7 @@ fn block_edges(terminator: CfgTerminator) -> [Option<(BlockId, EdgeSide)>; 2] {
     }
 }
 
-fn compute_live_route_slots(cfg: &ControlFlowGraph) -> Vec<Vec<u32>> {
+pub(crate) fn compute_live_route_slots(cfg: &ControlFlowGraph) -> Vec<Vec<u32>> {
     let block_count = cfg.blocks.len();
     let has_route_guards = cfg.blocks.iter().any(|block| {
         matches!(
@@ -146,7 +146,7 @@ fn project_route(route: &[(u32, u32)], live_slots: &[u32]) -> RouteKey {
         .collect()
 }
 
-fn refine_edge_route(
+pub(crate) fn refine_edge_route(
     block: &CfgBlock,
     route: &[(u32, u32)],
     side: EdgeSide,
@@ -169,176 +169,6 @@ fn refine_edge_route(
     Some(project_route(&next, target_live))
 }
 
-fn merge_target_state<K: Ord, S: Clone + PartialEq>(
-    target_entries: &mut BTreeMap<K, S>,
-    key: K,
-    incoming: &S,
-    meet: &impl Fn(&S, &S) -> S,
-) -> bool {
-    if let Some(existing) = target_entries.get_mut(&key) {
-        let merged = meet(existing, incoming);
-        if merged == *existing {
-            false
-        } else {
-            *existing = merged;
-            true
-        }
-    } else {
-        target_entries.extend([(key, incoming.clone())]);
-        true
-    }
-}
-
-pub(crate) struct RoutedFlowResult<S> {
-    pub(crate) states: Vec<Vec<S>>,
-    pub(crate) edges: Vec<Vec<Vec<(EdgeSide, usize, usize)>>>,
-}
-
-fn collect_routed_edges<S: Clone, K: Ord>(
-    cfg: &ControlFlowGraph,
-    live_in: &[Vec<u32>],
-    entries: &[BTreeMap<(RouteKey, K), S>],
-    transfer: &mut impl FnMut(usize, &mut S),
-    transfer_edge: &mut impl FnMut(usize, EdgeSide, usize, &S, &S) -> Option<(S, K)>,
-) -> Vec<Vec<Vec<(EdgeSide, usize, usize)>>> {
-    let block_count = cfg.blocks.len();
-    let key_indices: Vec<BTreeMap<&(RouteKey, K), usize>> = entries
-        .iter()
-        .map(|map| map.keys().enumerate().map(|(i, k)| (k, i)).collect())
-        .collect();
-    let mut edges = vec![Vec::new(); block_count];
-    for idx in 0..block_count {
-        let block = &cfg.blocks[idx];
-        let mut block_edges_out = Vec::with_capacity(entries[idx].len());
-        for ((route, _), entry_st) in &entries[idx] {
-            let mut exit_st = entry_st.clone();
-            transfer(idx, &mut exit_st);
-            let mut route_edges = Vec::new();
-            for (target, side) in block_edges(block.terminator).into_iter().flatten() {
-                let Ok(target_idx) = usize::try_from(target.0) else {
-                    continue;
-                };
-                if target_idx >= block_count {
-                    continue;
-                }
-                let Some(next_route) = refine_edge_route(block, route, side, &live_in[target_idx])
-                else {
-                    continue;
-                };
-                let Some((_, extra_key)) = transfer_edge(idx, side, target_idx, entry_st, &exit_st)
-                else {
-                    continue;
-                };
-                if let Some(&target_route_idx) =
-                    key_indices[target_idx].get(&(next_route, extra_key))
-                {
-                    route_edges.push((side, target_idx, target_route_idx));
-                }
-            }
-            block_edges_out.push(route_edges);
-        }
-        edges[idx] = block_edges_out;
-    }
-    edges
-}
-
-pub(crate) fn solve_routed_flow_routes<S: Clone + PartialEq, K: Ord + Clone>(
-    cfg: &ControlFlowGraph,
-    entry_state: S,
-    entry_extra_key: K,
-    meet: impl Fn(&S, &S) -> S,
-    mut transfer: impl FnMut(usize, &mut S),
-    mut transfer_edge: impl FnMut(usize, EdgeSide, usize, &S, &S) -> Option<(S, K)>,
-) -> RoutedFlowResult<S> {
-    let block_count = cfg.blocks.len();
-    if block_count == 0 {
-        return RoutedFlowResult {
-            states: Vec::new(),
-            edges: Vec::new(),
-        };
-    }
-    let live_in = compute_live_route_slots(cfg);
-    let mut entries: Vec<BTreeMap<(RouteKey, K), S>> = vec![BTreeMap::new(); block_count];
-    let mut dirty = vec![false; block_count];
-    let entry_route: RouteKey = live_in[0].iter().map(|&slot| (slot, 0)).collect();
-    entries[0].extend([((entry_route, entry_extra_key), entry_state)]);
-    dirty[0] = true;
-
-    let mut any_dirty = true;
-    while any_dirty {
-        any_dirty = false;
-        for idx in 0..block_count {
-            if !dirty[idx] {
-                continue;
-            }
-            dirty[idx] = false;
-            let block = &cfg.blocks[idx];
-            let incoming: Vec<((RouteKey, K), S)> = entries[idx]
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            for ((route, _), entry_st) in incoming {
-                let mut exit_st = entry_st.clone();
-                transfer(idx, &mut exit_st);
-                for (target, side) in block_edges(block.terminator).into_iter().flatten() {
-                    let Ok(target_idx) = usize::try_from(target.0) else {
-                        continue;
-                    };
-                    if target_idx >= block_count {
-                        continue;
-                    }
-                    let Some(next_route) =
-                        refine_edge_route(block, &route, side, &live_in[target_idx])
-                    else {
-                        continue;
-                    };
-                    let Some((edge_state, extra_key)) =
-                        transfer_edge(idx, side, target_idx, &entry_st, &exit_st)
-                    else {
-                        continue;
-                    };
-                    if merge_target_state(
-                        &mut entries[target_idx],
-                        (next_route, extra_key),
-                        &edge_state,
-                        &meet,
-                    ) {
-                        dirty[target_idx] = true;
-                        any_dirty = true;
-                    }
-                }
-            }
-        }
-    }
-
-    let edges = collect_routed_edges(cfg, &live_in, &entries, &mut transfer, &mut transfer_edge);
-    let states = entries
-        .into_iter()
-        .map(|map| map.into_values().collect())
-        .collect();
-    RoutedFlowResult { states, edges }
-}
-
-pub(crate) fn solve_routed_flow<S: Clone + PartialEq>(
-    cfg: &ControlFlowGraph,
-    entry_state: S,
-    meet: impl Fn(&S, &S) -> S,
-    transfer: impl FnMut(usize, &mut S),
-) -> Vec<Option<S>> {
-    solve_routed_flow_routes(
-        cfg,
-        entry_state,
-        (),
-        &meet,
-        transfer,
-        |_, _, _, _, exit_st| Some((exit_st.clone(), ())),
-    )
-    .states
-    .into_iter()
-    .map(|states| states.into_iter().reduce(|acc, st| meet(&acc, &st)))
-    .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -346,7 +176,7 @@ mod tests {
     use uvr_shader_core::BlockId;
 
     use crate::cfg::{BranchCondKind, CfgBlock, CfgRouteWrite, CfgTerminator, ControlFlowGraph};
-    use crate::cfg_flow::solve_routed_flow;
+    use crate::cfg_flow_solve::solve_routed_flow;
     use crate::cfg_struct::rebuild_edges;
 
     fn run_reach(

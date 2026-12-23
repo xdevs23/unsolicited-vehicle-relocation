@@ -957,6 +957,7 @@ name = "uvr-shader-gfx10"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "rustc-hash",
  "uvr-gfx10-desc",
  "uvr-registry-core",
  "uvr-shader-core",

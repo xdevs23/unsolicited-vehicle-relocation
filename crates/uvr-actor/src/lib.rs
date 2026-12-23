@@ -50,7 +50,7 @@ pub use pool::{PriorityPool, PriorityPoolHandle};
 pub use pool_types::{HeadroomGate, PoolMetrics, Priority, UnlimitedHeadroom};
 pub use priority::{
     LOWEST_LINUX_NICE, ThreadSchedulingClass, current_thread_scheduling, enter_scheduling_class,
-    set_current_thread_scheduling,
+    set_current_thread_scheduling, set_thread_scheduling,
 };
 pub use reactor::{
     ReactorBackend, ReactorHandle, ReactorWaker, WeakReactorHandle, spawn_reactor,

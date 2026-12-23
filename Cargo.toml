@@ -69,6 +69,7 @@ procfs = { version = "=0.18.0", default-features = false }
 quick-xml = { version = "=0.41.0", default-features = false }
 raw-window-handle = "=0.6.2"
 rspirv = "=0.13.0"
+rustc-hash = "=1.1.0"
 rustix = { version = "=1.1.6", default-features = false, features = ["event", "fs", "param", "process", "std", "thread"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"

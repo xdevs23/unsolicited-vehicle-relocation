@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use uvr_shader_core::{
     DecodedContainer, IndexUniformity, IrErrorKind, IrOp, RegisterContract, SamplerRef,
@@ -295,7 +296,7 @@ fn descriptor_flow_state_meet_is_commutative_associative_and_idempotent() {
     let samples = [
         DescriptorFlowState::from_sgprs(base_sgprs.clone()),
         DescriptorFlowState {
-            sgprs: base_sgprs.clone(),
+            sgprs: Arc::new(base_sgprs.clone()),
             exec: ExecVgprState {
                 active: ActiveVgprs::Active(BTreeMap::from([
                     (4, h0.clone()),
@@ -311,7 +312,7 @@ fn descriptor_flow_state_meet_is_commutative_associative_and_idempotent() {
             spill_lanes: BTreeMap::from([((31, 0), SgprOrigin::Const(0))]),
         },
         DescriptorFlowState {
-            sgprs: base_sgprs.clone(),
+            sgprs: Arc::new(base_sgprs.clone()),
             exec: ExecVgprState {
                 active: ActiveVgprs::Empty,
                 saved: BTreeMap::from([
@@ -327,7 +328,7 @@ fn descriptor_flow_state_meet_is_commutative_associative_and_idempotent() {
             spill_lanes: BTreeMap::from([((31, 0), h0.clone())]),
         },
         DescriptorFlowState {
-            sgprs: base_sgprs,
+            sgprs: Arc::new(base_sgprs),
             exec: ExecVgprState {
                 active: ActiveVgprs::Active(BTreeMap::from([(4, t2)])),
                 saved: BTreeMap::from([

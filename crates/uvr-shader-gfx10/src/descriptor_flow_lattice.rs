@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use uvr_shader_core::{
     BlockId, DecodedContainer, RootArgumentLayout, UserSgprContent, UserSgprSlot, WaveSize,
@@ -8,6 +9,7 @@ use uvr_shader_core::{
 
 use crate::decoder::Gfx10InstKind;
 use crate::descriptor_flow::{DescriptorFlowAnalysis, DescriptorHeapKind, TableFetchInfo};
+pub(crate) use crate::descriptor_flow_meet::{meet_flow_states, meet_origin};
 use crate::descriptor_track::{
     DESCRIPTOR_SLOT_STRIDE_BYTES, GFX10_SGPR_COUNT, SAMPLER_SLOT_STRIDE_BYTES,
     inst_written_sgpr_range, smem_load_dwords, smem_uses_buffer_descriptor,
@@ -29,7 +31,6 @@ pub(crate) struct FlowStepEnv<'a> {
 
 const RESOURCE_TABLE_STRIDE_DWORDS: u8 = 8;
 const SAMPLER_TABLE_STRIDE_DWORDS: u8 = 4;
-const MAX_TABLE_CANDIDATES: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct ConflictSources(u16);
@@ -118,105 +119,6 @@ pub(crate) enum SgprOrigin {
 
 pub(crate) type SgprFlowState = [SgprOrigin; GFX10_SGPR_COUNT];
 
-pub(crate) fn meet_flow_states(a: &SgprFlowState, b: &SgprFlowState) -> SgprFlowState {
-    std::array::from_fn(|reg| meet_origin(&a[reg], &b[reg]))
-}
-
-const fn origin_source_flag(origin: &SgprOrigin) -> ConflictSources {
-    match origin {
-        SgprOrigin::Const(_) => ConflictSources::CONST,
-        SgprOrigin::UserBase(UserSgprContent::SamplerHeapBase) => {
-            ConflictSources::SAMPLER_HEAP_BASE
-        }
-        SgprOrigin::UserBase(UserSgprContent::ResourceHeapBase) => {
-            ConflictSources::RESOURCE_HEAP_BASE
-        }
-        SgprOrigin::UserBase(UserSgprContent::RootDescriptor { .. })
-        | SgprOrigin::RootDescriptorLo { .. }
-        | SgprOrigin::RootDescriptorHi { .. } => ConflictSources::ROOT_DESCRIPTOR,
-        SgprOrigin::SpillTablePtrLo | SgprOrigin::SpillTablePtrHi => {
-            ConflictSources::SPILL_TABLE_PTR
-        }
-        SgprOrigin::UserBase(_) => ConflictSources::USER_OTHER,
-        SgprOrigin::TableFetch { .. } => ConflictSources::TABLE_FETCH,
-        SgprOrigin::TableSet { has_unknown, .. } => {
-            if *has_unknown {
-                ConflictSources::TABLE_FETCH.union(ConflictSources::UNKNOWN)
-            } else {
-                ConflictSources::TABLE_FETCH
-            }
-        }
-        SgprOrigin::HeapFetch {
-            heap: DescriptorHeapKind::Sampler,
-            ..
-        } => ConflictSources::SAMPLER_HEAP_FETCH,
-        SgprOrigin::HeapFetch {
-            heap: DescriptorHeapKind::Resource,
-            ..
-        } => ConflictSources::RESOURCE_HEAP_FETCH,
-        SgprOrigin::Unknown => ConflictSources::UNKNOWN,
-        SgprOrigin::Conflict(flags) => *flags,
-    }
-}
-
-fn push_table_candidates(
-    origin: &SgprOrigin,
-    out: &mut BTreeSet<(u32, u32)>,
-    has_unknown: &mut bool,
-) -> bool {
-    match origin {
-        SgprOrigin::TableFetch { parameter, slot } => {
-            out.extend([(*parameter, *slot)]);
-            true
-        }
-        SgprOrigin::TableSet {
-            entries,
-            has_unknown: u,
-        } => {
-            out.extend(entries.iter().copied());
-            *has_unknown |= *u;
-            true
-        }
-        SgprOrigin::Unknown => {
-            *has_unknown = true;
-            true
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn meet_origin(a: &SgprOrigin, b: &SgprOrigin) -> SgprOrigin {
-    if a == b {
-        return a.clone();
-    }
-    let mut merged = BTreeSet::new();
-    let mut has_unknown = false;
-    if push_table_candidates(a, &mut merged, &mut has_unknown)
-        && push_table_candidates(b, &mut merged, &mut has_unknown)
-        && !merged.is_empty()
-    {
-        if merged.len() > MAX_TABLE_CANDIDATES {
-            let flags = if has_unknown {
-                ConflictSources::TABLE_FETCH.union(ConflictSources::UNKNOWN)
-            } else {
-                ConflictSources::TABLE_FETCH
-            };
-            return SgprOrigin::Conflict(flags);
-        }
-        if !has_unknown
-            && merged.len() == 1
-            && let Some(&(parameter, slot)) = merged.iter().next()
-        {
-            return SgprOrigin::TableFetch { parameter, slot };
-        }
-        return SgprOrigin::TableSet {
-            entries: merged,
-            has_unknown,
-        };
-    }
-    SgprOrigin::Conflict(origin_source_flag(a).union(origin_source_flag(b)))
-}
-
 fn get_sgpr(state: &SgprFlowState, reg: u8) -> SgprOrigin {
     state
         .get(usize::from(reg))
@@ -297,22 +199,20 @@ struct SmemFlowLoad {
 }
 
 pub(crate) fn fill_lanes(
-    state: &mut SgprFlowState,
+    state: &mut Arc<SgprFlowState>,
     dst: u8,
     dwords: u8,
     mut make: impl FnMut(u8) -> SgprOrigin,
 ) {
     for lane in 0..dwords {
-        if let Some(slot) = state.get_mut(usize::from(dst.saturating_add(lane))) {
-            *slot = make(lane);
-        }
+        set_sgpr(state, dst.saturating_add(lane), make(lane));
     }
 }
 
 fn step_smem_descriptor_load(
     load: SmemFlowLoad,
     env: FlowStepEnv<'_>,
-    state: &mut SgprFlowState,
+    state: &mut Arc<SgprFlowState>,
     block: BlockId,
     pc: usize,
     analysis: &mut Option<&mut DescriptorFlowAnalysis>,
@@ -404,16 +304,17 @@ fn step_smem_descriptor_load(
     }
 }
 
-fn set_sgpr(state: &mut SgprFlowState, reg: u8, val: SgprOrigin) {
-    if let Some(slot) = state.get_mut(usize::from(reg)) {
-        *slot = val;
+pub(crate) fn set_sgpr(state: &mut Arc<SgprFlowState>, reg: u8, val: SgprOrigin) {
+    let reg = usize::from(reg);
+    if state.get(reg).is_some_and(|current| *current != val) {
+        Arc::make_mut(state)[reg] = val;
     }
 }
 
 pub(crate) fn step_flow_inst(
     kind: &Gfx10InstKind,
     env: FlowStepEnv<'_>,
-    state: &mut SgprFlowState,
+    state: &mut Arc<SgprFlowState>,
     block: BlockId,
     pc: usize,
     analysis: &mut Option<&mut DescriptorFlowAnalysis>,
@@ -484,9 +385,7 @@ pub(crate) fn step_flow_inst(
         _ => {
             if let Some((start, end)) = inst_written_sgpr_range(kind, env.wave_size) {
                 for reg in start..end {
-                    if let Some(slot) = state.get_mut(usize::from(reg)) {
-                        *slot = SgprOrigin::Unknown;
-                    }
+                    set_sgpr(state, reg, SgprOrigin::Unknown);
                 }
             }
         }

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BinaryHeap, HashMap};
-
+use rustc_hash::FxHashMap;
 use uvr_shader_core::{
     BinaryOp, BlockId, IrInst, IrModule, IrOp, IrType, ScalarType, UnaryOp, ValueId,
 };
@@ -12,46 +11,72 @@ use crate::ir_select_cse::{CseOp, SimplifyOutcome, cse_key, simplify_inst};
 use crate::ir_select_guard::{Guard, compute_demand_guards, rewrite_guarded_uses};
 use crate::ssa_rewrite::map_uses_in_op;
 
+#[derive(Clone, Copy)]
+enum FoldableDef {
+    Const(ScalarType, u64),
+    Select {
+        cond: ValueId,
+        if_true: ValueId,
+        if_false: ValueId,
+    },
+    BoolAnd(ValueId, ValueId),
+    BoolNot(ValueId),
+    Opaque,
+}
+
+#[derive(Clone, Copy)]
+struct ValueDef {
+    location: InstPosition,
+    is_scalar_bool: bool,
+    def: FoldableDef,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct InstPosition {
+    pub(crate) block: usize,
+    pub(crate) inst: usize,
+}
+
+#[derive(Default)]
 pub(crate) struct ValueGraph {
-    pub(crate) def_loc: Vec<Option<(usize, usize)>>,
-    def_order: Vec<Option<u32>>,
-    scalar_bool: Vec<bool>,
-    const_val: Vec<Option<(ScalarType, u64)>>,
-    select_def: Vec<Option<(ValueId, ValueId, ValueId)>>,
-    bool_and: Vec<Option<(ValueId, ValueId)>>,
-    bool_not: Vec<Option<ValueId>>,
+    order_by_value: Vec<Option<u32>>,
+    defs: Vec<ValueDef>,
     replacements: Vec<Option<ValueId>>,
+    has_replacements: bool,
 }
 
 impl ValueGraph {
-    fn new(max_val: usize) -> Self {
-        Self {
-            def_loc: vec![None; max_val],
-            def_order: vec![None; max_val],
-            scalar_bool: vec![false; max_val],
-            const_val: vec![None; max_val],
-            select_def: vec![None; max_val],
-            bool_and: vec![None; max_val],
-            bool_not: vec![None; max_val],
-            replacements: vec![None; max_val],
-        }
+    fn reset(&mut self, max_val: usize) {
+        self.order_by_value.clear();
+        self.order_by_value.resize(max_val, None);
+        self.replacements.clear();
+        self.replacements.resize(max_val, None);
+        self.defs.clear();
+        self.has_replacements = false;
     }
 
-    fn clear(&mut self) {
-        self.def_loc.fill(None);
-        self.def_order.fill(None);
-        self.scalar_bool.fill(false);
-        self.const_val.fill(None);
-        self.select_def.fill(None);
-        self.bool_and.fill(None);
-        self.bool_not.fill(None);
-        self.replacements.fill(None);
+    pub(crate) fn def_count(&self) -> usize {
+        self.defs.len()
+    }
+
+    pub(crate) fn order_of(&self, id: ValueId) -> Option<u32> {
+        self.order_by_value.get(val_idx(id)?).copied().flatten()
+    }
+
+    pub(crate) fn def_slot(&self, id: ValueId) -> Option<usize> {
+        usize::try_from(self.order_of(id)?).ok()
+    }
+
+    pub(crate) fn position_of_slot(&self, slot: usize) -> Option<InstPosition> {
+        self.defs.get(slot).map(|def| def.location)
+    }
+
+    fn def_of(&self, id: ValueId) -> Option<&ValueDef> {
+        self.defs.get(self.def_slot(id)?)
     }
 
     pub(crate) fn is_scalar_bool(&self, id: ValueId) -> bool {
-        val_idx(id)
-            .and_then(|i| self.scalar_bool.get(i).copied())
-            .unwrap_or(false)
+        self.def_of(id).is_some_and(|def| def.is_scalar_bool)
     }
 
     fn resolve(&self, mut id: ValueId) -> ValueId {
@@ -72,169 +97,48 @@ impl ValueGraph {
         }
         if let Some(slot) = val_idx(from).and_then(|i| self.replacements.get_mut(i)) {
             *slot = Some(to);
+            self.has_replacements = true;
         }
-    }
-
-    fn order_of(&self, id: ValueId) -> Option<u32> {
-        val_idx(id).and_then(|i| self.def_order.get(i).copied().flatten())
-    }
-
-    fn is_strictly_earlier(&self, operand: ValueId, def_ord: u32) -> bool {
-        self.order_of(operand).is_some_and(|ord| ord < def_ord)
     }
 
     pub(crate) fn const_bool(&self, id: ValueId) -> Option<bool> {
-        val_idx(id)
-            .and_then(|i| self.const_val.get(i).copied().flatten())
-            .and_then(|(s, bits)| (s == ScalarType::Bool).then_some(bits != 0))
+        self.const_bits(id, ScalarType::Bool).map(|bits| bits != 0)
     }
 
     pub(crate) fn const_bits(&self, id: ValueId, expected_scalar: ScalarType) -> Option<u64> {
-        val_idx(id)
-            .and_then(|i| self.const_val.get(i).copied().flatten())
-            .and_then(|(s, bits)| (s == expected_scalar).then_some(bits))
+        match self.def_of(id)?.def {
+            FoldableDef::Const(scalar, bits) if scalar == expected_scalar => Some(bits),
+            _ => None,
+        }
     }
 
     pub(crate) fn select_of(&self, id: ValueId) -> Option<(ValueId, ValueId, ValueId)> {
-        val_idx(id).and_then(|i| self.select_def.get(i).copied().flatten())
+        match self.def_of(id)?.def {
+            FoldableDef::Select {
+                cond,
+                if_true,
+                if_false,
+            } => Some((cond, if_true, if_false)),
+            _ => None,
+        }
     }
 
-    fn bool_and_of(&self, id: ValueId) -> Option<(ValueId, ValueId)> {
-        val_idx(id).and_then(|i| self.bool_and.get(i).copied().flatten())
+    pub(crate) fn bool_and_of(&self, id: ValueId) -> Option<(ValueId, ValueId)> {
+        match self.def_of(id)?.def {
+            FoldableDef::BoolAnd(lhs, rhs) => Some((lhs, rhs)),
+            _ => None,
+        }
     }
 
     pub(crate) fn bool_not_of(&self, id: ValueId) -> Option<ValueId> {
-        val_idx(id).and_then(|i| self.bool_not.get(i).copied().flatten())
+        match self.def_of(id)?.def {
+            FoldableDef::BoolNot(value) => Some(value),
+            _ => None,
+        }
     }
 
-    fn is_not_of(&self, a: ValueId, b: ValueId) -> bool {
+    pub(crate) fn is_not_of(&self, a: ValueId, b: ValueId) -> bool {
         self.bool_not_of(a) == Some(b) || self.bool_not_of(b) == Some(a)
-    }
-
-    pub(crate) fn implies_true(&self, from: ValueId, target: ValueId) -> bool {
-        if from == target {
-            return true;
-        }
-        let Some(target_ord) = self.order_of(target) else {
-            return false;
-        };
-        if self.order_of(from).is_none_or(|ord| ord <= target_ord) {
-            return false;
-        }
-        let Some((l, r)) = self.bool_and_of(from) else {
-            return false;
-        };
-        if l == target || r == target {
-            return true;
-        }
-        let mut stack = Vec::new();
-        for child in [l, r] {
-            if self.order_of(child).is_some_and(|ord| ord > target_ord) {
-                stack.push(child);
-            }
-        }
-        if stack.is_empty() {
-            return false;
-        }
-        let mut seen = Vec::new();
-        while let Some(cur) = stack.pop() {
-            if seen.contains(&cur) {
-                continue;
-            }
-            seen.push(cur);
-            if let Some((cl, cr)) = self.bool_and_of(cur) {
-                if cl == target || cr == target {
-                    return true;
-                }
-                for child in [cl, cr] {
-                    if self.order_of(child).is_some_and(|ord| ord > target_ord) {
-                        stack.push(child);
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn has_direct_contradiction(&self, negated_holder: ValueId, positive_holder: ValueId) -> bool {
-        if let Some(inner) = self.bool_not_of(negated_holder)
-            && self.implies_true(positive_holder, inner)
-        {
-            return true;
-        }
-        if let Some((l, r)) = self.bool_and_of(negated_holder) {
-            for child in [l, r] {
-                if let Some(inner) = self.bool_not_of(child)
-                    && self.implies_true(positive_holder, inner)
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    pub(crate) fn implies_false(&self, from: ValueId, target: ValueId) -> bool {
-        if self.is_not_of(from, target) {
-            return true;
-        }
-        self.has_direct_contradiction(from, target) || self.has_direct_contradiction(target, from)
-    }
-
-    pub(crate) fn join_pred(&self, a: ValueId, b: ValueId) -> Option<ValueId> {
-        if a == b || self.implies_true(b, a) {
-            return Some(a);
-        }
-        if self.implies_true(a, b) {
-            return Some(b);
-        }
-        if self.bool_and_of(a).is_none() || self.bool_and_of(b).is_none() {
-            return None;
-        }
-        let oa = self.order_of(a)?;
-        let ob = self.order_of(b)?;
-        let mut heap_a: BinaryHeap<(u32, ValueId)> = BinaryHeap::from([(oa, a)]);
-        let mut heap_b: BinaryHeap<(u32, ValueId)> = BinaryHeap::from([(ob, b)]);
-        let mut seen_a: Vec<ValueId> = vec![a];
-        let mut seen_b: Vec<ValueId> = vec![b];
-
-        while let (Some(&(ord_a, va)), Some(&(ord_b, vb))) = (heap_a.peek(), heap_b.peek()) {
-            if va == vb {
-                return Some(va);
-            }
-            if ord_a >= ord_b {
-                if let Some((_, cur)) = heap_a.pop() {
-                    if seen_b.contains(&cur) {
-                        return Some(cur);
-                    }
-                    if let Some((l, r)) = self.bool_and_of(cur) {
-                        for child in [l, r] {
-                            if !seen_a.contains(&child) {
-                                seen_a.push(child);
-                                if let Some(ord) = self.order_of(child) {
-                                    heap_a.push((ord, child));
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if let Some((_, cur)) = heap_b.pop() {
-                if seen_a.contains(&cur) {
-                    return Some(cur);
-                }
-                if let Some((l, r)) = self.bool_and_of(cur) {
-                    for child in [l, r] {
-                        if !seen_b.contains(&child) {
-                            seen_b.push(child);
-                            if let Some(ord) = self.order_of(child) {
-                                heap_b.push((ord, child));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
     }
 
     pub(crate) fn unwrap_under_pred(&self, mut val: ValueId, pred: ValueId) -> ValueId {
@@ -287,55 +191,61 @@ impl ValueGraph {
         }
     }
 
-    fn record_def(&mut self, b_idx: usize, i_idx: usize, ord: u32, inst: &IrInst) {
-        let Some(res) = inst.result else {
-            return;
-        };
-        let Some(idx) = val_idx(res) else {
-            return;
-        };
-        if idx >= self.def_loc.len() {
-            return;
-        }
-        self.def_loc[idx] = Some((b_idx, i_idx));
-        self.def_order[idx] = Some(ord);
-        self.scalar_bool[idx] = inst.result_type == IrType::Scalar(ScalarType::Bool);
-        match inst.op {
-            IrOp::Const { bits } => {
-                if let IrType::Scalar(s) = inst.result_type {
-                    self.const_val[idx] = Some((s, bits));
+    fn classify_def(&self, inst: &IrInst) -> FoldableDef {
+        let is_defined = |operand: ValueId| self.order_of(operand).is_some();
+        let is_bool = inst.result_type == IrType::Scalar(ScalarType::Bool);
+        match (&inst.op, inst.result_type) {
+            (&IrOp::Const { bits }, IrType::Scalar(scalar)) => FoldableDef::Const(scalar, bits),
+            (
+                &IrOp::Select {
+                    cond,
+                    if_true,
+                    if_false,
+                },
+                _,
+            ) if self.is_scalar_bool(cond) && is_defined(if_true) && is_defined(if_false) => {
+                FoldableDef::Select {
+                    cond,
+                    if_true,
+                    if_false,
                 }
             }
-            IrOp::Select {
-                cond,
-                if_true,
-                if_false,
-            } if self.is_scalar_bool(cond)
-                && self.is_strictly_earlier(if_true, ord)
-                && self.is_strictly_earlier(if_false, ord) =>
-            {
-                self.select_def[idx] = Some((cond, if_true, if_false));
-            }
-            IrOp::Binary {
-                op: BinaryOp::BitAnd,
-                lhs,
-                rhs,
-            } if inst.result_type == IrType::Scalar(ScalarType::Bool)
-                && self.is_strictly_earlier(lhs, ord)
-                && self.is_strictly_earlier(rhs, ord) =>
-            {
-                self.bool_and[idx] = Some((lhs, rhs));
-            }
-            IrOp::Unary {
-                op: UnaryOp::Not,
-                value,
-            } if inst.result_type == IrType::Scalar(ScalarType::Bool)
-                && self.is_strictly_earlier(value, ord) =>
-            {
-                self.bool_not[idx] = Some(value);
-            }
-            _ => {}
+            (
+                &IrOp::Binary {
+                    op: BinaryOp::BitAnd,
+                    lhs,
+                    rhs,
+                },
+                _,
+            ) if is_bool && is_defined(lhs) && is_defined(rhs) => FoldableDef::BoolAnd(lhs, rhs),
+            (
+                &IrOp::Unary {
+                    op: UnaryOp::Not,
+                    value,
+                },
+                _,
+            ) if is_bool && is_defined(value) => FoldableDef::BoolNot(value),
+            _ => FoldableDef::Opaque,
         }
+    }
+
+    fn record_def(&mut self, location: InstPosition, inst: &IrInst) {
+        let Some(value_idx) = inst.result.and_then(val_idx) else {
+            return;
+        };
+        let def = self.classify_def(inst);
+        let Ok(order) = u32::try_from(self.defs.len()) else {
+            return;
+        };
+        let Some(slot) = self.order_by_value.get_mut(value_idx) else {
+            return;
+        };
+        *slot = Some(order);
+        self.defs.push(ValueDef {
+            location,
+            is_scalar_bool: inst.result_type == IrType::Scalar(ScalarType::Bool),
+            def,
+        });
     }
 }
 
@@ -394,10 +304,9 @@ fn compute_rpo(module: &IrModule) -> Vec<usize> {
 
 fn run_forward_pass(module: &mut IrModule, rpo: &[usize], graph: &mut ValueGraph) -> bool {
     let entry_id = module.entry_block;
-    let mut entry_cse: HashMap<(IrType, CseOp), ValueId> = HashMap::new();
-    let mut block_cse: HashMap<(IrType, CseOp), ValueId> = HashMap::new();
+    let mut entry_cse: FxHashMap<(IrType, CseOp), ValueId> = FxHashMap::default();
+    let mut block_cse: FxHashMap<(IrType, CseOp), ValueId> = FxHashMap::default();
     let mut changed = false;
-    let mut next_order = 0u32;
 
     for &b_idx in rpo {
         let is_entry = module.blocks[b_idx].id == entry_id;
@@ -423,23 +332,31 @@ fn run_forward_pass(module: &mut IrModule, rpo: &[usize], graph: &mut ValueGraph
             if let Some(res) = inst.result
                 && let Some(key) = cse_key(inst.result_type, &inst.op)
             {
-                if let Some(&existing) = entry_cse.get(&key).or_else(|| block_cse.get(&key)) {
+                let in_scope = if is_entry {
+                    &mut entry_cse
+                } else if let Some(&existing) = entry_cse.get(&key) {
                     graph.record_replacement(res, existing);
                     continue;
-                }
-                if is_entry {
-                    entry_cse.extend([(key, res)]);
                 } else {
-                    block_cse.extend([(key, res)]);
+                    &mut block_cse
+                };
+                let available = *in_scope.entry(key).or_insert(res);
+                if available != res {
+                    graph.record_replacement(res, available);
+                    continue;
                 }
             }
-            let ord = next_order;
-            next_order = next_order.saturating_add(1);
-            graph.record_def(b_idx, i_idx, ord, inst);
+            graph.record_def(
+                InstPosition {
+                    block: b_idx,
+                    inst: i_idx,
+                },
+                inst,
+            );
         }
     }
 
-    if graph.replacements.iter().any(Option::is_some) {
+    if graph.has_replacements {
         for inst in module.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
             map_uses_in_op(&mut inst.op, &mut |u| {
                 let resolved = graph.resolve(*u);
@@ -471,9 +388,9 @@ pub fn fold_select_chains(module: &mut IrModule) {
     if rpo.is_empty() {
         return;
     }
-    let mut graph = ValueGraph::new(max_val);
+    let mut graph = ValueGraph::default();
     loop {
-        graph.clear();
+        graph.reset(max_val);
         let fwd_changed = run_forward_pass(module, &rpo, &mut graph);
         let guards = compute_demand_guards(module, &graph);
         let bwd_changed = rewrite_guarded_uses(module, &graph, &guards);

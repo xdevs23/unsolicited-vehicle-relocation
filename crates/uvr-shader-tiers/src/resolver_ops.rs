@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use uvr_gfx_core::{
     ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
-    GraphicsDevice, PipelineResolver, PipelineStateDescriptor, PipelineTimestampSample,
-    ResolvedPipeline, ShaderStage, SubmissionTicket,
+    GraphicsDevice, PipelineStateDescriptor, PipelineTimestampSample, ResolvedPipeline,
+    ShaderStage, SubmissionTicket,
 };
 use uvr_shader_core::FragmentOutputTypes;
 
@@ -305,113 +305,6 @@ impl Tier1PipelineResolver {
         match &self.snapshot_worker {
             Some(worker) => worker.write_snapshot_sync(true).map_err(map_snapshot_error),
             None => Ok(0),
-        }
-    }
-
-    fn record_observation_and_schedule(
-        &self,
-        kind: PipelineCacheKind,
-        pipe_key: ContentDigest,
-        obs: ObservedPipelineInput,
-    ) {
-        self.cache.record_observed_pipeline(kind, pipe_key, obs);
-        if let Err(err) = self.schedule_cache_snapshot() {
-            eprintln!(
-                "uvr-shader-tiers: failed scheduling snapshot after observing pipeline {pipe_key}: {err}"
-            );
-        }
-    }
-
-    pub(crate) fn lookup_published_or_observe<O>(
-        &self,
-        kind: PipelineCacheKind,
-        pipe_key: ContentDigest,
-        build_observed: &O,
-    ) -> Option<Result<ResolvedPipeline, GfxError>>
-    where
-        O: Fn() -> Option<ObservedPipelineInput>,
-    {
-        let lookup = self.cache.lookup_published_pipeline(kind, pipe_key)?;
-        if lookup.needs_observation
-            && let Some(obs) = build_observed()
-        {
-            self.record_observation_and_schedule(kind, pipe_key, obs);
-        }
-        Some(lookup.result)
-    }
-
-    pub(crate) fn lookup_actor_or_observe<O>(
-        &self,
-        kind: PipelineCacheKind,
-        pipe_key: ContentDigest,
-        build_observed: &O,
-    ) -> Result<Option<Result<ResolvedPipeline, GfxError>>, GfxError>
-    where
-        O: Fn() -> Option<ObservedPipelineInput>,
-    {
-        let Some(outcome) = self
-            .cache
-            .lookup_pipeline(kind, pipe_key)
-            .map_err(|err| map_actor_ask_error("cache", err))?
-        else {
-            return Ok(None);
-        };
-        if outcome.needs_observation
-            && let Some(obs) = build_observed()
-        {
-            self.record_observation_and_schedule(kind, pipe_key, obs);
-        }
-        if outcome.tier2_job.is_some() {
-            let env = self.tier2_build_env();
-            self.worker.enqueue_optional_tier2(&env, outcome.tier2_job);
-        }
-        Ok(Some(outcome.result))
-    }
-
-    pub(crate) fn resolve_or_cache<O, F>(
-        &self,
-        kind: PipelineCacheKind,
-        pipe_key: ContentDigest,
-        build_observed: O,
-        build: F,
-    ) -> Result<ResolvedPipeline, GfxError>
-    where
-        O: Fn() -> Option<ObservedPipelineInput>,
-        F: FnOnce() -> Result<BuiltPipeline, GfxError>,
-    {
-        if let Some(result) = self.lookup_published_or_observe(kind, pipe_key, &build_observed) {
-            return result;
-        }
-        if let Some(result) = self.lookup_actor_or_observe(kind, pipe_key, &build_observed)? {
-            return result;
-        }
-        if let Err(err) = self.worker.cancel_key(CompileKey::Pipeline(kind, pipe_key)) {
-            eprintln!("uvr-shader-tiers: failed cancelling pending prewarm for {pipe_key}: {err}");
-        }
-        let build_result = build();
-        let observed = build_result.is_ok().then(&build_observed).flatten();
-        let finalized = finalize_built_pipeline(
-            FinalizeTarget {
-                device: self.device.as_ref(),
-                cache: &self.cache,
-                snapshot_worker: self.snapshot_worker.as_deref(),
-                kind,
-                pipe_key,
-                origin: PipelineInsertOrigin::SyncDraw,
-            },
-            build_result,
-            observed,
-            |job| {
-                if job.is_some() {
-                    let env = self.tier2_build_env();
-                    self.worker.enqueue_optional_tier2(&env, job);
-                }
-            },
-        )?;
-        match finalized {
-            FinalizedPipeline::Inserted(resolved) | FinalizedPipeline::Existing(resolved) => {
-                Ok(resolved)
-            }
         }
     }
 }

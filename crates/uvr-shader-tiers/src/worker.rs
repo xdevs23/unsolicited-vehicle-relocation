@@ -5,16 +5,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_actor::{
-    ActorHandle, AskError, ConsistentCell, Intake, SpawnError, WeakActorHandle, spawn_with_weak,
+    ActorHandle, AskError, ConsistentCell, Intake, SpawnError, WeakActorHandle,
+    default_parallelism, spawn_with_weak,
 };
 use uvr_gfx_core::{ContentDigest, GraphicsDevice};
 use uvr_runtime_core::TelemetrySink;
 
 use crate::cache_actor::CacheStore;
 use crate::cache_types::send_error_to_ask_error;
+use crate::compile_lease::CompileAdmission;
+use crate::lane_budget::AdaptiveLaneBudget;
 use crate::prewarm::PrewarmContext;
 use crate::prewarm_hints::CompileTelemetrySlot;
 use crate::registration_backlog::RegistrationEntry;
+use crate::stage_costs::estimate_stage_bytes;
 use crate::tier2_build::Tier2BuildEnv;
 use crate::worker_coord::CompileCoordinatorActor;
 pub(crate) use crate::worker_exec::lower_current_thread_priority;
@@ -31,6 +35,12 @@ fn build_tier2_compile_job(env: Tier2BuildEnv, job: Tier2Job) -> CompileJob {
     let key = job.key;
     let secondary_rank = job.secondary_rank;
     let tertiary_rank = job.tertiary_rank;
+    let estimated_cost = job
+        .template
+        .stage_sources
+        .iter()
+        .filter_map(|source| estimate_stage_bytes(&env.tools, &source.bytes))
+        .reduce(u64::saturating_add);
     CompileJob {
         key: CompileKey::Pipeline(key.kind, key.digest),
         pipeline_digest: None,
@@ -39,6 +49,7 @@ fn build_tier2_compile_job(env: Tier2BuildEnv, job: Tier2Job) -> CompileJob {
         tertiary_rank,
         tier2_key: Some(key),
         counts_as_prewarm_pipeline: false,
+        estimated_cost,
         work: Box::new(move || Some(run_tier2_work(&env, &job))),
     }
 }
@@ -115,6 +126,7 @@ impl CompileWorkerPool {
         let coord_device = Arc::clone(&device);
         let coord_workers = workers.clone();
         let coord_counters = counters.clone();
+        let lanes = AdaptiveLaneBudget::for_host(worker_count.max(default_parallelism()));
         let coord = match spawn_with_weak(
             "uvr-compile-coord",
             Intake::unbounded(),
@@ -125,6 +137,7 @@ impl CompileWorkerPool {
                     idle_workers,
                     weak_self,
                     coord_counters,
+                    lanes,
                 )
             },
         ) {
@@ -268,6 +281,18 @@ impl CompileWorkerPool {
         self.coord
             .tell(CoordMessage::CancelKey(key))
             .map_err(|err| send_error_to_ask_error(&err))
+    }
+
+    pub(crate) fn acquire_compile_lease(
+        &self,
+        key: CompileKey,
+        estimated_cost: u64,
+    ) -> Result<CompileAdmission, AskError> {
+        self.coord.ask(|reply| CoordMessage::AcquireLease {
+            key,
+            estimated_cost,
+            reply,
+        })
     }
 
     pub fn enqueue_tier2(&self, env: Tier2BuildEnv, job: Tier2Job) -> Result<(), AskError> {

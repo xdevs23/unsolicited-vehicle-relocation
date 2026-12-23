@@ -343,6 +343,27 @@ pub enum GraphicsResolveOutcome {
     CompilingAsync { job_key: ContentDigest },
 }
 
+pub trait CompileActivityObserver {
+    fn compile_started(&mut self);
+    fn compile_finished(&mut self);
+}
+
+struct CompileObserverGuard<'a>(&'a mut dyn CompileActivityObserver);
+
+impl Drop for CompileObserverGuard<'_> {
+    fn drop(&mut self) {
+        self.0.compile_finished();
+    }
+}
+
+fn run_observed<T>(observer: &mut dyn CompileActivityObserver, f: impl FnOnce() -> T) -> T {
+    observer.compile_started();
+    let guard = CompileObserverGuard(observer);
+    let result = f();
+    drop(guard);
+    result
+}
+
 pub trait PipelineResolver: Send + Sync {
     fn resolve_graphics(
         &self,
@@ -363,6 +384,21 @@ pub trait PipelineResolver: Send + Sync {
             .map(GraphicsResolveOutcome::Ready)
     }
 
+    fn resolve_graphics_non_blocking_observed(
+        &self,
+        desc: &Arc<PipelineStateDescriptor>,
+        variant: &DrawVariantKey,
+        stages: &[StageBytecodeOwned],
+        observer: &mut dyn CompileActivityObserver,
+    ) -> Result<GraphicsResolveOutcome, GfxError> {
+        if self.supports_async_graphics() {
+            return self.resolve_graphics_non_blocking(desc, variant, stages);
+        }
+        run_observed(observer, || {
+            self.resolve_graphics_non_blocking(desc, variant, stages)
+        })
+    }
+
     fn supports_async_graphics(&self) -> bool {
         false
     }
@@ -374,6 +410,19 @@ pub trait PipelineResolver: Send + Sync {
         desc: &PipelineStateDescriptor,
         stage: StageBytecodeRef<'_>,
     ) -> Result<ResolvedPipeline, GfxError>;
+
+    fn resolve_compute_observed(
+        &self,
+        desc: &PipelineStateDescriptor,
+        stage: StageBytecodeRef<'_>,
+        observer: &mut dyn CompileActivityObserver,
+    ) -> Result<ResolvedPipeline, GfxError> {
+        run_observed(observer, || self.resolve_compute(desc, stage))
+    }
+
+    fn estimate_compile_cost(&self, _stages: &[StageBytecodeOwned]) -> Option<u64> {
+        None
+    }
 
     fn hint_pipeline_registered(
         &self,

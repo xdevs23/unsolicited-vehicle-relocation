@@ -9,6 +9,7 @@ mod cache_drain;
 mod cache_types;
 mod codec;
 mod compile;
+mod compile_lease;
 mod cost_model;
 mod disk_cache;
 mod disk_cache_prune;
@@ -17,6 +18,7 @@ mod gpl_link;
 mod headroom;
 mod inline_samplers;
 mod keys;
+mod lane_budget;
 mod layout_desc;
 mod observed_cache;
 mod pending_queue;
@@ -26,12 +28,14 @@ mod rectlist_stage;
 mod registration_backlog;
 mod resolver;
 mod resolver_async;
+mod resolver_lookup;
 mod resolver_ops;
 mod snapshot_io;
 mod snapshot_worker;
 mod stage_build;
 mod stage_cache;
 mod stage_codec;
+mod stage_costs;
 mod stage_slots;
 mod tier2_build;
 mod tier2_state;
@@ -41,6 +45,7 @@ mod winners_codec;
 mod worker;
 mod worker_coord;
 mod worker_coord_dispatch;
+mod worker_coord_leases;
 mod worker_exec;
 mod worker_types;
 
@@ -59,6 +64,8 @@ mod tests_buffer_stride;
 #[cfg(test)]
 mod tests_cache_actor;
 #[cfg(test)]
+mod tests_compile_lanes;
+#[cfg(test)]
 mod tests_disk_cache;
 #[cfg(test)]
 mod tests_driver_cache_hit;
@@ -72,6 +79,8 @@ mod tests_headroom;
 mod tests_inline_samplers;
 #[cfg(test)]
 mod tests_inline_samplers_cache;
+#[cfg(test)]
+mod tests_lane_budget;
 #[cfg(test)]
 mod tests_mesh;
 #[cfg(test)]

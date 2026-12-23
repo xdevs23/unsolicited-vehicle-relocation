@@ -5,7 +5,9 @@ use uvr_shader_core::{
     ShaderError, ShaderStage, UserSgprLayout, VsStageContract, WaveSize,
 };
 
-use crate::console_xbch::{InnerBinary, inflate_xbch, locate_inner_binary};
+use crate::console_xbch::{
+    InnerBinary, inflate_xbch, locate_inner_binary, read_xbch_uncompressed_len,
+};
 use crate::fssm_mesh::extract_mesh_fssm;
 use crate::fssm_stage_data::{
     apply_ps_export_patches, parse_compute_workgroup_size, parse_ps_stage_data,
@@ -337,6 +339,39 @@ fn extract_fssm_metadata(
         apply_ps_export_patches(fssm, stage_start, code_off, &mut isa, base_offset)?;
     }
     Ok((isa, metadata))
+}
+
+pub fn estimate_console_dxil_bytecode_bytes(data: &[u8]) -> Option<u64> {
+    if data.len() < DXIL_HEADER_LEN {
+        return None;
+    }
+    let program_version = read_u32(data, 0, 0).ok()?;
+    let stage = parse_dxil_stage(program_version, 0).ok()?;
+    if &data[8..12] != DXIL_MAGIC {
+        return None;
+    }
+    let bitcode_offset = read_u32(data, 16, 0).ok()?;
+    if bitcode_offset <= 16 || data.get(24..28) != Some(XDAT_MAGIC) {
+        return None;
+    }
+    match locate_inner_binary(data, 0).ok()? {
+        InnerBinary::CompressedXbch(xbch, xbch_offset) => {
+            read_xbch_uncompressed_len(xbch, xbch_offset).ok()
+        }
+        InnerBinary::UncompressedFssm(fssm, fssm_offset) => {
+            if fssm.len() < FSSM_HEADER_LEN || &fssm[0..4] != FSSM_MAGIC {
+                return None;
+            }
+            if stage != ShaderStage::Mesh
+                && let Ok(record_offset) = resolve_stage_record_offset(fssm, stage, fssm_offset)
+                && let Ok((_, isa_start, code_end)) =
+                    resolve_fssm_code_range(fssm, record_offset, fssm_offset)
+            {
+                return u64::try_from(code_end - isa_start).ok();
+            }
+            u64::try_from(fssm.len()).ok()
+        }
+    }
 }
 
 pub fn decode_console_dxil(

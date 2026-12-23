@@ -79,6 +79,8 @@ mod pso_record;
 #[forbid(unsafe_code)]
 mod pso_resolve;
 #[forbid(unsafe_code)]
+mod pso_resolve_batch;
+#[forbid(unsafe_code)]
 mod pso_resolve_state;
 mod pso_stream;
 #[forbid(unsafe_code)]

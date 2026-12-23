@@ -297,7 +297,8 @@ impl Emitter<'_> {
             .builder
             .select(u32_ty, None, in_bounds, word_idx, c0)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-        let raw_loaded = self.load_stride_table_word(table_var, safe_idx)?;
+        let raw_loaded =
+            self.load_u32_element(StorageClass::StorageBuffer, table_var, &[safe_idx])?;
         self.builder
             .select(u32_ty, None, in_bounds, raw_loaded, c0)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))

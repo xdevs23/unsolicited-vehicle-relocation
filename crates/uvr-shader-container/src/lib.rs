@@ -54,6 +54,17 @@ impl ContainerDecoder for ShaderContainerDecoder {
             Err(invalid(0, ContainerErrorKind::InvalidMagic))
         }
     }
+
+    fn estimate_bytecode_bytes(&self, raw: &[u8]) -> Option<u64> {
+        let magic = raw.get(0..4)?;
+        if magic == b"DXBC" {
+            dxbc::estimate_dxbc_bytecode_bytes(raw)
+        } else if magic == XDAT_MAGIC {
+            xdat::estimate_xdat_bytecode_bytes(raw)
+        } else {
+            None
+        }
+    }
 }
 
 pub fn register(store: &mut LayerStore) {

@@ -438,3 +438,25 @@ fn parses_graphics_fssm_user_sgpr_count_and_keeps_workgroup_id_disabled() {
         })
     ));
 }
+
+#[test]
+fn estimates_compressed_xbch_uncompressed_size_without_inflating_payload() {
+    let mut xbch = Vec::new();
+    xbch.extend_from_slice(b"XBCH");
+    xbch.extend_from_slice(&3u32.to_le_bytes());
+    let corrupted_zlib = [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33];
+    xbch.extend_from_slice(&u64_from_usize(corrupted_zlib.len()).to_le_bytes());
+    xbch.extend_from_slice(&4096u64.to_le_bytes());
+    xbch.extend_from_slice(&corrupted_zlib);
+    let dxil = encode_console_dxil(5, &[(0x0D, &xbch)]);
+    let dxbc = encode_dxbc(&[(b"DXIL", &dxil)]);
+
+    assert!(decode_container(&dxbc).is_err());
+    let mut store = uvr_registry_core::LayerStore::new();
+    crate::register(&mut store);
+    let decoders = match store.all::<uvr_shader_core::ContainerDecoderSlot>() {
+        Ok(decoders) => decoders,
+        Err(err) => panic!("decoder must register: {err}"),
+    };
+    assert_eq!(decoders[0].estimate_bytecode_bytes(&dxbc), Some(4096));
+}

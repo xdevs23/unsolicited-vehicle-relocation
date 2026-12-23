@@ -11,6 +11,7 @@ layer = "shader"
 
 [dependencies]
 bitflags.workspace = true
+rustc-hash.workspace = true
 uvr-gfx10-desc.workspace = true
 uvr-registry-core.workspace = true
 uvr-shader-core.workspace = true

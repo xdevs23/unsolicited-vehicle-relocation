@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
-
+use rustc_hash::FxHashMap;
 use uvr_shader_core::{IrType, ScalarType, ValueId};
 
 use crate::dense_val::{DenseValMap, DenseValSet};
@@ -51,11 +50,11 @@ pub enum InstLoc {
 
 #[derive(Default)]
 pub struct SsaFoldCache {
-    const_cache: HashMap<(ScalarType, u64), ValueId>,
+    const_cache: FxHashMap<(ScalarType, u64), ValueId>,
     const_values: DenseValMap<u64>,
     bitcast_source: DenseValMap<ValueId>,
     u64_to_pair: DenseValMap<(ValueId, ValueId)>,
-    split_pair_to_u64: HashMap<(ValueId, ValueId), ValueId>,
+    split_pair_to_u64: FxHashMap<(ValueId, ValueId), ValueId>,
     inst_loc: DenseValMap<InstLoc>,
     mbcnt_lo_full: DenseValSet,
     entry_lane_id: Option<ValueId>,

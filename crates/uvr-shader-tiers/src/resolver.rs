@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use uvr_actor::Latest;
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
-    GpuFeatureFlags, GraphicsDevice, GraphicsResolveOutcome, InlineSamplerBinding,
-    PipelineCacheStats, PipelineHandle, PipelineResolver, PipelineResolverConfig,
-    PipelineStateDescriptor, ResolvedPipeline, StageBytecodeOwned, StageBytecodeRef,
+    CompileActivityObserver, ContentDigest, DrawVariantKey, FrameOptimizationReport,
+    FramePaceSample, GfxError, GpuFeatureFlags, GraphicsDevice, GraphicsResolveOutcome,
+    InlineSamplerBinding, PipelineCacheStats, PipelineHandle, PipelineResolver,
+    PipelineResolverConfig, PipelineStateDescriptor, ResolvedPipeline, StageBytecodeOwned,
+    StageBytecodeRef,
 };
 use uvr_shader_core::{LoweringTarget, ShaderStageTools};
 
@@ -18,13 +19,10 @@ use crate::bin_io::lowering_target_fingerprint;
 use crate::cache::{PipelineCacheKind, PipelineMetadata, ResolverCache, destroy_teardown_handles};
 use crate::cache_actor::CacheStore;
 use crate::cache_types::PipelineLayoutFlags;
-use crate::cache_types::{
-    build_observed_input, destroy_pipelines, map_actor_ask_error, map_actor_spawn_error,
-};
+use crate::cache_types::{destroy_pipelines, map_actor_ask_error, map_actor_spawn_error};
 use crate::disk_cache::{StartupCacheData, digest_winners, load_startup_cache};
 use crate::gpl_build::{LiftedIrRetention, PipelineBuilder};
 use crate::headroom::{HeadroomMonitor, read_cpu_ticks};
-use crate::keys::{compute_pipeline_key, graphics_pipeline_key};
 use crate::observed_cache::{
     ObservedPipelineEntry, digest_observed_manifest, digest_observed_manifest_with_hits,
 };
@@ -33,6 +31,7 @@ use crate::snapshot_worker::{
     CacheSnapshotContext, CacheSnapshotWorker, PersistedCacheState, SnapshotWorkerError,
 };
 use crate::stage_cache::stage_compiler_fingerprint;
+use crate::stage_costs::StageCostIndex;
 use crate::tier2_build::Tier2BuildEnv;
 use crate::worker::{CompileWorkerPool, HeadroomRegime};
 use uvr_runtime_core::TelemetrySink;
@@ -66,6 +65,7 @@ pub struct Tier1PipelineResolver {
     pub(crate) worker: CompileWorkerPool,
     pub(crate) snapshot_worker: Option<Arc<CacheSnapshotWorker>>,
     pub(crate) cache: Arc<CacheStore>,
+    pub(crate) stage_costs: StageCostIndex,
 }
 
 impl Tier1PipelineResolver {
@@ -150,6 +150,7 @@ impl Tier1PipelineResolver {
             worker,
             snapshot_worker,
             cache,
+            stage_costs: StageCostIndex::new(),
         };
         let prewarm_ctx = resolver.prewarm_context();
         if let Err(err) = resolver.worker.set_prewarm_context(prewarm_ctx.clone()) {
@@ -215,7 +216,7 @@ impl Tier1PipelineResolver {
         self.cache.pipeline_meta(handle).map(|meta| f(&meta))
     }
 
-    fn builder(&self) -> PipelineBuilder<'_> {
+    pub(crate) fn builder(&self) -> PipelineBuilder<'_> {
         PipelineBuilder {
             device: self.device.as_ref(),
             tools: self.tools.as_ref(),
@@ -239,27 +240,7 @@ impl PipelineResolver for Tier1PipelineResolver {
         variant: &DrawVariantKey,
         stages: &[StageBytecodeRef<'_>],
     ) -> Result<ResolvedPipeline, GfxError> {
-        let pipe_key = graphics_pipeline_key(desc, variant)?;
-        self.resolve_or_cache(
-            PipelineCacheKind::Graphics,
-            pipe_key,
-            || {
-                build_observed_input(
-                    self.cache_dir.is_some(),
-                    desc,
-                    Some(variant),
-                    stages.iter().map(|s| (s.stage, s.digest)),
-                )
-            },
-            || {
-                self.cancel_graphics_stage_backlog(
-                    desc,
-                    stages.iter().map(|s| (s.stage, s.digest)),
-                );
-                self.builder()
-                    .build_graphics_pipeline(desc, variant, stages)
-            },
-        )
+        self.resolve_graphics_with_observer(desc, variant, stages, None)
     }
 
     fn resolve_graphics_non_blocking(
@@ -268,7 +249,17 @@ impl PipelineResolver for Tier1PipelineResolver {
         variant: &DrawVariantKey,
         stages: &[StageBytecodeOwned],
     ) -> Result<GraphicsResolveOutcome, GfxError> {
-        self.resolve_graphics_non_blocking_impl(desc, variant, stages)
+        self.resolve_graphics_non_blocking_impl(desc, variant, stages, None)
+    }
+
+    fn resolve_graphics_non_blocking_observed(
+        &self,
+        desc: &Arc<PipelineStateDescriptor>,
+        variant: &DrawVariantKey,
+        stages: &[StageBytecodeOwned],
+        observer: &mut dyn CompileActivityObserver,
+    ) -> Result<GraphicsResolveOutcome, GfxError> {
+        self.resolve_graphics_non_blocking_impl(desc, variant, stages, Some(observer))
     }
 
     fn supports_async_graphics(&self) -> bool {
@@ -284,20 +275,20 @@ impl PipelineResolver for Tier1PipelineResolver {
         desc: &PipelineStateDescriptor,
         stage: StageBytecodeRef<'_>,
     ) -> Result<ResolvedPipeline, GfxError> {
-        let pipe_key = compute_pipeline_key(desc, stage.digest);
-        self.resolve_or_cache(
-            PipelineCacheKind::Compute,
-            pipe_key,
-            || {
-                build_observed_input(
-                    self.cache_dir.is_some(),
-                    desc,
-                    None,
-                    std::iter::once((stage.stage, stage.digest)),
-                )
-            },
-            || self.builder().build_compute_pipeline(desc, stage),
-        )
+        self.resolve_compute_with_observer(desc, stage, None)
+    }
+
+    fn resolve_compute_observed(
+        &self,
+        desc: &PipelineStateDescriptor,
+        stage: StageBytecodeRef<'_>,
+        observer: &mut dyn CompileActivityObserver,
+    ) -> Result<ResolvedPipeline, GfxError> {
+        self.resolve_compute_with_observer(desc, stage, Some(observer))
+    }
+
+    fn estimate_compile_cost(&self, stages: &[StageBytecodeOwned]) -> Option<u64> {
+        self.stage_costs.estimate(&self.tools, stages)
     }
 
     fn hint_pipeline_registered(
@@ -305,7 +296,13 @@ impl PipelineResolver for Tier1PipelineResolver {
         desc: &Arc<PipelineStateDescriptor>,
         stages: &[StageBytecodeOwned],
     ) {
-        schedule_pso_registration_hint(&self.cache, &self.worker, desc, stages);
+        schedule_pso_registration_hint(
+            &self.cache,
+            &self.worker,
+            |compiled| self.estimate_compile_cost(compiled),
+            desc,
+            stages,
+        );
         self.refresh_headroom_if_needed();
     }
 

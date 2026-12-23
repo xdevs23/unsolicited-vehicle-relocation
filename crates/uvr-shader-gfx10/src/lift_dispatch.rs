@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
-
+use rustc_hash::FxHashMap;
 use uvr_shader_core::{
     BlockId, ComparePredicate, IndexUniformity, IrOp, IrType, ResourceRef, ScalarType, ShaderError,
     ValueId,
@@ -14,9 +13,9 @@ use crate::ssa::RegKey;
 #[derive(Default)]
 pub struct BlockCseCache {
     pub active_lane: Option<(Option<ValueId>, Option<ValueId>, ValueId)>,
-    pair_to_u64: HashMap<(ValueId, ValueId), ValueId>,
-    u64_to_pair: HashMap<ValueId, (ValueId, ValueId)>,
-    bitcasts: HashMap<(ValueId, IrType), ValueId>,
+    pair_to_u64: FxHashMap<(ValueId, ValueId), ValueId>,
+    u64_to_pair: FxHashMap<ValueId, (ValueId, ValueId)>,
+    bitcasts: FxHashMap<(ValueId, IrType), ValueId>,
 }
 
 impl BlockCseCache {

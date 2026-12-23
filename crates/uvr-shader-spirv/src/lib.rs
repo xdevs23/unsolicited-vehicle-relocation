@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod barrier_uniformity;
+mod buffer_dword_offsets;
 mod buffer_format_layout_switch;
 mod cfg_order;
 mod dual_analysis;
@@ -13,10 +14,12 @@ mod emit_atomic_float;
 mod emit_buffer_format;
 mod emit_buffer_format_decode;
 mod emit_buffer_format_encode;
+mod emit_buffer_load;
 mod emit_buffer_stride_table;
 mod emit_cast;
 mod emit_cast_pack;
 mod emit_cfg;
+mod emit_composite;
 mod emit_fn_builder;
 mod emit_global;
 mod emit_global_va_table;
@@ -29,7 +32,9 @@ mod emit_io_wave64;
 mod emit_mem;
 mod emit_mem_typed;
 mod emit_mesh;
+mod emit_mul_legacy;
 mod emit_ops;
+mod emit_phi;
 mod emit_resource_heap;
 mod emit_resource_heap_image;
 mod emit_select_branch;
@@ -64,6 +69,8 @@ mod tests_barrier_uniformity;
 #[cfg(test)]
 mod tests_bindings_and_ops;
 #[cfg(test)]
+mod tests_buffer_dword_index;
+#[cfg(test)]
 mod tests_buffer_format;
 #[cfg(test)]
 mod tests_buffer_format_edge;
@@ -93,6 +100,8 @@ mod tests_image_validation;
 mod tests_mesh;
 #[cfg(test)]
 mod tests_mesh_lane_id;
+#[cfg(test)]
+mod tests_mul_legacy;
 #[cfg(test)]
 mod tests_profile_control_flow;
 #[cfg(test)]

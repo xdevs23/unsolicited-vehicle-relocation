@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
+
 use uvr_shader_core::{
     BlockId, COMPUTE_SPILL_TABLE_FIRST_SGPR, DecodedContainer, IrErrorKind, ShaderError,
     ShaderStage, UserSgprContent, UserSgprSlot,
@@ -7,7 +9,9 @@ use uvr_shader_core::{
 
 use crate::decoder::Gfx10InstKind;
 use crate::descriptor_flow::DescriptorFlowAnalysis;
-use crate::descriptor_flow_lattice::{ConflictSources, SgprFlowState, SgprOrigin, fill_lanes};
+use crate::descriptor_flow_lattice::{
+    ConflictSources, SgprFlowState, SgprOrigin, fill_lanes, set_sgpr,
+};
 use crate::descriptor_track::{smem_load_dwords, smem_uses_buffer_descriptor};
 use crate::opcodes::{SOP2_OP_AND_B32, SOP2_OP_OR_B32};
 use crate::operand::SMEM_SOFFSET_NULL;
@@ -172,7 +176,7 @@ fn lookup_spilled_lane(
 pub(crate) fn step_smem_spill_load(
     site: SpillLoadSite,
     spilled_slots: &[UserSgprSlot],
-    state: &mut SgprFlowState,
+    state: &mut Arc<SgprFlowState>,
     analysis: &mut Option<&mut DescriptorFlowAnalysis>,
 ) {
     let Some(base_logical_sgpr) = u32::try_from(site.offset)
@@ -190,9 +194,7 @@ pub(crate) fn step_smem_spill_load(
             .map_or((SgprOrigin::Unknown, None), |sgpr| {
                 lookup_spilled_lane(spilled_slots, sgpr)
             });
-        if let Some(slot) = state.get_mut(usize::from(site.dst.saturating_add(lane))) {
-            *slot = origin;
-        }
+        set_sgpr(state, site.dst.saturating_add(lane), origin);
         root_constants.push(rc);
     }
     if let Some(out) = analysis.as_mut() {

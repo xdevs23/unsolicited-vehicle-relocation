@@ -179,6 +179,20 @@ fn stage_set_digest(
     .unwrap_or_else(|err| panic!("pso_stage_set_key failed: {err}"))
 }
 
+fn stage_set_entry(
+    tier: RegistrationTier,
+    desc: Arc<PipelineStateDescriptor>,
+    stages: Vec<StageBytecodeOwned>,
+) -> RegistrationEntry {
+    RegistrationEntry {
+        key: CompileKey::PsoStages(stage_set_digest(&desc, &stages)),
+        tier,
+        desc,
+        stages,
+        estimated_cost: None,
+    }
+}
+
 #[test]
 fn backlog_retains_500_plus_psos_dedups_stage_sets_and_orders_tiers() {
     let mut backlog = RegistrationBacklog::default();
@@ -186,13 +200,7 @@ fn backlog_retains_500_plus_psos_dedups_stage_sets_and_orders_tiers() {
     for idx in 0u16..512 {
         let shared_id = idx % 128;
         let (desc, stages) = make_unique_graphics_registration(idx, shared_id);
-        let stage_set = stage_set_digest(&desc, &stages);
-        if backlog.push(RegistrationEntry {
-            key: CompileKey::PsoStages(stage_set),
-            tier: RegistrationTier::Graphics,
-            desc,
-            stages,
-        }) {
+        if backlog.push(stage_set_entry(RegistrationTier::Graphics, desc, stages)) {
             accepted += 1;
         }
     }
@@ -200,13 +208,7 @@ fn backlog_retains_500_plus_psos_dedups_stage_sets_and_orders_tiers() {
 
     for idx in 0u16..4 {
         let (desc, stages) = make_mesh_registration(idx);
-        let stage_set = stage_set_digest(&desc, &stages);
-        assert!(backlog.push(RegistrationEntry {
-            key: CompileKey::PsoStages(stage_set),
-            tier: RegistrationTier::Mesh,
-            desc,
-            stages,
-        }));
+        assert!(backlog.push(stage_set_entry(RegistrationTier::Mesh, desc, stages)));
     }
 
     let _cs = push_compute_backlog(&mut backlog, 0x21);
@@ -442,6 +444,7 @@ fn push_compute_backlog(
         tier: RegistrationTier::Compute,
         desc: Arc::clone(&arc),
         stages,
+        estimated_cost: None,
     }));
     (key, arc)
 }
@@ -454,19 +457,13 @@ fn cancel_drops_compute_and_graphics_backlog_descriptors_immediately_before_pop(
 
     let (gfx_arc1, gfx_stages1) = make_unique_graphics_registration(0x51, 0x51);
     let (gfx_arc2, gfx_stages2) = make_unique_graphics_registration(0x52, 0x52);
-    let gfx_key1 = CompileKey::PsoStages(ContentDigest::from_bytes([0x51; 32]));
-    let gfx_key2 = CompileKey::PsoStages(ContentDigest::from_bytes([0x52; 32]));
-    for (key, arc, stages) in [
-        (gfx_key1, &gfx_arc1, gfx_stages1),
-        (gfx_key2, &gfx_arc2, gfx_stages2),
-    ] {
-        assert!(backlog.push(RegistrationEntry {
-            key,
-            tier: RegistrationTier::Graphics,
-            desc: Arc::clone(arc),
-            stages,
-        }));
-    }
+    let [gfx_key1, gfx_key2] =
+        [(&gfx_arc1, gfx_stages1), (&gfx_arc2, gfx_stages2)].map(|(arc, stages)| {
+            let entry = stage_set_entry(RegistrationTier::Graphics, Arc::clone(arc), stages);
+            let key = entry.key;
+            assert!(backlog.push(entry));
+            key
+        });
 
     assert_eq!(
         (Arc::strong_count(&cs_arc1), Arc::strong_count(&gfx_arc1)),

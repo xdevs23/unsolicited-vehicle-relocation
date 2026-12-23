@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rspirv::dr::Builder;
 use spirv::{MemorySemantics, Scope, StorageClass, Word};
@@ -20,6 +20,15 @@ const fn low_u16(bits: u64) -> u16 {
 const fn low_u32(bits: u64) -> u32 {
     let bytes = bits.to_le_bytes();
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn is_normal_float(scalar: ScalarType, bits: u64) -> bool {
+    match scalar {
+        ScalarType::F16 => matches!((low_u16(bits) >> 10) & 0x1F, 0x01..=0x1E),
+        ScalarType::F32 => f32::from_bits(low_u32(bits)).is_normal(),
+        ScalarType::F64 => f64::from_bits(bits).is_normal(),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +105,7 @@ pub struct TypeCache {
     bool_consts: [Option<Word>; 2],
     consts_32: BTreeMap<(ScalarType, u32), Word>,
     consts_64: BTreeMap<(ScalarType, u64), Word>,
+    nonzero_float_consts: BTreeSet<Word>,
 }
 
 impl TypeCache {
@@ -114,6 +124,7 @@ impl TypeCache {
             bool_consts: [None, None],
             consts_32: BTreeMap::new(),
             consts_64: BTreeMap::new(),
+            nonzero_float_consts: BTreeSet::new(),
         }
     }
 
@@ -253,6 +264,17 @@ impl TypeCache {
     }
 
     #[must_use]
+    pub fn is_nonzero_float_const(&self, word: Word) -> bool {
+        self.nonzero_float_consts.contains(&word)
+    }
+
+    fn record_nonzero_float_const(&mut self, scalar: ScalarType, bits: u64, word: Word) {
+        if is_normal_float(scalar, bits) {
+            self.nonzero_float_consts.extend([word]);
+        }
+    }
+
+    #[must_use]
     pub fn const_u32(&mut self, builder: &mut Builder, value: u32) -> Word {
         self.const_bit32(builder, ScalarType::U32, value)
     }
@@ -286,6 +308,7 @@ impl TypeCache {
         let ty = self.scalar_ty(builder, lowered);
         let id = builder.constant_bit32(ty, bits);
         self.consts_32.extend([(key, id)]);
+        self.record_nonzero_float_const(lowered, u64::from(bits), id);
         id
     }
 
@@ -299,6 +322,7 @@ impl TypeCache {
         let ty = self.scalar_ty(builder, lowered);
         let id = builder.constant_bit64(ty, bits);
         self.consts_64.extend([(key, id)]);
+        self.record_nonzero_float_const(lowered, bits, id);
         id
     }
 

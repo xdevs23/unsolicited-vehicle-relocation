@@ -12,6 +12,7 @@ use uvr_gfx_core::{ContentDigest, PipelineHandle};
 use uvr_shader_core::LoweringProfile;
 
 use crate::cache_types::PipelineCacheKind;
+use crate::compile_lease::CompileAdmission;
 use crate::cost_model::{IrCharacteristics, Tier2Candidate, Tier2Key};
 use crate::disk_cache::Tier2Strategy;
 use crate::prewarm::PrewarmContext;
@@ -221,6 +222,7 @@ pub struct CompileJob {
     pub tertiary_rank: u64,
     pub tier2_key: Option<Tier2Key>,
     pub counts_as_prewarm_pipeline: bool,
+    pub estimated_cost: Option<u64>,
     pub work: CompileWorkFn,
 }
 
@@ -229,6 +231,12 @@ pub(crate) enum JobOutcome {
     Tier2Failed(Tier2Key),
     TaskDone,
     Panicked,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WorkerThread {
+    pub(crate) tid: rustix::thread::Pid,
+    pub(crate) inherited_nice: i32,
 }
 
 pub(crate) enum CoordMessage {
@@ -241,6 +249,19 @@ pub(crate) enum CoordMessage {
     BoostRanks(Vec<(CompileKey, u64)>),
     BoostPipelineDigests(Vec<(ContentDigest, u64)>),
     CancelKey(CompileKey),
+    AcquireLease {
+        key: CompileKey,
+        estimated_cost: u64,
+        reply: ReplySender<CompileAdmission>,
+    },
+    ReleaseLease {
+        key: CompileKey,
+    },
+    JobStarted {
+        key: CompileKey,
+        thread: WorkerThread,
+        raise_priority_denied: bool,
+    },
     SetRegime(HeadroomRegime),
     SetRegimeAndDrain {
         regime: HeadroomRegime,

@@ -21,6 +21,7 @@ mod imp {
 
     use super::ThreadSchedulingClass;
 
+    const CALLING_THREAD: c_int = 0;
     const SCHED_NORMAL: c_int = 0;
     const SCHED_RR: c_int = 2;
     const SCHED_IDLE: c_int = 5;
@@ -60,16 +61,16 @@ mod imp {
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn set_current_thread_ioprio(class: ThreadSchedulingClass) {
+    fn set_thread_ioprio(tid: c_int, class: ThreadSchedulingClass) {
         let ioprio = match class {
             ThreadSchedulingClass::Realtime | ThreadSchedulingClass::Normal => {
                 IOPRIO_CLASS_NONE << IOPRIO_CLASS_SHIFT
             }
             ThreadSchedulingClass::Idle => IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT,
         };
-        // SAFETY: `SYS_IOPRIO_SET` takes three `c_int` arguments (`which`, `who = 0` for the
-        // calling thread, `ioprio`) with no pointer dereferences.
-        let rc = unsafe { syscall(SYS_IOPRIO_SET, IOPRIO_WHO_PROCESS, 0 as c_int, ioprio) };
+        // SAFETY: `SYS_IOPRIO_SET` takes three `c_int` arguments (`which`, `who` naming a
+        // thread, `ioprio`) with no pointer dereferences; the kernel rejects unknown thread IDs.
+        let rc = unsafe { syscall(SYS_IOPRIO_SET, IOPRIO_WHO_PROCESS, tid, ioprio) };
         if rc != 0 {
             let err = io::Error::last_os_error();
             if err.kind() != io::ErrorKind::PermissionDenied {
@@ -79,19 +80,19 @@ mod imp {
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    fn set_current_thread_ioprio(_class: ThreadSchedulingClass) {}
+    fn set_thread_ioprio(_tid: c_int, _class: ThreadSchedulingClass) {}
 
-    fn current_policy() -> io::Result<c_int> {
-        // SAFETY: `pid = 0` queries the calling thread's scheduling policy without pointers.
-        let policy = unsafe { sched_getscheduler(0) };
+    fn thread_policy(tid: c_int) -> io::Result<c_int> {
+        // SAFETY: `sched_getscheduler` takes a thread ID by value without pointer dereferences.
+        let policy = unsafe { sched_getscheduler(tid) };
         if policy < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(policy)
     }
 
-    fn inherited_reset_on_fork() -> io::Result<c_int> {
-        Ok(current_policy()? & SCHED_RESET_ON_FORK)
+    fn inherited_reset_on_fork(tid: c_int) -> io::Result<c_int> {
+        Ok(thread_policy(tid)? & SCHED_RESET_ON_FORK)
     }
 
     fn realtime_priority() -> io::Result<c_int> {
@@ -112,25 +113,33 @@ mod imp {
     }
 
     pub(super) fn set_current_thread_scheduling(class: ThreadSchedulingClass) -> io::Result<()> {
+        set_thread_scheduling(CALLING_THREAD, class)
+    }
+
+    pub(super) fn set_thread_scheduling(
+        tid: c_int,
+        class: ThreadSchedulingClass,
+    ) -> io::Result<()> {
         let (policy, sched_priority) = match class {
             ThreadSchedulingClass::Realtime => {
                 (SCHED_RR | SCHED_RESET_ON_FORK, realtime_priority()?)
             }
-            ThreadSchedulingClass::Normal => (SCHED_NORMAL | inherited_reset_on_fork()?, 0),
-            ThreadSchedulingClass::Idle => (SCHED_IDLE | inherited_reset_on_fork()?, 0),
+            ThreadSchedulingClass::Normal => (SCHED_NORMAL | inherited_reset_on_fork(tid)?, 0),
+            ThreadSchedulingClass::Idle => (SCHED_IDLE | inherited_reset_on_fork(tid)?, 0),
         };
         let param = SchedParam { sched_priority };
-        // SAFETY: `pid = 0` targets the calling thread and `param` is an initialized `SchedParam`.
-        let rc = unsafe { sched_setscheduler(0, policy, &raw const param) };
+        // SAFETY: `param` is an initialized `SchedParam` outliving the call, and the kernel rejects
+        // thread IDs that do not exist.
+        let rc = unsafe { sched_setscheduler(tid, policy, &raw const param) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        set_current_thread_ioprio(class);
+        set_thread_ioprio(tid, class);
         Ok(())
     }
 
     pub(super) fn current_thread_scheduling() -> io::Result<ThreadSchedulingClass> {
-        match current_policy()? & !SCHED_RESET_ON_FORK {
+        match thread_policy(CALLING_THREAD)? & !SCHED_RESET_ON_FORK {
             SCHED_RR => Ok(ThreadSchedulingClass::Realtime),
             SCHED_IDLE => Ok(ThreadSchedulingClass::Idle),
             _ => Ok(ThreadSchedulingClass::Normal),
@@ -148,6 +157,13 @@ mod imp {
         Ok(())
     }
 
+    pub(super) fn set_thread_scheduling(
+        _tid: i32,
+        _class: ThreadSchedulingClass,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
     pub(super) fn current_thread_scheduling() -> io::Result<ThreadSchedulingClass> {
         Ok(ThreadSchedulingClass::Normal)
     }
@@ -155,6 +171,10 @@ mod imp {
 
 pub fn set_current_thread_scheduling(class: ThreadSchedulingClass) -> io::Result<()> {
     imp::set_current_thread_scheduling(class)
+}
+
+pub fn set_thread_scheduling(tid: i32, class: ThreadSchedulingClass) -> io::Result<()> {
+    imp::set_thread_scheduling(tid, class)
 }
 
 pub fn current_thread_scheduling() -> io::Result<ThreadSchedulingClass> {

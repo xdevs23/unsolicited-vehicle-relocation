@@ -96,11 +96,13 @@ enum StubGraphicsBehavior {
     AsyncPending,
 }
 
-pub(super) struct StubResolver {
+pub(crate) struct StubResolver {
     graphics_behavior: StubGraphicsBehavior,
     cache_hit: bool,
     driver_cache_hit: bool,
+    cost_from_digest: bool,
     pub(super) calls: AtomicUsize,
+    pub(crate) estimated_cost_calls: AtomicUsize,
     pub(super) snapshot_persists: AtomicUsize,
     pub(super) snapshot_schedules: AtomicUsize,
     barrier: Option<crate::tests::direct::ActorBarrier>,
@@ -119,7 +121,9 @@ impl StubResolver {
             },
             cache_hit: false,
             driver_cache_hit: false,
+            cost_from_digest: false,
             calls: AtomicUsize::new(0),
+            estimated_cost_calls: AtomicUsize::new(0),
             snapshot_persists: AtomicUsize::new(0),
             snapshot_schedules: AtomicUsize::new(0),
             barrier: None,
@@ -133,6 +137,13 @@ impl StubResolver {
         Self {
             graphics_behavior: StubGraphicsBehavior::AsyncPending,
             barrier: Some(crate::tests::direct::ActorBarrier::new(count)),
+            ..Self::new(false)
+        }
+    }
+
+    pub(crate) fn with_cost_from_digest() -> Self {
+        Self {
+            cost_from_digest: true,
             ..Self::new(false)
         }
     }
@@ -169,6 +180,14 @@ impl StubResolver {
 }
 
 impl PipelineResolver for StubResolver {
+    fn estimate_compile_cost(&self, stages: &[StageBytecodeOwned]) -> Option<u64> {
+        assert!(self.estimated_cost_calls.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+        stages
+            .first()
+            .filter(|_| self.cost_from_digest)
+            .map(|stage| u64::from(stage.digest.as_bytes()[0]))
+    }
+
     fn resolve_graphics(
         &self,
         _desc: &PipelineStateDescriptor,
@@ -320,7 +339,7 @@ impl PipelineResolver for StubResolver {
     }
 }
 
-pub(super) fn make_job(
+pub(crate) fn make_job(
     kind: PipelineKind,
     prefix: [u8; 4],
     with_stage: bool,

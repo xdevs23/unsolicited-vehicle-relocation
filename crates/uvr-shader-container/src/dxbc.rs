@@ -4,11 +4,11 @@ use uvr_shader_core::{
     ContainerErrorKind, DecodedContainer, ResourceBinding, ShaderError, ShaderStage,
 };
 
-use crate::console_container::decode_console_dxil;
+use crate::console_container::{decode_console_dxil, estimate_console_dxil_bytecode_bytes};
 use crate::io::{XDAT_MAGIC, invalid, read_u32};
 use crate::psv0::{decode_isg1, decode_psv0};
 use crate::rts0::decode_rts0_bindings;
-use crate::xdat::decode_xdat;
+use crate::xdat::{decode_xdat, estimate_xdat_bytecode_bytes};
 
 const DXBC_MAGIC: &[u8; 4] = b"DXBC";
 const BINP_FOURCC: &[u8; 4] = b"BINP";
@@ -293,6 +293,50 @@ fn scan_dxbc_chunks(
     }
 
     Ok(result)
+}
+
+pub fn estimate_dxbc_bytecode_bytes(raw: &[u8]) -> Option<u64> {
+    if raw.len() < 32 || &raw[0..4] != DXBC_MAGIC {
+        return None;
+    }
+    let total_size = usize::try_from(read_u32(raw, 24, 0).ok()?).ok()?;
+    if total_size < 32 || total_size > raw.len() {
+        return None;
+    }
+    let chunk_count = usize::try_from(read_u32(raw, 28, 0).ok()?).ok()?;
+    let table_end = 32usize.checked_add(chunk_count.checked_mul(4)?)?;
+    if table_end > total_size {
+        return None;
+    }
+    let mut xdat_bytes = None;
+    let mut raw_isa_bytes = None;
+    let mut dxil_bytes = None;
+    for idx in 0..chunk_count {
+        let entry_pos = 32 + idx * 4;
+        let chunk_offset = usize::try_from(read_u32(raw, entry_pos, 0).ok()?).ok()?;
+        let header_end = chunk_offset.checked_add(8)?;
+        if chunk_offset < table_end || header_end > total_size {
+            return None;
+        }
+        let chunk_len = usize::try_from(read_u32(raw, chunk_offset + 4, 0).ok()?).ok()?;
+        let chunk_end = header_end.checked_add(chunk_len)?;
+        if chunk_end > total_size {
+            return None;
+        }
+        let fourcc = &raw[chunk_offset..chunk_offset + 4];
+        let payload = &raw[header_end..chunk_end];
+        if fourcc == BINP_FOURCC || fourcc == G10B_FOURCC {
+            raw_isa_bytes = u64::try_from(chunk_len).ok();
+        } else if fourcc == XDAT_MAGIC {
+            xdat_bytes = estimate_xdat_bytecode_bytes(payload);
+        } else if fourcc == DXIL_FOURCC {
+            dxil_bytes = estimate_console_dxil_bytecode_bytes(payload);
+        }
+    }
+    raw_isa_bytes
+        .filter(|&bytes| bytes > 0)
+        .or_else(|| xdat_bytes.filter(|&bytes| bytes > 0))
+        .or_else(|| dxil_bytes.filter(|&bytes| bytes > 0))
 }
 
 pub fn decode_dxbc(raw: &[u8], content_digest: [u8; 32]) -> Result<DecodedContainer, ShaderError> {

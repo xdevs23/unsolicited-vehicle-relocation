@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, GfxError, GraphicsResolveOutcome, PipelineResolver,
+    CompileActivityObserver, ContentDigest, DrawVariantKey, GfxError, GraphicsResolveOutcome,
     PipelineStateDescriptor, StageBytecodeOwned, StageBytecodeRef,
 };
 
@@ -23,10 +23,11 @@ impl Tier1PipelineResolver {
         desc: &PipelineStateDescriptor,
         variant: &DrawVariantKey,
         stages: &[StageBytecodeOwned],
+        observer: Option<&mut dyn CompileActivityObserver>,
     ) -> Result<GraphicsResolveOutcome, GfxError> {
         let stage_refs: Vec<StageBytecodeRef<'_>> =
             stages.iter().map(StageBytecodeOwned::as_ref).collect();
-        self.resolve_graphics(desc, variant, &stage_refs)
+        self.resolve_graphics_with_observer(desc, variant, &stage_refs, observer)
             .map(GraphicsResolveOutcome::Ready)
     }
 
@@ -35,9 +36,10 @@ impl Tier1PipelineResolver {
         desc: &Arc<PipelineStateDescriptor>,
         variant: &DrawVariantKey,
         stages: &[StageBytecodeOwned],
+        observer: Option<&mut dyn CompileActivityObserver>,
     ) -> Result<GraphicsResolveOutcome, GfxError> {
         if !self.async_graphics_compile {
-            return self.resolve_graphics_sync_owned(desc, variant, stages);
+            return self.resolve_graphics_sync_owned(desc, variant, stages, observer);
         }
         let pipe_key = graphics_pipeline_key(desc, variant)?;
         let build_observed = || {
@@ -64,7 +66,7 @@ impl Tier1PipelineResolver {
         if self.gpl_active
             && can_fast_link_cached_gpl(self.device.as_ref(), &self.cache, desc, variant, stages)
         {
-            return self.resolve_graphics_sync_owned(desc, variant, stages);
+            return self.resolve_graphics_sync_owned(desc, variant, stages, observer);
         }
 
         self.cancel_graphics_stage_backlog(desc, stages.iter().map(|s| (s.stage, s.digest)));
@@ -79,6 +81,7 @@ impl Tier1PipelineResolver {
             pending_guard: self.cache.acquire_async_graphics_pending(pipe_key),
         };
         let pipeline_digest = Some(desc.pipeline_digest);
+        let estimated_cost = self.stage_costs.estimate(&self.tools, stages);
         if let Err(err) = self.worker.enqueue(CompileJob {
             key: CompileKey::Pipeline(PipelineCacheKind::Graphics, pipe_key),
             pipeline_digest,
@@ -87,6 +90,7 @@ impl Tier1PipelineResolver {
             tertiary_rank: 0,
             tier2_key: None,
             counts_as_prewarm_pipeline: false,
+            estimated_cost,
             work: Box::new(move || {
                 execute_async_graphics_compile(task);
                 None
@@ -95,7 +99,7 @@ impl Tier1PipelineResolver {
             eprintln!(
                 "uvr-shader-tiers: async compile worker unavailable for {pipe_key}, falling back to sync compile: {err}"
             );
-            return self.resolve_graphics_sync_owned(desc, variant, stages);
+            return self.resolve_graphics_sync_owned(desc, variant, stages, observer);
         }
         Ok(GraphicsResolveOutcome::CompilingAsync { job_key: pipe_key })
     }

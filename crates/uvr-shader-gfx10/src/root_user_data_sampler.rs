@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use uvr_shader_core::{DecodedContainer, UserSgprContent, WaveSize};
 
 use crate::cfg::ControlFlowGraph;
-use crate::cfg_flow::solve_routed_flow;
+use crate::cfg_flow_solve::solve_routed_flow;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::descriptor_track::{
     GFX10_SGPR_COUNT, inst_written_sgpr_range, mimg_uses_sampler, smem_load_dwords,
@@ -181,6 +181,16 @@ pub(crate) fn detect_sampler_table_parameters(
         {
             *entry_slot = ParamOrigin::TableBase(parameter);
         }
+    }
+    let has_table_base = entry
+        .iter()
+        .any(|origin| matches!(origin, ParamOrigin::TableBase(_)));
+    let samples_images = program
+        .instructions
+        .iter()
+        .any(|inst| matches!(inst.kind, Gfx10InstKind::Mimg { op, .. } if mimg_uses_sampler(op)));
+    if !has_table_base || !samples_images {
+        return sampler_params;
     }
     let entry_states = solve_routed_flow(cfg, entry, meet_param_states, |idx, cur| {
         let block = &cfg.blocks[idx];

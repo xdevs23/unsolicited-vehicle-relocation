@@ -3,18 +3,23 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use uvr_gfx_core::{
-    ContentDigest, FramePaceSample, PipelineResolver, PipelineResolverConfig, PipelineTier,
-    ShaderStage, StageBytecodeRef,
+    ContentDigest, FramePaceSample, PipelineHandle, PipelineLayoutHandle, PipelineResolver,
+    PipelineResolverConfig, PipelineTier, ShaderStage, StageBytecodeRef,
 };
 use uvr_shader_core::{LoweringProfile, LoweringTarget, StageSubgroupWidth};
 
 use crate::bin_io::{BinWriter, lowering_target_fingerprint};
-use crate::cache::PipelineCacheKind;
+use crate::cache::{
+    CacheInsertOutcome, PipelineCacheKind, PipelineInsertOrigin, PipelineMetadata,
+    ReadyPipelineInsert, ResolverCache,
+};
+use crate::cache_types::PipelineLayoutFlags;
 use crate::disk_cache::{
-    CacheDecodeFailure, Tier2Strategy, WinnerOutcome, WinnerRecord, cache_paths_for,
-    decode_winners, digest_winners, load_startup_cache,
+    CacheDecodeFailure, StartupCacheData, Tier2Strategy, WinnerOutcome, WinnerRecord,
+    cache_paths_for, decode_winners, digest_winners, load_startup_cache,
 };
 use crate::resolver::Tier1PipelineResolver;
 use crate::stage_cache::stage_compiler_fingerprint;
@@ -25,6 +30,7 @@ use crate::tests_mock::MockDevice;
 use crate::tests_tier2_cost_model::{
     build_recording_tools, drain_to_swap, push_timing_samples_and_advance, ticket, timestamp_caps,
 };
+use crate::tier2_build::{Tier2BuildTemplate, Tier2StageSource, Tier2TemplateKind};
 use crate::winners_codec::{encode_winners, encode_winners_for_compiler, wrap_winners_envelope};
 
 fn record_compute_timing_and_advance(
@@ -384,4 +390,92 @@ fn non_gpl_monolithic_graphics_promotes_to_tier2_under_frequency_fallback() {
     assert_eq!(promoted.tier, PipelineTier::Tier2Optimized);
     assert_ne!(promoted.handle, first.handle);
     assert_eq!(counters.snapshot().monolithic_created, 2);
+}
+
+#[test]
+fn prewarmed_pipeline_with_stored_tier2_winner_stays_unpublished_until_first_use() {
+    let caps = timestamp_caps(false, true);
+    let target = LoweringTarget::from_gpu_capabilities(&caps);
+    let profile = LoweringProfile::from_target(target)
+        .for_tier(PipelineTier::Tier2Optimized)
+        .sanitized();
+    let (cs_desc, cs_bytes, cs_digest) = sample_compute_input(99);
+    let pipe_key = crate::keys::compute_pipeline_key(&cs_desc, cs_digest);
+
+    let mut startup = StartupCacheData::default();
+    startup.warm_winners.extend([(
+        pipe_key,
+        WinnerRecord {
+            kind: PipelineCacheKind::Compute,
+            outcome: WinnerOutcome::Tier2 {
+                strategy: Tier2Strategy::Monolithic,
+                profile,
+                build_us: 250,
+                gpu_exec_ns: Some(10_000),
+            },
+        },
+    )]);
+    let mut cache = ResolverCache::new(&caps, false, true, startup);
+    let template = Box::new(Tier2BuildTemplate {
+        kind: Tier2TemplateKind::Compute,
+        layout: PipelineLayoutHandle::new(NonZeroU64::MIN),
+        desc: cs_desc,
+        stage_sources: vec![Tier2StageSource {
+            stage: ShaderStage::Compute,
+            digest: cs_digest,
+            bytes: Arc::from(cs_bytes),
+        }],
+        tier1_compiled_stages: Vec::new(),
+    });
+    let outcome = cache.insert_pipeline_ready(
+        PipelineCacheKind::Compute,
+        pipe_key,
+        ReadyPipelineInsert {
+            handle: PipelineHandle::new(NonZeroU64::MIN),
+            tier: PipelineTier::Tier1Monolithic,
+            driver_cache_hit: false,
+            compile_nanos: 1_000_000,
+            tier2_template: Some(template),
+            metadata: PipelineMetadata {
+                descriptor_slot_count: 0,
+                sampler_slot_count: 0,
+                table_slot_limits: Vec::new(),
+                sampler_table_slot_limits: Vec::new(),
+                inline_samplers: Vec::new(),
+                layout_flags: PipelineLayoutFlags::empty(),
+                compute_workgroup_size: Some([32, 1, 1]),
+            },
+            observed: None,
+            origin: PipelineInsertOrigin::Prewarm,
+            already_observed: true,
+        },
+    );
+    assert!(matches!(
+        outcome,
+        CacheInsertOutcome::Inserted {
+            tier2_job: None,
+            ..
+        }
+    ));
+    assert!(
+        cache
+            .published_pipelines
+            .get(&(PipelineCacheKind::Compute, pipe_key))
+            .is_none(),
+        "prewarmed pipeline with stored Tier-2 winner must remain unpublished until first use"
+    );
+
+    let Some(first_use) = cache.lookup_pipeline(PipelineCacheKind::Compute, pipe_key) else {
+        panic!("expected cached prewarmed pipeline on first lookup");
+    };
+    assert!(
+        first_use.tier2_job.is_some(),
+        "first use of prewarmed pipeline with stored Tier-2 winner must trigger promotion"
+    );
+    assert!(
+        cache
+            .published_pipelines
+            .get(&(PipelineCacheKind::Compute, pipe_key))
+            .is_some()
+    );
 }

@@ -15,7 +15,9 @@ use crate::cost_model::Tier2Key;
 use crate::prewarm_hints::CompileTelemetrySlot;
 use crate::tier2_build::{Tier2BuildEnv, build_tier2_pipeline};
 use crate::worker::{CoordMessage, JobOutcome, WorkerBuildMsg};
-use crate::worker_types::{CompileJob, CompileKey, CompilePriority, CompletedTier2, Tier2Job};
+use crate::worker_types::{
+    CompileJob, CompileKey, CompilePriority, CompletedTier2, Tier2Job, WorkerThread,
+};
 
 pub(crate) fn current_thread_nice() -> i32 {
     rustix::process::getpriority_process(None).unwrap_or(0)
@@ -134,7 +136,7 @@ fn run_compile_job(
     worker_idx: usize,
     job: CompileJob,
 ) {
-    let _telemetry_guard = CompileTelemetryGuard::enter(telemetry);
+    let telemetry_guard = CompileTelemetryGuard::enter(telemetry);
     let CompileJob {
         key,
         tier2_key,
@@ -162,6 +164,7 @@ fn run_compile_job(
     };
     guard.disarmed = true;
     drop(guard);
+    drop(telemetry_guard);
 
     if let Err(send_err) = weak_coord.tell(CoordMessage::JobFinished {
         worker_idx,
@@ -190,9 +193,26 @@ pub(crate) struct CompileWorkerActor {
 }
 
 impl CompileWorkerActor {
+    fn report_background_start(&self, message: &WorkerBuildMsg) {
+        let key = message.job.key;
+        if let Err(err) = message.weak_coord.tell(CoordMessage::JobStarted {
+            key,
+            thread: WorkerThread {
+                tid: rustix::thread::gettid(),
+                inherited_nice: self.inherited_nice,
+            },
+            raise_priority_denied: self.raise_priority_denied,
+        }) {
+            eprintln!(
+                "uvr-shader-tiers: failed reporting started compile job {}: {err}",
+                key.digest()
+            );
+        }
+    }
+
     fn apply_job_priority(&mut self, priority: CompilePriority) {
         let is_background = priority.is_background();
-        if self.last_is_background == Some(is_background) {
+        if !is_background && self.last_is_background == Some(false) {
             return;
         }
         if !is_background && self.raise_priority_denied {
@@ -221,6 +241,9 @@ impl Actor for CompileWorkerActor {
 
     fn handle(&mut self, message: Self::Message) -> Flow {
         self.apply_job_priority(message.job.priority);
+        if message.job.priority.is_background() {
+            self.report_background_start(&message);
+        }
         run_compile_job(
             &self.device,
             &self.telemetry,

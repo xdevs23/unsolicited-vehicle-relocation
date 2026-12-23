@@ -414,13 +414,10 @@ impl ResolverCache {
         let key = tier2_key.digest;
         let enable_tier2 = self.enable_tier2;
         let is_prewarm = insert.origin == PipelineInsertOrigin::Prewarm;
-        let warm_keep_tier1 = matches!(
-            warm_winner,
-            Some(WinnerRecord {
-                outcome: WinnerOutcome::KeepTier1 { .. },
-                ..
-            })
-        );
+        let warm_outcome = warm_winner.map(|winner| &winner.outcome);
+        let warm_keep_tier1 = matches!(warm_outcome, Some(WinnerOutcome::KeepTier1 { .. }));
+        let first_use_promotes =
+            enable_tier2 && is_prewarm && matches!(warm_outcome, Some(WinnerOutcome::Tier2 { .. }));
         let (initial_state, initial_template) = if warm_keep_tier1 {
             (Tier2JobState::Settled, None)
         } else {
@@ -450,7 +447,9 @@ impl ResolverCache {
             &mut new_slot,
             &mut self.stats.tier2_pending,
         );
-        let publish_entry = published_entry_for_slot(enable_tier2, &self.cost_model, &new_slot);
+        let publish_entry = (!first_use_promotes)
+            .then(|| published_entry_for_slot(enable_tier2, &self.cost_model, &new_slot))
+            .flatten();
         match kind {
             PipelineCacheKind::Graphics => self.linked_pipelines.extend([(key, new_slot)]),
             PipelineCacheKind::Compute => self.compute_pipelines.extend([(key, new_slot)]),

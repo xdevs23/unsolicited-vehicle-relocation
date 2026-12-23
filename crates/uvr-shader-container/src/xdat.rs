@@ -200,6 +200,13 @@ fn compute_xdat_sections(
     ))
 }
 
+pub fn estimate_xdat_bytecode_bytes(data: &[u8]) -> Option<u64> {
+    if data.len() < XDAT_HEADER_LEN || &data[0..4] != XDAT_MAGIC {
+        return None;
+    }
+    read_u32(data, 28, 0).ok().map(u64::from)
+}
+
 pub fn decode_xdat(
     data: &[u8],
     base_offset: usize,

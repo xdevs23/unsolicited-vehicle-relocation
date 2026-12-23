@@ -54,6 +54,8 @@ mod tests_ir_opt;
 #[cfg(test)]
 mod tests_ir_opt_hardening;
 #[cfg(test)]
+mod tests_ir_opt_sccp;
+#[cfg(test)]
 mod tests_ir_opt_tier2;
 #[cfg(test)]
 mod tests_ir_verify;
@@ -139,6 +141,10 @@ pub struct SpirvBinary {
 pub trait ContainerDecoder: Send + Sync {
     fn format_name(&self) -> &'static str;
     fn decode(&self, raw: &[u8]) -> Result<DecodedContainer, ShaderError>;
+
+    fn estimate_bytecode_bytes(&self, raw: &[u8]) -> Option<u64> {
+        u64::try_from(raw.len()).ok()
+    }
 }
 
 pub trait IsaLifter: Send + Sync {

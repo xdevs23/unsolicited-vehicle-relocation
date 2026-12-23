@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::mem;
 use std::sync::Arc;
 
@@ -35,6 +36,7 @@ pub(crate) struct RegistrationEntry {
     pub(crate) tier: RegistrationTier,
     pub(crate) desc: Arc<PipelineStateDescriptor>,
     pub(crate) stages: Vec<StageBytecodeOwned>,
+    pub(crate) estimated_cost: Option<u64>,
 }
 
 impl RegistrationEntry {
@@ -49,14 +51,17 @@ struct BacklogSlot {
     boosted: bool,
 }
 
+type LongestFirstOrder = (Reverse<Option<u64>>, u64, CompileKey);
+
 #[derive(Default)]
 pub(crate) struct RegistrationBacklog {
     compute_boosted: VecDeque<CompileKey>,
     mesh_boosted: VecDeque<CompileKey>,
     graphics_boosted: VecDeque<CompileKey>,
-    compute: VecDeque<CompileKey>,
-    mesh: VecDeque<CompileKey>,
-    graphics: VecDeque<CompileKey>,
+    compute: BTreeSet<LongestFirstOrder>,
+    next_arrival: u64,
+    mesh: BTreeSet<LongestFirstOrder>,
+    graphics: BTreeSet<LongestFirstOrder>,
     seen: HashSet<CompileKey>,
     entries: HashMap<CompileKey, BacklogSlot>,
     digest_to_keys: HashMap<ContentDigest, Vec<CompileKey>>,
@@ -77,6 +82,7 @@ impl RegistrationBacklog {
         let key = entry.key;
         let tier = entry.tier;
         let digest = entry.desc.pipeline_digest;
+        let estimated_cost = entry.estimated_cost;
         self.entries.extend([(
             key,
             BacklogSlot {
@@ -88,17 +94,20 @@ impl RegistrationBacklog {
         if !keys.contains(&key) {
             keys.push(key);
         }
+        let arrival = self.next_arrival;
+        self.next_arrival = self.next_arrival.wrapping_add(1);
+        let order = (Reverse(estimated_cost), arrival, key);
         match tier {
             RegistrationTier::Compute => {
-                self.compute.push_back(key);
+                self.compute.extend([order]);
                 self.compute_queued = self.compute_queued.saturating_add(1);
             }
             RegistrationTier::Mesh => {
-                self.mesh.push_back(key);
+                self.mesh.extend([order]);
                 self.speculative_queued = self.speculative_queued.saturating_add(1);
             }
             RegistrationTier::Graphics => {
-                self.graphics.push_back(key);
+                self.graphics.extend([order]);
                 self.speculative_queued = self.speculative_queued.saturating_add(1);
             }
         }
@@ -153,7 +162,7 @@ impl RegistrationBacklog {
                 return Some(entry);
             }
         }
-        while let Some(key) = self.compute.pop_front() {
+        while let Some((_, _, key)) = self.compute.pop_first() {
             if let Some(entry) = self.remove_entry(key) {
                 self.compute_queued = self.compute_queued.saturating_sub(1);
                 return Some(entry);
@@ -175,13 +184,13 @@ impl RegistrationBacklog {
                 return Some(entry);
             }
         }
-        while let Some(key) = self.mesh.pop_front() {
+        while let Some((_, _, key)) = self.mesh.pop_first() {
             if let Some(entry) = self.remove_entry(key) {
                 self.speculative_queued = self.speculative_queued.saturating_sub(1);
                 return Some(entry);
             }
         }
-        while let Some(key) = self.graphics.pop_front() {
+        while let Some((_, _, key)) = self.graphics.pop_first() {
             if let Some(entry) = self.remove_entry(key) {
                 self.speculative_queued = self.speculative_queued.saturating_sub(1);
                 return Some(entry);
@@ -245,8 +254,12 @@ impl RegistrationBacklog {
         let keys = mem::take(&mut self.mesh_boosted)
             .into_iter()
             .chain(mem::take(&mut self.graphics_boosted))
-            .chain(mem::take(&mut self.mesh))
-            .chain(mem::take(&mut self.graphics));
+            .chain(mem::take(&mut self.mesh).into_iter().map(|(_, _, key)| key))
+            .chain(
+                mem::take(&mut self.graphics)
+                    .into_iter()
+                    .map(|(_, _, key)| key),
+            );
         for key in keys {
             if self.remove_entry(key).is_some() && !self.seen.remove(&key) {
                 eprintln!(

@@ -162,6 +162,7 @@ fn cancel_key_preserves_urgent_async_draw_and_in_flight_prewarm_failure_still_ru
             tertiary_rank: 0,
             tier2_key: None,
             counts_as_prewarm_pipeline: true,
+            estimated_cost: None,
             work: Box::new(move || {
                 started_tx.send(());
                 assert_eq!(release_rx.recv(), Ok(()));
@@ -183,6 +184,7 @@ fn cancel_key_preserves_urgent_async_draw_and_in_flight_prewarm_failure_still_ru
             tertiary_rank: 0,
             tier2_key: None,
             counts_as_prewarm_pipeline: false,
+            estimated_cost: None,
             work: Box::new(move || {
                 assert!(urgent_flag.fetch_add(1, Ordering::SeqCst) < usize::MAX);
                 None
@@ -226,6 +228,7 @@ fn lock_free_pending_fast_path_skips_reenqueue_and_clears_on_cancel_and_dead_wor
             tertiary_rank: 0,
             tier2_key: None,
             counts_as_prewarm_pipeline: false,
+            estimated_cost: None,
             work: Box::new(move || {
                 hold_started_tx.send(());
                 assert_eq!(hold_release_rx.recv(), Ok(()));

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use uvr_shader_core::WaveSize;
 
@@ -12,7 +13,7 @@ use crate::descriptor_flow_exec::{
 use crate::descriptor_flow_handle::{CleanHandleOp, classify_clean_handle_op};
 use crate::descriptor_flow_lattice::{
     ConflictSources, SgprFlowState, SgprOrigin, eval_src32, eval_src64, meet_flow_states,
-    meet_origin,
+    meet_origin, set_sgpr,
 };
 use crate::descriptor_track::ranges_overlap;
 use crate::operand::{OutputModifier, SrcOperand, Vop3Modifiers};
@@ -20,15 +21,15 @@ use crate::vgpr_effects::{VgprWriteRange, inst_is_partial_vgpr_write, inst_writt
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct DescriptorFlowState {
-    pub(crate) sgprs: SgprFlowState,
+    pub(crate) sgprs: Arc<SgprFlowState>,
     pub(crate) exec: ExecVgprState,
     pub(crate) spill_lanes: BTreeMap<(u8, u8), SgprOrigin>,
 }
 
 impl DescriptorFlowState {
-    pub(crate) const fn from_sgprs(sgprs: SgprFlowState) -> Self {
+    pub(crate) fn from_sgprs(sgprs: SgprFlowState) -> Self {
         Self {
-            sgprs,
+            sgprs: Arc::new(sgprs),
             exec: ExecVgprState::new(),
             spill_lanes: BTreeMap::new(),
         }
@@ -360,12 +361,6 @@ pub(crate) fn eval_val64(src: SrcOperand, state: &DescriptorFlowState) -> (SgprO
     }
 }
 
-fn write_sgpr(state: &mut DescriptorFlowState, reg: u8, val: SgprOrigin) {
-    if let Some(slot) = state.sgprs.get_mut(usize::from(reg)) {
-        *slot = val;
-    }
-}
-
 fn apply_clean_handle_op(
     op: CleanHandleOp,
     state: &mut DescriptorFlowState,
@@ -375,15 +370,15 @@ fn apply_clean_handle_op(
         CleanHandleOp::ScalarMove | CleanHandleOp::CompareOnly => false,
         CleanHandleOp::ScalarCmov32 { dst, src0 } => {
             let val = meet_origin(state.sgpr(dst), &eval_src32(src0, &state.sgprs));
-            write_sgpr(state, dst, val);
+            set_sgpr(&mut state.sgprs, dst, val);
             true
         }
         CleanHandleOp::ScalarCmov64 { dst, src0 } => {
             let (lo, hi) = eval_src64(src0, &state.sgprs);
             let next_lo = meet_origin(state.sgpr(dst), &lo);
             let next_hi = meet_origin(state.sgpr(dst.saturating_add(1)), &hi);
-            write_sgpr(state, dst, next_lo);
-            write_sgpr(state, dst.saturating_add(1), next_hi);
+            set_sgpr(&mut state.sgprs, dst, next_lo);
+            set_sgpr(&mut state.sgprs, dst.saturating_add(1), next_hi);
             true
         }
         CleanHandleOp::ScalarCselect32 { dst, src0, src1 } => {
@@ -391,14 +386,18 @@ fn apply_clean_handle_op(
                 &eval_src32(src0, &state.sgprs),
                 &eval_src32(src1, &state.sgprs),
             );
-            write_sgpr(state, dst, val);
+            set_sgpr(&mut state.sgprs, dst, val);
             true
         }
         CleanHandleOp::ScalarCselect64 { dst, src0, src1 } => {
             let (lo0, hi0) = eval_src64(src0, &state.sgprs);
             let (lo1, hi1) = eval_src64(src1, &state.sgprs);
-            write_sgpr(state, dst, meet_origin(&lo0, &lo1));
-            write_sgpr(state, dst.saturating_add(1), meet_origin(&hi0, &hi1));
+            set_sgpr(&mut state.sgprs, dst, meet_origin(&lo0, &lo1));
+            set_sgpr(
+                &mut state.sgprs,
+                dst.saturating_add(1),
+                meet_origin(&hi0, &hi1),
+            );
             true
         }
         CleanHandleOp::WriteLane { vdst, src0, lane } => {
@@ -419,13 +418,13 @@ fn apply_clean_handle_op(
                     }
                     None => any_lane,
                 };
-                write_sgpr(state, dst, val);
+                set_sgpr(&mut state.sgprs, dst, val);
             }
             true
         }
         CleanHandleOp::ReadFirstLane { sdst, src0 } => {
             let val = eval_val32(src0, state);
-            write_sgpr(state, sdst, val);
+            set_sgpr(&mut state.sgprs, sdst, val);
             true
         }
         CleanHandleOp::VgprMov { vdst, src0 } => {

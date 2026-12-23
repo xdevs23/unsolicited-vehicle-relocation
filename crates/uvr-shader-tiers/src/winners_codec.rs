@@ -13,7 +13,7 @@ use crate::disk_cache::{
 use crate::stage_cache::stage_compiler_fingerprint;
 
 const WINNERS_MAGIC: [u8; 4] = *b"UVR2";
-const WINNERS_VERSION: u32 = 3;
+const WINNERS_VERSION: u32 = 4;
 const WINNER_RECORD_VERSION: u8 = 1;
 const OUTCOME_KEEP_TIER1: u8 = 0;
 const OUTCOME_TIER2: u8 = 1;

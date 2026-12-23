@@ -132,30 +132,19 @@ impl<'a> SccpState<'a> {
     }
 
     fn eval_select_lattice(&self, cond: ValueId, if_true: ValueId, if_false: ValueId) -> Lattice {
+        let true_arm = self.lattice(if_true);
+        let false_arm = self.lattice(if_false);
         match self.lattice(cond) {
             Lattice::Top => Lattice::Top,
-            Lattice::Constant(cv) => {
-                if let Some(b) = cv.as_bool() {
-                    if b {
-                        self.lattice(if_true)
-                    } else {
-                        self.lattice(if_false)
-                    }
-                } else {
-                    match (self.lattice(if_true), self.lattice(if_false)) {
-                        (Lattice::Constant(t), Lattice::Constant(f)) => {
-                            eval_select(cv, t, f).map_or(Lattice::Bottom, Lattice::Constant)
-                        }
-                        (Lattice::Bottom, _) | (_, Lattice::Bottom) => Lattice::Bottom,
-                        _ => Lattice::Top,
-                    }
+            Lattice::Constant(mask) => match (mask.as_bool(), true_arm, false_arm) {
+                (Some(true), arm, _) | (Some(false), _, arm) => arm,
+                (None, Lattice::Constant(t), Lattice::Constant(f)) => {
+                    eval_select(mask, t, f).map_or(Lattice::Bottom, Lattice::Constant)
                 }
-            }
-            Lattice::Bottom => match (self.lattice(if_true), self.lattice(if_false)) {
-                (Lattice::Constant(t), Lattice::Constant(f)) if t == f => Lattice::Constant(t),
-                (Lattice::Bottom, _) | (_, Lattice::Bottom) => Lattice::Bottom,
-                _ => Lattice::Top,
+                (None, Lattice::Bottom, _) | (None, _, Lattice::Bottom) => Lattice::Bottom,
+                (None, Lattice::Top, _) | (None, _, Lattice::Top) => Lattice::Top,
             },
+            Lattice::Bottom => true_arm.meet(false_arm),
         }
     }
 
