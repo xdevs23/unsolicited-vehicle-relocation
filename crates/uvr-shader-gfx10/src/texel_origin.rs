@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use rustc_hash::FxHashSet;
 use uvr_shader_core::{BinaryOp, InterpolationMode, IrInst, IrOp, ScalarType, SubgroupOp, ValueId};
 
+use crate::texel_float_flow::FloatFlow;
 use crate::texel_numeric::{
     Evidence, NumericUse, assembles_half_float, discards_half_exponent, integer_binary_evidence,
-    is_bitwise, is_float, is_float_bit_add_sub, is_half_field_extract, is_half_field_shift,
-    is_half_subnormal, is_plausible_float, is_shift, is_subnormal, merges_float_field, ordered_use,
-    shifts_float_field, unary_evidence,
+    is_bitwise, is_float, is_float_bit_add_sub, is_float_sentinel, is_half_field_extract,
+    is_half_field_shift, is_half_float_sentinel, is_half_subnormal, is_plausible_float, is_shift,
+    is_subnormal, merges_float_field, ordered_use, shifts_float_field, unary_evidence,
 };
 use crate::texel_walk::{RegisterBits, ValueDefs, is_packed_16bit_vector, scalar_of};
 
@@ -17,7 +17,7 @@ fn classify_constant(scalar: ScalarType, bits: u64, taken: RegisterBits) -> Opti
         RegisterBits::All if scalar != ScalarType::F16 => {
             if is_subnormal(bits) {
                 NumericUse::Integer
-            } else if is_plausible_float(bits) {
+            } else if is_plausible_float(bits) || is_float_sentinel(bits) {
                 NumericUse::Float
             } else {
                 return None;
@@ -29,7 +29,14 @@ fn classify_constant(scalar: ScalarType, bits: u64, taken: RegisterBits) -> Opti
             } else {
                 taken
             };
-            return is_half_subnormal(lane.select(bits)).then(|| NumericUse::Integer.suggestive());
+            let half = lane.select(bits);
+            if is_half_subnormal(half) {
+                NumericUse::Integer
+            } else if is_half_float_sentinel(half) {
+                NumericUse::Float
+            } else {
+                return None;
+            }
         }
     };
     Some(numeric.suggestive())
@@ -48,82 +55,6 @@ fn classify_float_origin(op: &IrOp, scalar: ScalarType, taken: RegisterBits) -> 
     );
     let whole = taken == RegisterBits::All || scalar == ScalarType::F16;
     (whole && !untyped).then(|| NumericUse::Float.conclusive())
-}
-
-pub(crate) fn originates_from_float(defs: &ValueDefs<'_>, starts: &[ValueId]) -> bool {
-    let mut stack = starts.to_vec();
-    let mut visited: FxHashSet<ValueId> = starts.iter().copied().collect();
-    while let Some(val) = stack.pop() {
-        let Some(inst) = defs.inst(val) else {
-            continue;
-        };
-        let Some(scalar) = scalar_of(inst.result_type) else {
-            continue;
-        };
-        if is_float(scalar) {
-            let computed_float = matches!(
-                inst.op,
-                IrOp::Unary { .. }
-                    | IrOp::Binary { .. }
-                    | IrOp::Fma { .. }
-                    | IrOp::Convert { .. }
-                    | IrOp::ImageSample { .. }
-                    | IrOp::ImageGather { .. }
-                    | IrOp::ImageQueryLod { .. }
-            );
-            if computed_float {
-                return true;
-            }
-        }
-        let mut push = |next: ValueId| {
-            if visited.insert(next) {
-                stack.push(next);
-            }
-        };
-        match &inst.op {
-            IrOp::Bitcast { value } => push(*value),
-            IrOp::Extract { vector, .. } => push(*vector),
-            IrOp::Select {
-                if_true, if_false, ..
-            } => {
-                push(*if_true);
-                if !defs.masked_writes.contains(val) {
-                    push(*if_false);
-                }
-            }
-            IrOp::Phi { incoming } => {
-                for &(_, value) in incoming {
-                    push(value);
-                }
-            }
-            IrOp::Binary { op, lhs, rhs }
-                if !is_float(scalar)
-                    && matches!(
-                        op,
-                        BinaryOp::Add
-                            | BinaryOp::Sub
-                            | BinaryOp::Min
-                            | BinaryOp::Max
-                            | BinaryOp::ShrArith
-                            | BinaryOp::ShrLogical
-                            | BinaryOp::Shl
-                            | BinaryOp::BitAnd
-                            | BinaryOp::BitOr
-                            | BinaryOp::BitXor
-                    ) =>
-            {
-                push(*lhs);
-                if matches!(
-                    op,
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Min | BinaryOp::Max
-                ) {
-                    push(*rhs);
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 fn classify_half_integer_result(
@@ -178,6 +109,7 @@ fn classify_half_integer_result(
 
 fn classify_integer_result(
     defs: &ValueDefs<'_>,
+    float_flow: &FloatFlow,
     op: BinaryOp,
     scalar: ScalarType,
     (lhs, rhs): (ValueId, ValueId),
@@ -200,8 +132,8 @@ fn classify_integer_result(
     let feeds_from_float = matches!(
         op,
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::ShrArith | BinaryOp::ShrLogical | BinaryOp::Shl
-    ) && (originates_from_float(defs, &[lhs])
-        || (matches!(op, BinaryOp::Add | BinaryOp::Sub) && originates_from_float(defs, &[rhs])));
+    ) && (float_flow.has_float_origin(lhs)
+        || (matches!(op, BinaryOp::Add | BinaryOp::Sub) && float_flow.has_float_origin(rhs)));
     if feeds_from_float {
         return Some(NumericUse::Float.conclusive());
     }
@@ -219,11 +151,12 @@ fn classify_integer_result(
 
 pub(crate) fn classify_origin(
     defs: &ValueDefs<'_>,
+    float_flow: &FloatFlow,
     inst: &IrInst,
     taken: RegisterBits,
 ) -> Option<Evidence> {
     if let IrOp::Extract { vector, .. } = inst.op {
-        return classify_origin(defs, defs.inst(vector)?, taken);
+        return classify_origin(defs, float_flow, defs.inst(vector)?, taken);
     }
     let scalar = scalar_of(inst.result_type)?;
     match inst.op {
@@ -238,7 +171,7 @@ pub(crate) fn classify_origin(
         }
         ref op if is_float(scalar) => classify_float_origin(op, scalar, taken),
         IrOp::Binary { op, lhs, rhs } => {
-            classify_integer_result(defs, op, scalar, (lhs, rhs), taken)
+            classify_integer_result(defs, float_flow, op, scalar, (lhs, rhs), taken)
         }
         IrOp::Unary { op, .. } => unary_evidence(op, scalar),
         IrOp::Convert { value } => {

@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use uvr_shader_core::{IrInst, IrModule, IrOp, IrType, ResourceRef, ScalarType, ValueId};
 
 use crate::dense_val::DenseValSet;
+use crate::texel_float_flow::FloatFlow;
 use crate::texel_numeric::{Evidence, NumericUse, ordered_use};
 use crate::texel_reads::{ValueUsers, visit_texel_uses};
 use crate::texel_shared::SharedCells;
-use crate::texel_walk::{FlowPath, ValueDefs};
-use crate::texel_writes::{TexelOrigin, visit_texel_origins};
+use crate::texel_walk::{FlowPath, RegisterBits, ValueDefs};
+use crate::texel_writes::{CellSummaryCache, TexelOrigin, visit_texel_origins};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ImageKey {
@@ -132,14 +133,20 @@ fn loaded_image(inst: &IrInst) -> Option<ImageKey> {
 
 type LoadedTexels = BTreeMap<ImageKey, Vec<(IrType, ValueId)>>;
 
-fn record_read_evidence(defs: &ValueDefs<'_>, loads: &LoadedTexels, images: &mut ImageEvidenceMap) {
-    let users = ValueUsers::of_defs(defs);
+fn record_read_evidence(
+    defs: &ValueDefs<'_>,
+    users: &ValueUsers<'_>,
+    float_flow: &FloatFlow,
+    loads: &LoadedTexels,
+    images: &mut ImageEvidenceMap,
+) {
     for (&key, loads) in loads {
         for same_type in loads.chunk_by(|(a, _), (b, _)| a == b) {
             let results: Vec<ValueId> = same_type.iter().map(|&(_, result)| result).collect();
             visit_texel_uses(
                 defs,
-                &users,
+                users,
+                float_flow,
                 (same_type[0].0, &results),
                 &mut |evidence, path| images.record(key, evidence, path),
             );
@@ -148,17 +155,27 @@ fn record_read_evidence(defs: &ValueDefs<'_>, loads: &LoadedTexels, images: &mut
 }
 
 fn record_write_evidence(
-    (defs, cells): (&ValueDefs<'_>, &SharedCells),
+    ctx: (&ValueDefs<'_>, &SharedCells, &FloatFlow),
+    summaries: &mut CellSummaryCache,
     target: ImageKey,
     written: (ValueId, Option<ValueId>),
     images: &mut ImageEvidenceMap,
 ) {
-    visit_texel_origins((defs, cells), written, &mut |origin, path| match origin {
+    let defs = ctx.0;
+    visit_texel_origins(ctx, summaries, written, &mut |origin, path| match origin {
         TexelOrigin::Evidence(evidence) => images.record(target, evidence, path),
         TexelOrigin::LoadedTexel(vector) => {
             if path != FlowPath::Overwritten
                 && let Some(source) = defs.inst(vector).and_then(loaded_image)
             {
+                images.copies.push(TexelCopy {
+                    from: source,
+                    to: target,
+                });
+            }
+        }
+        TexelOrigin::CopiedImage(source) => {
+            if path != FlowPath::Overwritten {
                 images.copies.push(TexelCopy {
                     from: source,
                     to: target,
@@ -173,10 +190,11 @@ pub(crate) fn infer_integer_images(
     masked_writes: &DenseValSet,
 ) -> BTreeMap<ImageKey, ScalarType> {
     let defs = ValueDefs::of_module(module, masked_writes);
-    let cells = SharedCells::of_defs(&defs);
     let mut images = ImageEvidenceMap::default();
     let mut loads = LoadedTexels::new();
+    let mut stores = Vec::new();
     let mut atomics = Vec::new();
+    let mut has_d16_loads = false;
     for inst in defs.instructions() {
         match inst.op {
             IrOp::ImageSample { texture, .. }
@@ -191,8 +209,7 @@ pub(crate) fn infer_integer_images(
                 predicate,
                 ..
             } => {
-                let written = (value, predicate);
-                record_write_evidence((&defs, &cells), texture.into(), written, &mut images);
+                stores.push((ImageKey::from(texture), (value, predicate)));
             }
             IrOp::ImageAtomic { texture, .. }
             | IrOp::ImageAtomicCompareExchange { texture, .. } => {
@@ -200,6 +217,7 @@ pub(crate) fn infer_integer_images(
             }
             IrOp::ImageLoad { texture, .. } => {
                 if let Some(result) = inst.result {
+                    has_d16_loads |= RegisterBits::of_type(inst.result_type) == RegisterBits::Low;
                     let texels = loads.entry(texture.into()).or_default();
                     texels.push((inst.result_type, result));
                 }
@@ -207,8 +225,23 @@ pub(crate) fn infer_integer_images(
             _ => {}
         }
     }
-    if !loads.is_empty() {
-        record_read_evidence(&defs, &loads, &mut images);
+    if !stores.is_empty() || !loads.is_empty() {
+        let users = ValueUsers::of_defs(&defs);
+        let cells = SharedCells::of_defs(&defs);
+        let float_flow = FloatFlow::compute(&defs, &users, &cells, has_d16_loads);
+        let mut summaries = CellSummaryCache::new();
+        for (target, written) in stores {
+            record_write_evidence(
+                (&defs, &cells, &float_flow),
+                &mut summaries,
+                target,
+                written,
+                &mut images,
+            );
+        }
+        if !loads.is_empty() {
+            record_read_evidence(&defs, &users, &float_flow, &loads, &mut images);
+        }
     }
     images.propagate_copies();
     let mut scalars = images.integer_scalars();

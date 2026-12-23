@@ -89,6 +89,12 @@ const HALF_MANTISSA_BITS: u32 = 10;
 const HALF_MANTISSA: u32 = (1 << HALF_MANTISSA_BITS) - 1;
 const HALF_EXPONENT: u32 = 0x7C00;
 const HALF_EXPONENT_BITS: u32 = 5;
+const HALF_MAX: u32 = 0x7BFF;
+const NEG_HALF_MAX: u32 = HALF_SIGN | HALF_MAX;
+const FLT_MAX: u32 = f32::MAX.to_bits();
+const NEG_FLT_MAX: u32 = f32::MIN.to_bits();
+const FLT_MIN_POSITIVE: u32 = f32::MIN_POSITIVE.to_bits();
+const NEG_FLT_MIN_POSITIVE: u32 = (-f32::MIN_POSITIVE).to_bits();
 const PACKED_HALF_SIGN: u32 = 0x8000_8000;
 const PACKED_HALF_ABS: u32 = 0x7FFF_7FFF;
 const PACKED_FLOAT_FIELD_MASKS: [u32; 5] = [
@@ -119,6 +125,18 @@ pub(crate) const fn is_signed_zero(bits: u32) -> bool {
 
 pub(crate) const fn is_float_special(bits: u32) -> bool {
     bits == EXPONENT || bits == (SIGN | EXPONENT)
+}
+
+pub(crate) const fn is_float_sentinel(bits: u32) -> bool {
+    matches!(
+        bits,
+        FLT_MAX | NEG_FLT_MAX | FLT_MIN_POSITIVE | NEG_FLT_MIN_POSITIVE
+    ) || (bits & EXPONENT == EXPONENT && bits != i32::MAX.cast_unsigned() && bits != u32::MAX)
+}
+
+pub(crate) const fn is_half_float_sentinel(half: u32) -> bool {
+    matches!(half, HALF_MAX | NEG_HALF_MAX)
+        || (half & HALF_EXPONENT == HALF_EXPONENT && half != 0x7FFF && half != 0xFFFF)
 }
 
 pub(crate) const fn is_shifted_float_special(bits: u32) -> bool {

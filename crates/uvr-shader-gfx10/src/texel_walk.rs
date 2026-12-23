@@ -165,6 +165,10 @@ impl<'m> ValueDefs<'m> {
     pub(crate) fn constant(&self, value: ValueId) -> Option<u32> {
         self.constants.get(value)
     }
+
+    pub(crate) fn value_count(&self) -> usize {
+        self.locations.len()
+    }
 }
 
 pub(crate) const fn scalar_of(ty: IrType) -> Option<ScalarType> {
@@ -174,7 +178,7 @@ pub(crate) const fn scalar_of(ty: IrType) -> Option<ScalarType> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum RegisterBits {
     All,
     Low,

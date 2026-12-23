@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-use rustc_hash::FxHashSet;
+use std::collections::VecDeque;
+
+use rustc_hash::FxHashMap;
 use uvr_shader_core::{BinaryOp, IrInst, IrOp, ValueId};
 
+use crate::texel_float_flow::FloatFlow;
 use crate::texel_numeric::{Evidence, NumericUse, assembles_half_float, is_float};
 use crate::texel_origin::classify_origin;
-use crate::texel_shared::{SharedAddress, SharedCell, SharedCells};
+use crate::texel_scalar_infer::ImageKey;
+use crate::texel_shared::{CellId, SharedCells};
 use crate::texel_walk::{
     Carrier, FlowPath, FlowQueue, RegisterBits, ValueDefs, converts_between_register_halves,
     half_move, is_packed_16bit_vector, moves_lane_value, scalar_of,
@@ -14,6 +18,7 @@ use crate::texel_walk::{
 pub(crate) enum TexelOrigin {
     Evidence(Evidence),
     LoadedTexel(ValueId),
+    CopiedImage(ImageKey),
 }
 
 struct WriteTrace<'d, 'm> {
@@ -125,41 +130,258 @@ impl WriteTrace<'_, '_> {
     }
 }
 
-#[derive(Default)]
-struct SharedTrace {
-    reached: FxHashSet<(SharedAddress, RegisterBits)>,
-    ordering: Option<NumericUse>,
-    copies_texel: bool,
+const fn is_integer_use(use_kind: Option<NumericUse>) -> bool {
+    matches!(
+        use_kind,
+        Some(NumericUse::Integer | NumericUse::Unsigned | NumericUse::Signed)
+    )
 }
 
-impl SharedTrace {
-    fn follow(
-        &mut self,
-        (address, cell): (SharedAddress, &SharedCell),
-        (bits, path): (RegisterBits, FlowPath),
-        queue: &mut FlowQueue,
-    ) -> Option<Evidence> {
-        if !self.reached.insert((address, bits)) {
-            return None;
+#[derive(Clone, Default, PartialEq, Eq)]
+struct CellSummary {
+    combined: Option<NumericUse>,
+    value_use: Option<NumericUse>,
+    ordering: Option<NumericUse>,
+    ordering_confirmed: bool,
+    copies_texel: bool,
+    copied_images: Vec<ImageKey>,
+}
+
+impl CellSummary {
+    fn refresh_ordering_confirmed(&mut self) {
+        if self.ordering.is_some()
+            && (is_integer_use(self.value_use) || is_integer_use(self.combined))
+        {
+            self.ordering_confirmed = true;
         }
-        for &value in &cell.values {
-            queue.push(Carrier { value, bits }, path.max(FlowPath::Joined));
-        }
-        if bits == RegisterBits::All && path != FlowPath::Overwritten {
-            self.ordering = NumericUse::join(self.ordering, cell.ordering);
-        }
-        cell.combined.map(NumericUse::conclusive)
     }
 
-    fn ordering_evidence(&self) -> Option<Evidence> {
-        self.ordering
-            .filter(|_| !self.copies_texel)
-            .map(NumericUse::suggestive)
+    fn keep_float_only(&mut self) {
+        self.combined = self.combined.filter(|&u| u == NumericUse::Float);
+        self.value_use = self.value_use.filter(|&u| u == NumericUse::Float);
+        self.ordering = None;
+        self.ordering_confirmed = false;
+    }
+
+    fn merge_from(&mut self, other: &Self, vetoed_plain: bool) {
+        self.combined = NumericUse::join(self.combined, other.combined);
+        self.value_use = NumericUse::join(self.value_use, other.value_use);
+        self.ordering = NumericUse::join(self.ordering, other.ordering);
+        self.ordering_confirmed |= other.ordering_confirmed;
+        self.copies_texel |= other.copies_texel;
+        for &img in &other.copied_images {
+            if !self.copied_images.contains(&img) {
+                self.copied_images.push(img);
+            }
+        }
+        if vetoed_plain {
+            self.keep_float_only();
+        } else {
+            self.refresh_ordering_confirmed();
+        }
+    }
+
+    fn merge_changed(&mut self, other: &Self, vetoed_plain: bool) -> bool {
+        let before = (
+            self.combined,
+            self.value_use,
+            self.ordering,
+            self.ordering_confirmed,
+            self.copies_texel,
+            self.copied_images.len(),
+        );
+        self.merge_from(other, vetoed_plain);
+        before
+            != (
+                self.combined,
+                self.value_use,
+                self.ordering,
+                self.ordering_confirmed,
+                self.copies_texel,
+                self.copied_images.len(),
+            )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CellKey {
+    cell: CellId,
+    bits: RegisterBits,
+}
+
+pub(crate) struct CellSummaryCache {
+    summaries: FxHashMap<CellKey, CellSummary>,
+}
+
+impl CellSummaryCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            summaries: FxHashMap::default(),
+        }
+    }
+
+    fn local_summary(
+        defs: &ValueDefs<'_>,
+        cells: &SharedCells,
+        float_flow: &FloatFlow,
+        key: CellKey,
+    ) -> (CellSummary, Vec<CellKey>, bool) {
+        let cell = cells.cell(key.cell);
+        if cell.has_float_atomic {
+            return (
+                CellSummary {
+                    combined: Some(NumericUse::Float),
+                    ..CellSummary::default()
+                },
+                Vec::new(),
+                false,
+            );
+        }
+        let vetoed = float_flow.is_cell_vetoed(key.cell);
+        if vetoed && cell.has_atomic_or_subdword() {
+            return (CellSummary::default(), Vec::new(), false);
+        }
+
+        let mut summary = CellSummary::default();
+        let mut reads = Vec::new();
+        let mut trace = WriteTrace {
+            defs,
+            queue: FlowQueue::default(),
+            predicate: None,
+            unpacks_halves: key.bits != RegisterBits::All,
+        };
+        for &value in &cell.values {
+            trace.queue.push(
+                Carrier {
+                    value,
+                    bits: key.bits,
+                },
+                FlowPath::Joined,
+            );
+        }
+        while let Some((to, path)) = trace.queue.pop() {
+            let Some(inst) = defs.inst(to.value) else {
+                continue;
+            };
+            if let Some(dep_cell) = cells.cell_of_inst(inst) {
+                if path != FlowPath::Overwritten {
+                    reads.push(CellKey {
+                        cell: dep_cell,
+                        bits: to.bits,
+                    });
+                }
+                continue;
+            }
+            if trace.follow(inst, to, path) {
+                continue;
+            }
+            if let IrOp::Extract { vector, .. } = inst.op
+                && let Some(IrOp::ImageLoad { texture, .. }) =
+                    defs.inst(vector).map(|source| &source.op)
+            {
+                if path != FlowPath::Overwritten {
+                    summary.copies_texel = true;
+                    let img = ImageKey::from(*texture);
+                    if !summary.copied_images.contains(&img) {
+                        summary.copied_images.push(img);
+                    }
+                }
+            } else if path != FlowPath::Overwritten
+                && let Some(evidence) = classify_origin(defs, float_flow, inst, to.bits)
+            {
+                summary.value_use = NumericUse::join(summary.value_use, Some(evidence.numeric));
+            }
+        }
+
+        reads.sort_unstable();
+        reads.dedup();
+        if vetoed {
+            summary.keep_float_only();
+        } else {
+            summary.combined = cell.combined;
+            if key.bits == RegisterBits::All {
+                summary.ordering = cell.ordering;
+                summary.ordering_confirmed =
+                    cell.ordering.is_some() && cell.has_integer_ordering_init(defs);
+            }
+            summary.refresh_ordering_confirmed();
+        }
+        (summary, reads, vetoed)
+    }
+
+    fn get(
+        &mut self,
+        defs: &ValueDefs<'_>,
+        cells: &SharedCells,
+        float_flow: &FloatFlow,
+        root: CellKey,
+    ) -> &CellSummary {
+        if self.summaries.contains_key(&root) {
+            return &self.summaries[&root];
+        }
+
+        let mut order: Vec<CellKey> = Vec::new();
+        let mut index_of: FxHashMap<CellKey, usize> = FxHashMap::default();
+        let mut local_summaries: Vec<CellSummary> = Vec::new();
+        let mut local_deps: Vec<Vec<CellKey>> = Vec::new();
+        let mut local_vetoed: Vec<bool> = Vec::new();
+        let mut stack = vec![root];
+
+        while let Some(key) = stack.pop() {
+            if self.summaries.contains_key(&key) || index_of.contains_key(&key) {
+                continue;
+            }
+            let idx = order.len();
+            order.push(key);
+            index_of.extend([(key, idx)]);
+            let (summary, reads, vetoed) = Self::local_summary(defs, cells, float_flow, key);
+            for &dep in &reads {
+                if !self.summaries.contains_key(&dep) && !index_of.contains_key(&dep) {
+                    stack.push(dep);
+                }
+            }
+            local_summaries.push(summary);
+            local_deps.push(reads);
+            local_vetoed.push(vetoed);
+        }
+
+        let count = order.len();
+        let mut rev_deps: Vec<Vec<usize>> = vec![Vec::new(); count];
+        for (idx, deps) in local_deps.iter().enumerate() {
+            for &dep in deps {
+                if let Some(&dep_idx) = index_of.get(&dep) {
+                    rev_deps[dep_idx].push(idx);
+                } else if let Some(cached) = self.summaries.get(&dep) {
+                    local_summaries[idx].merge_from(cached, local_vetoed[idx]);
+                }
+            }
+        }
+
+        let mut queue: VecDeque<usize> = (0..count).collect();
+        let mut in_queue = vec![true; count];
+        while let Some(dep_idx) = queue.pop_front() {
+            in_queue[dep_idx] = false;
+            let snapshot = local_summaries[dep_idx].clone();
+            for &dependent in &rev_deps[dep_idx] {
+                if local_summaries[dependent].merge_changed(&snapshot, local_vetoed[dependent])
+                    && !in_queue[dependent]
+                {
+                    in_queue[dependent] = true;
+                    queue.push_back(dependent);
+                }
+            }
+        }
+
+        for (key, summary) in order.into_iter().zip(local_summaries) {
+            self.summaries.extend([(key, summary)]);
+        }
+        &self.summaries[&root]
     }
 }
 
 pub(crate) fn visit_texel_origins(
-    (defs, cells): (&ValueDefs<'_>, &SharedCells),
+    (defs, cells, float_flow): (&ValueDefs<'_>, &SharedCells, &FloatFlow),
+    summaries: &mut CellSummaryCache,
     (texel, predicate): (ValueId, Option<ValueId>),
     visit: &mut impl FnMut(TexelOrigin, FlowPath),
 ) {
@@ -176,14 +398,45 @@ pub(crate) fn visit_texel_origins(
     trace
         .queue
         .push(Carrier { value: texel, bits }, FlowPath::Straight);
-    let mut shared = SharedTrace::default();
+    let mut pending_ordering = None;
+    let mut copies_texel = false;
     while let Some((to, path)) = trace.queue.pop() {
         let Some(inst) = defs.inst(to.value) else {
             continue;
         };
-        if let Some(read) = cells.read_by(inst) {
-            if let Some(evidence) = shared.follow(read, (to.bits, path), &mut trace.queue) {
-                visit(TexelOrigin::Evidence(evidence), path);
+        if let Some(cell_id) = cells.cell_of_inst(inst) {
+            let summary = summaries.get(
+                defs,
+                cells,
+                float_flow,
+                CellKey {
+                    cell: cell_id,
+                    bits: to.bits,
+                },
+            );
+            if path == FlowPath::Overwritten {
+                if summary.combined == Some(NumericUse::Float)
+                    || summary.value_use == Some(NumericUse::Float)
+                {
+                    visit(TexelOrigin::Evidence(NumericUse::Float.conclusive()), path);
+                }
+                continue;
+            }
+            if let Some(combined) = summary.combined {
+                visit(TexelOrigin::Evidence(combined.conclusive()), path);
+            }
+            if let Some(value_use) = summary.value_use {
+                visit(
+                    TexelOrigin::Evidence(value_use.suggestive()),
+                    path.max(FlowPath::Joined),
+                );
+            }
+            if to.bits == RegisterBits::All && summary.ordering_confirmed && !summary.copies_texel {
+                pending_ordering = NumericUse::join(pending_ordering, summary.ordering);
+            }
+            copies_texel |= summary.copies_texel;
+            for &source in &summary.copied_images {
+                visit(TexelOrigin::CopiedImage(source), path);
             }
             continue;
         }
@@ -196,13 +449,16 @@ pub(crate) fn visit_texel_origins(
                 Some(IrOp::ImageLoad { .. })
             )
         {
-            shared.copies_texel |= path != FlowPath::Overwritten;
+            copies_texel |= path != FlowPath::Overwritten;
             visit(TexelOrigin::LoadedTexel(vector), path);
-        } else if let Some(evidence) = classify_origin(defs, inst, to.bits) {
+        } else if let Some(evidence) = classify_origin(defs, float_flow, inst, to.bits) {
             visit(TexelOrigin::Evidence(evidence), path);
         }
     }
-    if let Some(evidence) = shared.ordering_evidence() {
-        visit(TexelOrigin::Evidence(evidence), FlowPath::Joined);
+    if !copies_texel && let Some(ordering) = pending_ordering {
+        visit(
+            TexelOrigin::Evidence(ordering.suggestive()),
+            FlowPath::Joined,
+        );
     }
 }

@@ -5,6 +5,7 @@ use uvr_shader_core::{
     ScalarType, SubgroupOp, SubgroupReduceOp, ValueId,
 };
 
+use crate::texel_float_flow::FloatFlow;
 use crate::texel_numeric::{
     Evidence, NumericUse, arithmetic_use, assembles_half_float, discards_exponent,
     discards_half_exponent, field_mask, integer_binary_evidence, is_bitwise, is_field_extract,
@@ -13,7 +14,6 @@ use crate::texel_numeric::{
     is_shifted_float_special, is_shifted_half_special, is_signed_zero, merges_float_field,
     ordered_use, shifts_float_field, unary_evidence,
 };
-use crate::texel_reads::{ValueUsers, result_feeds_float};
 use crate::texel_walk::{Carrier, RegisterBits, ValueDefs, is_packed_16bit_vector, scalar_of};
 
 const fn atomic_evidence(op: AtomicOp) -> Option<Evidence> {
@@ -226,7 +226,7 @@ fn classify_field_extract(
 
 fn classify_binary_use(
     defs: &ValueDefs<'_>,
-    users: &ValueUsers<'_>,
+    float_flow: &FloatFlow,
     inst: &IrInst,
     carrier: Carrier,
     scalar: ScalarType,
@@ -254,7 +254,7 @@ fn classify_binary_use(
     if tracks_float_bits
         && inst
             .result
-            .is_some_and(|result| result_feeds_float(defs, users, &[result], texel))
+            .is_some_and(|result| float_flow.feeds_float(result, texel))
     {
         return Some(NumericUse::Float.conclusive());
     }
@@ -326,7 +326,7 @@ fn classify_compare_use(
 
 pub(crate) fn classify_operand_use(
     defs: &ValueDefs<'_>,
-    users: &ValueUsers<'_>,
+    float_flow: &FloatFlow,
     inst: &IrInst,
     carrier: Carrier,
     texel: RegisterBits,
@@ -343,7 +343,7 @@ pub(crate) fn classify_operand_use(
             Some(NumericUse::Unsigned.conclusive())
         }
         IrOp::Unary { op, .. } => unary_evidence(op, scalar),
-        IrOp::Binary { .. } => classify_binary_use(defs, users, inst, carrier, scalar, texel),
+        IrOp::Binary { .. } => classify_binary_use(defs, float_flow, inst, carrier, scalar, texel),
         IrOp::Fma { .. } => ordered_use(scalar).map(NumericUse::conclusive),
         IrOp::Compare {
             predicate,

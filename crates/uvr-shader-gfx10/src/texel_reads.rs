@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use rustc_hash::FxHashSet;
 use uvr_shader_core::{
-    AtomicOp, BinaryOp, BuiltInKind, IrInst, IrOp, IrType, ScalarType, SubgroupOp,
-    SubgroupReduceOp, ValueId,
+    BinaryOp, IrInst, IrOp, IrType, ScalarType, SubgroupOp, SubgroupReduceOp, ValueId,
 };
 
-use crate::texel_numeric::{
-    Evidence, is_float, is_float_bit_add_sub, is_float_special, is_half_float_special,
-    is_shifted_float_special, is_shifted_half_special,
-};
+use crate::texel_float_flow::FloatFlow;
+use crate::texel_numeric::{Evidence, is_float};
 use crate::texel_operand_use::classify_operand_use;
 use crate::texel_walk::{
     Carrier, FlowPath, FlowQueue, RegisterBits, ValueDefs, converts_between_register_halves,
@@ -120,138 +116,10 @@ fn path_through(defs: &ValueDefs<'_>, inst: &IrInst, value: ValueId, path: FlowP
     path.max(step)
 }
 
-fn uses_value_as_float(
-    defs: &ValueDefs<'_>,
-    user: &IrInst,
-    val: ValueId,
-    val_scalar: ScalarType,
-    texel: RegisterBits,
-) -> bool {
-    match user.op {
-        IrOp::Unary { .. }
-        | IrOp::Binary { .. }
-        | IrOp::Fma { .. }
-        | IrOp::Compare { .. }
-        | IrOp::Subgroup {
-            op: SubgroupOp::Reduce(_),
-            ..
-        } if is_float(val_scalar) => true,
-        IrOp::Convert { value } if value == val && is_float(val_scalar) => true,
-        IrOp::ImageSample { coords, .. }
-        | IrOp::ImageGather { coords, .. }
-        | IrOp::ImageQueryLod { coords, .. }
-            if coords == val =>
-        {
-            true
-        }
-        IrOp::StoreBuiltIn {
-            kind: BuiltInKind::FragDepth | BuiltInKind::Position,
-            value,
-            ..
-        }
-        | IrOp::StoreMeshPosition { value, .. }
-        | IrOp::BufferAtomic {
-            op: AtomicOp::FMin | AtomicOp::FMax,
-            value,
-            ..
-        }
-        | IrOp::SharedAtomic {
-            op: AtomicOp::FMin | AtomicOp::FMax,
-            value,
-            ..
-        }
-        | IrOp::GlobalAtomic {
-            op: AtomicOp::FMin | AtomicOp::FMax,
-            value,
-            ..
-        }
-        | IrOp::ImageAtomic {
-            op: AtomicOp::FMin | AtomicOp::FMax,
-            value,
-            ..
-        } if value == val => true,
-        IrOp::Binary {
-            op: op @ (BinaryOp::Add | BinaryOp::Sub),
-            lhs,
-            rhs,
-        } if !is_float(val_scalar) && is_float_bit_add_sub(defs, op, lhs, rhs) => true,
-        IrOp::Compare { lhs, rhs, .. } if !is_float(val_scalar) => {
-            let other = if val == lhs { rhs } else { lhs };
-            defs.constant(other).is_some_and(|bits| {
-                is_float_special(bits)
-                    || is_shifted_float_special(bits)
-                    || (texel == RegisterBits::Low
-                        && (is_half_float_special(bits) || is_shifted_half_special(bits)))
-            })
-        }
-        _ => false,
-    }
-}
-
-fn forwards_float_bits(
-    defs: &ValueDefs<'_>,
-    user: &IrInst,
-    next: ValueId,
-    val: ValueId,
-    val_scalar: ScalarType,
-) -> bool {
-    match &user.op {
-        IrOp::Bitcast { .. } | IrOp::Construct { .. } | IrOp::Extract { .. } => true,
-        IrOp::Select { cond, if_true, .. } => {
-            *cond != val && (*if_true == val || !defs.masked_writes.contains(next))
-        }
-        IrOp::Subgroup { op, args } => {
-            (moves_lane_value(*op)
-                || matches!(
-                    op,
-                    SubgroupOp::Reduce(SubgroupReduceOp::Min | SubgroupReduceOp::Max)
-                ))
-                && args.first() == Some(&val)
-        }
-        IrOp::Binary { op, .. } if !is_float(val_scalar) => matches!(
-            op,
-            BinaryOp::Add
-                | BinaryOp::Sub
-                | BinaryOp::Min
-                | BinaryOp::Max
-                | BinaryOp::ShrArith
-                | BinaryOp::ShrLogical
-                | BinaryOp::Shl
-        ),
-        _ => false,
-    }
-}
-
-pub(crate) fn result_feeds_float(
-    defs: &ValueDefs<'_>,
-    users: &ValueUsers<'_>,
-    starts: &[ValueId],
-    texel: RegisterBits,
-) -> bool {
-    let mut stack = starts.to_vec();
-    let mut visited: FxHashSet<ValueId> = starts.iter().copied().collect();
-    while let Some(val) = stack.pop() {
-        let Some(val_scalar) = defs.scalar(val) else {
-            continue;
-        };
-        for &user in users.of_value(val) {
-            if uses_value_as_float(defs, user, val, val_scalar, texel) {
-                return true;
-            }
-            if let Some(next) = user.result
-                && forwards_float_bits(defs, user, next, val, val_scalar)
-                && visited.insert(next)
-            {
-                stack.push(next);
-            }
-        }
-    }
-    false
-}
-
 pub(crate) fn visit_texel_uses(
     defs: &ValueDefs<'_>,
     users: &ValueUsers<'_>,
+    float_flow: &FloatFlow,
     (texel, loads): (IrType, &[ValueId]),
     visit: &mut impl FnMut(Evidence, FlowPath),
 ) {
@@ -262,7 +130,7 @@ pub(crate) fn visit_texel_uses(
     }
     while let Some((from, path)) = queue.pop() {
         for &inst in users.of_value(from.value) {
-            if let Some(evidence) = classify_operand_use(defs, users, inst, from, bits) {
+            if let Some(evidence) = classify_operand_use(defs, float_flow, inst, from, bits) {
                 visit(evidence, path);
             }
             if let Some(value) = inst.result

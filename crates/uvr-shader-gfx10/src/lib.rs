@@ -103,6 +103,7 @@ mod ssa_fold;
 mod ssa_graph;
 mod ssa_phi;
 mod ssa_rewrite;
+mod texel_float_flow;
 mod texel_numeric;
 mod texel_operand_use;
 mod texel_origin;
@@ -253,6 +254,8 @@ mod tests_table_dispatch;
 mod tests_texel_reads;
 #[cfg(test)]
 mod tests_texel_shared;
+#[cfg(test)]
+mod tests_texel_shared_veto;
 #[cfg(test)]
 mod tests_texel_writes;
 #[cfg(test)]
