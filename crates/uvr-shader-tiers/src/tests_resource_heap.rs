@@ -21,7 +21,9 @@ use crate::register;
 use crate::resolver::Tier1PipelineResolver;
 use crate::stage_codec::{decode_compiled_stage, encode_compiled_stage};
 use crate::stage_slots::{
-    layout_uses_resource_heap, layout_uses_resource_heap_stride_table, layout_uses_sampler_heap,
+    layout_uses_resource_heap, layout_uses_resource_heap_sampled_images,
+    layout_uses_resource_heap_storage_images, layout_uses_resource_heap_stride_table,
+    layout_uses_sampler_heap,
 };
 use crate::tests_fixtures::{
     SampleGraphicsInput, build_tools, make_graphics_desc, tier2_test_config,
@@ -249,6 +251,8 @@ fn resource_heap_layout_desc_matches_vulkan_sets_counts_and_stage_masks() {
     }));
     assert!(!layout_uses_sampler_heap(&layout_desc));
     assert!(layout_uses_resource_heap(&layout_desc));
+    assert!(layout_uses_resource_heap_sampled_images(&layout_desc));
+    assert!(layout_uses_resource_heap_storage_images(&layout_desc));
     assert!(layout_uses_resource_heap_stride_table(&layout_desc));
 }
 
@@ -299,6 +303,8 @@ fn pipeline_resolver_reports_resource_heap_flags_without_false_sampler_heap_flag
     );
     assert!(!resolver.pipeline_uses_sampler_heap(pipeline.handle));
     assert!(resolver.pipeline_uses_resource_heap(pipeline.handle));
+    assert!(resolver.pipeline_uses_resource_heap_sampled_images(pipeline.handle));
+    assert!(resolver.pipeline_uses_resource_heap_storage_images(pipeline.handle));
     assert!(resolver.pipeline_uses_resource_heap_stride_table(pipeline.handle));
 }
 
@@ -319,6 +325,8 @@ fn pipeline_uses_resource_heap_persists_across_tier2_swap() {
     };
     assert_eq!(first.tier, PipelineTier::Tier1FastLinked);
     assert!(resolver.pipeline_uses_resource_heap(first.handle));
+    assert!(!resolver.pipeline_uses_resource_heap_sampled_images(first.handle));
+    assert!(!resolver.pipeline_uses_resource_heap_storage_images(first.handle));
     assert!(resolver.pipeline_uses_resource_heap_stride_table(first.handle));
     assert!(!resolver.pipeline_uses_sampler_heap(first.handle));
 
@@ -333,6 +341,8 @@ fn pipeline_uses_resource_heap_persists_across_tier2_swap() {
     };
     assert_eq!(promoted.tier, PipelineTier::Tier2Optimized);
     assert!(resolver.pipeline_uses_resource_heap(promoted.handle));
+    assert!(!resolver.pipeline_uses_resource_heap_sampled_images(promoted.handle));
+    assert!(!resolver.pipeline_uses_resource_heap_storage_images(promoted.handle));
     assert!(resolver.pipeline_uses_resource_heap_stride_table(promoted.handle));
     assert!(!resolver.pipeline_uses_sampler_heap(promoted.handle));
 }

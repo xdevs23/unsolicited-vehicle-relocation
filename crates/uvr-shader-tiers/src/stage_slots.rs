@@ -47,6 +47,26 @@ pub(crate) fn layout_uses_resource_heap(layout: &PipelineLayoutDesc) -> bool {
     })
 }
 
+pub(crate) fn layout_uses_resource_heap_sampled_images(layout: &PipelineLayoutDesc) -> bool {
+    layout.bindings.iter().any(|b| {
+        b.set == RESOURCE_HEAP_SAMPLED_IMAGE_SET
+            && matches!(
+                b.shape,
+                DescriptorBindingShape::VariableUpdateAfterBind { .. }
+            )
+    })
+}
+
+pub(crate) fn layout_uses_resource_heap_storage_images(layout: &PipelineLayoutDesc) -> bool {
+    layout.bindings.iter().any(|b| {
+        b.set == RESOURCE_HEAP_STORAGE_IMAGE_SET
+            && matches!(
+                b.shape,
+                DescriptorBindingShape::VariableUpdateAfterBind { .. }
+            )
+    })
+}
+
 pub(crate) fn layout_uses_resource_heap_stride_table(layout: &PipelineLayoutDesc) -> bool {
     layout.bindings.iter().any(|b| {
         b.set == GLOBAL_VA_TABLE_DESCRIPTOR_SET
@@ -191,6 +211,12 @@ pub(crate) fn build_pipeline_metadata(
     }
     if layout_uses_resource_heap(layout_desc) {
         layout_flags.insert(PipelineLayoutFlags::RESOURCE_HEAP);
+    }
+    if layout_uses_resource_heap_sampled_images(layout_desc) {
+        layout_flags.insert(PipelineLayoutFlags::RESOURCE_HEAP_SAMPLED_IMAGES);
+    }
+    if layout_uses_resource_heap_storage_images(layout_desc) {
+        layout_flags.insert(PipelineLayoutFlags::RESOURCE_HEAP_STORAGE_IMAGES);
     }
     if layout_uses_resource_heap_stride_table(layout_desc) {
         layout_flags.insert(PipelineLayoutFlags::RESOURCE_HEAP_STRIDE_TABLE);

@@ -441,6 +441,22 @@ impl PipelineResolver for Tier1PipelineResolver {
         .unwrap_or(false)
     }
 
+    fn pipeline_uses_resource_heap_sampled_images(&self, handle: PipelineHandle) -> bool {
+        self.pipeline_meta(handle, |meta| {
+            meta.layout_flags
+                .contains(PipelineLayoutFlags::RESOURCE_HEAP_SAMPLED_IMAGES)
+        })
+        .unwrap_or(false)
+    }
+
+    fn pipeline_uses_resource_heap_storage_images(&self, handle: PipelineHandle) -> bool {
+        self.pipeline_meta(handle, |meta| {
+            meta.layout_flags
+                .contains(PipelineLayoutFlags::RESOURCE_HEAP_STORAGE_IMAGES)
+        })
+        .unwrap_or(false)
+    }
+
     fn pipeline_uses_resource_heap_stride_table(&self, handle: PipelineHandle) -> bool {
         self.pipeline_meta(handle, |meta| {
             meta.layout_flags

@@ -145,6 +145,8 @@ bitflags! {
         const BUFFER_STRIDE_TABLE = 1 << 2;
         const RESOURCE_HEAP = 1 << 3;
         const RESOURCE_HEAP_STRIDE_TABLE = 1 << 4;
+        const RESOURCE_HEAP_SAMPLED_IMAGES = 1 << 5;
+        const RESOURCE_HEAP_STORAGE_IMAGES = 1 << 6;
     }
 }
 

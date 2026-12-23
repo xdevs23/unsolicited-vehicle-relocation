@@ -12,6 +12,7 @@ pub mod error;
 mod error_kinds;
 pub mod global_va_table;
 pub mod gpl;
+mod gpl_handles;
 mod heap;
 pub mod hud;
 pub mod image;
