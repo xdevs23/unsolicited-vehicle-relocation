@@ -396,9 +396,7 @@ pub fn lift_sop1(
         SOP1_OP_FLBIT_I32_I64 => lift_sop1_flbit_i32_i64(ctx, block, sdst, src0),
         SOP1_OP_BITREPLICATE_B64_B32 => lift_sop1_bitreplicate_b64_b32(ctx, block, sdst, src0),
         SOP1_OP_GETPC_B64 | SOP1_OP_SWAPPC_B64 => {
-            let next_pc = u64::try_from(pc.saturating_add(4)).unwrap_or(0);
-            let val = ctx.ssa.emit_const(ScalarType::U64, next_pc);
-            ctx.write_sdst_pair64(block, sdst, val);
+            ctx.write_next_instruction_address(block, op, sdst, pc)?;
         }
         _ => {
             return Err(ShaderError::UnsupportedInstruction {

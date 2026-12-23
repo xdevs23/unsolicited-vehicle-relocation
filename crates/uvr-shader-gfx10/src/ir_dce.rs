@@ -80,6 +80,7 @@ pub(crate) const fn is_side_effecting(op: &IrOp) -> bool {
         | IrOp::ImageQueryLod { .. }
         | IrOp::ImageLoad { .. }
         | IrOp::SharedLoad { .. }
+        | IrOp::LoadCodeData { .. }
         | IrOp::LoadRootConstant { .. }
         | IrOp::LoadInput { .. }
         | IrOp::LoadBuiltIn(_)

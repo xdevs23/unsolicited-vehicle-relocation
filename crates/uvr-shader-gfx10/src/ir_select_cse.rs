@@ -50,6 +50,7 @@ pub(crate) enum CseOp {
         if_false: ValueId,
     },
     Convert(ValueId),
+    LoadCodeData(ValueId),
     Bitcast(ValueId),
     Construct(Vec<ValueId>),
     Extract {
@@ -184,6 +185,7 @@ pub(crate) fn cse_key(ty: IrType, op: &IrOp) -> Option<(IrType, CseOp)> {
             if_false: *if_false,
         },
         IrOp::Convert { value } => CseOp::Convert(*value),
+        IrOp::LoadCodeData { byte_offset } => CseOp::LoadCodeData(*byte_offset),
         IrOp::Bitcast { value } => CseOp::Bitcast(*value),
         IrOp::Construct { elements } => CseOp::Construct(elements.clone()),
         IrOp::Extract { vector, index } => CseOp::Extract {

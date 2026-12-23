@@ -110,6 +110,10 @@ pub enum IrVerifyError {
         inst_index: usize,
         stage: ShaderStage,
     },
+    MissingCodeData {
+        block: BlockId,
+        inst_index: usize,
+    },
 }
 
 fn fmt_block_inst(f: &mut fmt::Formatter<'_>, msg: &str, b: BlockId, idx: usize) -> fmt::Result {
@@ -136,6 +140,14 @@ fn fmt_type_mismatch(
     write!(
         f,
         "type mismatch at inst {idx} in block {}: expected {exp:?}, got {act:?}",
+        b.0
+    )
+}
+
+fn fmt_vector_lanes(f: &mut fmt::Formatter<'_>, b: BlockId, idx: usize, lanes: u8) -> fmt::Result {
+    write!(
+        f,
+        "invalid vector lanes {lanes} at inst {idx} in block {}",
         b.0
     )
 }
@@ -230,11 +242,7 @@ impl fmt::Display for IrVerifyError {
                 block,
                 inst_index,
                 lanes,
-            } => write!(
-                f,
-                "invalid vector lanes {lanes} at inst {inst_index} in block {}",
-                block.0
-            ),
+            } => fmt_vector_lanes(f, block, inst_index, lanes),
             Self::InvalidExtractIndex {
                 block,
                 inst_index,
@@ -255,6 +263,10 @@ impl fmt::Display for IrVerifyError {
                 inst_index: i,
                 stage: s,
             } => write!(f, "illegal {s} op at inst {i} in block {}", b.0),
+            Self::MissingCodeData {
+                block: b,
+                inst_index: i,
+            } => fmt_block_inst(f, "code data load without embedded code data", b, i),
         }
     }
 }

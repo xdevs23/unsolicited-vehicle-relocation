@@ -38,6 +38,7 @@ fn compressed_u16_fragment_outputs_emit_typed_float_uint_and_sint_unpacks() {
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
         fragment_control: FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -110,6 +111,7 @@ fn draw_parameters_and_sample_rate_shading_respect_target_feature_flags() {
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
         fragment_control: FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -157,6 +159,7 @@ fn draw_parameters_and_sample_rate_shading_respect_target_feature_flags() {
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
         fragment_control: FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

@@ -269,6 +269,7 @@ fn module_for_stage(stage: ShaderStage, blocks: Vec<IrBlock>) -> IrModule {
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks,
     }
 }

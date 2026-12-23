@@ -169,7 +169,7 @@ fn eval_glsl(op: u32, args: &[&[u32]]) -> Vec<u32> {
 }
 
 impl<'m> Machine<'m> {
-    fn new(module: &'m Module, memory: BufferMemory) -> Self {
+    fn new(module: &'m Module, mut memory: BufferMemory) -> Self {
         let slots = binding_slots(module);
         let mut globals = HashMap::new();
         for inst in &module.types_global_values {
@@ -177,9 +177,20 @@ impl<'m> Machine<'m> {
                 Op::Constant => Value::scalar(literal_operand(inst, 0)),
                 Op::ConstantTrue => Value::scalar(1),
                 Op::ConstantFalse => Value::scalar(0),
-                Op::Variable => match slots.get(&result_id(inst)) {
-                    Some(&slot) => Value::Buffer(slot),
-                    None => continue,
+                Op::ConstantComposite => Value::Bits(
+                    (0..inst.operands.len())
+                        .filter_map(|lane| globals.get(&id_operand(inst, lane)))
+                        .flat_map(|lane: &Value| lane.lanes().to_vec())
+                        .collect(),
+                ),
+                Op::Variable => match (slots.get(&result_id(inst)), inst.operands.get(1)) {
+                    (Some(&slot), _) => Value::Buffer(slot),
+                    (None, Some(Operand::IdRef(initializer))) => {
+                        let slot = (u32::MAX, result_id(inst));
+                        memory.extend([(slot, globals[initializer].lanes().to_vec())]);
+                        Value::Buffer(slot)
+                    }
+                    (None, _) => continue,
                 },
                 _ => continue,
             };

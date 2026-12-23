@@ -38,6 +38,7 @@ fn make_module(
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks,
     }
 }
@@ -146,6 +147,7 @@ fn build_split_loop_header_module() -> IrModule {
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![
             IrBlock {
                 id: BlockId(2),
@@ -250,17 +252,12 @@ fn widened_f16_rcp_uses_one_f32_and_f32_to_f16_quantizes() {
     let f16_t = IrType::Scalar(ScalarType::F16);
     let f32_t = IrType::Scalar(ScalarType::F32);
     let u32_t = IrType::Scalar(ScalarType::U32);
-    let module = IrModule {
-        stage: ShaderStage::Compute,
-        hw_stage: ShaderStage::Compute,
-        wave_size: WaveSize::Wave32,
-        workgroup_size: [32, 1, 1],
-        entry_block: BlockId(0),
-        bindings: vec![ssbo_binding(0)],
-        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
-        mesh: None,
-        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
-        blocks: vec![IrBlock {
+    let module = make_module(
+        ShaderStage::Compute,
+        WaveSize::Wave32,
+        [32, 1, 1],
+        vec![ssbo_binding(0)],
+        vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
                 val(0, u32_t, IrOp::Const { bits: 0 }),
@@ -291,7 +288,7 @@ fn widened_f16_rcp_uses_one_f32_and_f32_to_f16_quantizes() {
                 void_op(IrOp::Return),
             ],
         }],
-    };
+    );
     let mut target = target_wave32_max();
     target.features.remove(LoweringFeatureFlags::FLOAT16);
 
@@ -332,17 +329,12 @@ fn widened_u16_to_i16_bitcast_sign_extends_and_i16_to_u16_masks() {
     let u16_t = IrType::Scalar(ScalarType::U16);
     let i16_t = IrType::Scalar(ScalarType::I16);
     let u32_t = IrType::Scalar(ScalarType::U32);
-    let module = IrModule {
-        stage: ShaderStage::Compute,
-        hw_stage: ShaderStage::Compute,
-        wave_size: WaveSize::Wave32,
-        workgroup_size: [32, 1, 1],
-        entry_block: BlockId(0),
-        bindings: vec![ssbo_binding(0)],
-        root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
-        mesh: None,
-        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
-        blocks: vec![IrBlock {
+    let module = make_module(
+        ShaderStage::Compute,
+        WaveSize::Wave32,
+        [32, 1, 1],
+        vec![ssbo_binding(0)],
+        vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
                 val(0, u32_t, IrOp::Const { bits: 0 }),
@@ -359,7 +351,7 @@ fn widened_u16_to_i16_bitcast_sign_extends_and_i16_to_u16_masks() {
                 void_op(IrOp::Return),
             ],
         }],
-    };
+    );
     let mut target = target_wave32_max();
     target.features.remove(LoweringFeatureFlags::INT16);
 

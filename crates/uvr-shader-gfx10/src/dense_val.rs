@@ -21,6 +21,10 @@ impl<T: Copy> DenseValMap<T> {
         }
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
     pub(crate) fn get(&self, id: ValueId) -> Option<T> {
         val_idx(id).and_then(|idx| self.slots.get(idx).copied().flatten())
     }

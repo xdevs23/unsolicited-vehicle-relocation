@@ -25,6 +25,7 @@ fn wave64_fragment_module(instructions: Vec<IrInst>) -> IrModule {
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,
@@ -366,54 +367,46 @@ fn emulates_intra_half_shuffle_locally_per_half_in_wave64_on_wave32_compute() {
     let module = IrModule {
         stage: ShaderStage::Compute,
         hw_stage: ShaderStage::Compute,
-        wave_size: WaveSize::Wave64,
         workgroup_size: [64, 1, 1],
-        entry_block: BlockId(0),
         bindings: vec![fixed_binding(0, 0, ResourceKind::StorageBuffer)],
-        root_argument_layout: RootArgumentLayout::default(),
-        mesh: None,
-        fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
-        blocks: vec![IrBlock {
-            id: BlockId(0),
-            instructions: vec![
-                val(0, U32_T, empty_lane),
-                val(1, U32_T, IrOp::Const { bits: 16 }),
-                val(
-                    2,
-                    U32_T,
-                    IrOp::Binary {
-                        op: BinaryOp::BitXor,
-                        lhs: ValueId(0),
-                        rhs: ValueId(1),
-                    },
-                ),
-                val(
-                    3,
-                    U32_T,
-                    IrOp::Subgroup {
-                        op: SubgroupOp::IntraHalfShuffle,
-                        args: vec![ValueId(0), ValueId(2)],
-                    },
-                ),
-                val(4, U32_T, IrOp::Const { bits: 2 }),
-                val(
-                    5,
-                    U32_T,
-                    IrOp::Binary {
-                        op: BinaryOp::Shl,
-                        lhs: ValueId(0),
-                        rhs: ValueId(4),
-                    },
-                ),
-                void_op(IrOp::BufferStore {
-                    buffer: ResourceRef::Binding(0),
-                    byte_offset: ValueId(5),
-                    value: ValueId(3),
-                    predicate: None,
-                }),
-                void_op(IrOp::Return),
-            ],
-        }],
+        ..wave64_fragment_module(vec![
+            val(0, U32_T, empty_lane),
+            val(1, U32_T, IrOp::Const { bits: 16 }),
+            val(
+                2,
+                U32_T,
+                IrOp::Binary {
+                    op: BinaryOp::BitXor,
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                },
+            ),
+            val(
+                3,
+                U32_T,
+                IrOp::Subgroup {
+                    op: SubgroupOp::IntraHalfShuffle,
+                    args: vec![ValueId(0), ValueId(2)],
+                },
+            ),
+            val(4, U32_T, IrOp::Const { bits: 2 }),
+            val(
+                5,
+                U32_T,
+                IrOp::Binary {
+                    op: BinaryOp::Shl,
+                    lhs: ValueId(0),
+                    rhs: ValueId(4),
+                },
+            ),
+            void_op(IrOp::BufferStore {
+                buffer: ResourceRef::Binding(0),
+                byte_offset: ValueId(5),
+                value: ValueId(3),
+                predicate: None,
+            }),
+            void_op(IrOp::Return),
+        ])
     };
     let bin = match emit_via_registry(&module, &target_wave32_max()) {
         Ok(b) => b,

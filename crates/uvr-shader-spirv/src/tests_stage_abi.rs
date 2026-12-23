@@ -91,6 +91,7 @@ fn vertex_id_and_instance_id_subtract_base_vertex_and_base_instance_with_draw_pa
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
         fragment_control: FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -156,6 +157,7 @@ fn fragment_builtins_depth_modes_early_tests_and_sample_interpolants_validate_vu
             early_fragment_tests: false,
             conservative_z: PsConservativeZ::DepthGreater,
         },
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -253,6 +255,7 @@ fn fragment_early_tests_execution_mode_validates_vulkan13() {
             early_fragment_tests: true,
             conservative_z: PsConservativeZ::Any,
         },
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -295,6 +298,7 @@ fn typed_fragment_outputs_bitcast_raw_export_bits_to_uvec4_and_ivec4() {
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
         fragment_control: FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

@@ -42,6 +42,7 @@ pub(crate) fn heap_module(instructions: Vec<IrInst>) -> IrModule {
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,

@@ -9,6 +9,7 @@ pub mod error;
 pub mod ir;
 mod ir_buffer;
 pub mod ir_cfg;
+mod ir_code_data;
 mod ir_const_bits;
 mod ir_const_eval;
 mod ir_const_float;
@@ -44,6 +45,8 @@ pub mod user_data;
 #[cfg(test)]
 mod tests_image_load_lod;
 #[cfg(test)]
+mod tests_ir_code_data;
+#[cfg(test)]
 mod tests_ir_equiv;
 #[cfg(test)]
 mod tests_ir_interp;
@@ -66,9 +69,12 @@ mod tests_ir_verify_hardening;
 #[cfg(test)]
 mod tests_profile;
 
-pub use error::{ContainerErrorKind, DecodeErrorKind, EmissionErrorKind, IrErrorKind, ShaderError};
+pub use error::{
+    CodeDataErrorKind, ContainerErrorKind, DecodeErrorKind, EmissionErrorKind, IrErrorKind,
+    ShaderError,
+};
 pub use ir::{
-    AtomicOp, BinaryOp, BlockId, BufferFormatAccess, BuiltInKind, ComparePredicate,
+    AtomicOp, BinaryOp, BlockId, BufferFormatAccess, BuiltInKind, CodeDataTable, ComparePredicate,
     FormatRegisterWidth, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IndexUniformity,
     IrBlock, IrInst, IrModule, IrOp, IrType, MemoryScope, ResourceRef, SamplerRef, ScalarType,
     SubgroupOp, SubgroupReduceOp, UnaryOp, ValueId,
@@ -272,6 +278,7 @@ mod tests {
             root_argument_layout: crate::RootArgumentLayout::default(),
             mesh: None,
             fragment_control: crate::FragmentExecutionControl::default(),
+            code_data: None,
             blocks: vec![IrBlock {
                 id: entry,
                 instructions: vec![

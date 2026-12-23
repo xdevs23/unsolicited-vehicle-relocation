@@ -60,6 +60,7 @@ fn compute_module(wave_size: WaveSize, threads: u32, instructions: Vec<IrInst>) 
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,

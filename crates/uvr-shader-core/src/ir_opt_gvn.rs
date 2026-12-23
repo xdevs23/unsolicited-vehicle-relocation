@@ -92,6 +92,10 @@ enum GvnExpr {
         parameter: u32,
         dword: u32,
     },
+    LoadCodeData {
+        ty: IrType,
+        byte_offset: ValueId,
+    },
     LoadInput {
         ty: IrType,
         location: u32,
@@ -168,6 +172,10 @@ fn expr_for_pure_resource(ty: IrType, op: &IrOp) -> Option<GvnExpr> {
             ty,
             parameter: *parameter,
             dword: *dword,
+        }),
+        IrOp::LoadCodeData { byte_offset } => Some(GvnExpr::LoadCodeData {
+            ty,
+            byte_offset: *byte_offset,
         }),
         IrOp::LoadInput {
             location,

@@ -79,6 +79,7 @@ fn sampler_heap_module(uniformity: IndexUniformity) -> IrModule {
         ]),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

@@ -379,6 +379,14 @@ impl LaneEval {
             return outcome;
         }
         match inst.op {
+            IrOp::LoadCodeData { byte_offset } => {
+                let Some(table) = &module.code_data else {
+                    panic!("LoadCodeData requires embedded code data");
+                };
+                let byte = self.aligned_shared_offset(byte_offset, "LoadCodeData");
+                self.record_scalar(inst, u64::from(table.load(byte)));
+                StepOutcome::Continued
+            }
             IrOp::LoopMerge { .. } => StepOutcome::Continued,
             IrOp::Branch { target } => {
                 self.jump_to(target);

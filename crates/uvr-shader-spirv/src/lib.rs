@@ -20,6 +20,7 @@ mod emit_buffer_stride_table;
 mod emit_cast;
 mod emit_cast_pack;
 mod emit_cfg;
+mod emit_code_data;
 mod emit_composite;
 mod emit_fn_builder;
 mod emit_global;
@@ -85,6 +86,8 @@ mod tests_buffer_format_hoist;
 mod tests_buffer_format_reference;
 #[cfg(test)]
 mod tests_buffer_stride;
+#[cfg(test)]
+mod tests_code_data;
 #[cfg(test)]
 mod tests_compute_audit;
 #[cfg(test)]

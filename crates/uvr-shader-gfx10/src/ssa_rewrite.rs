@@ -309,6 +309,7 @@ pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
         | IrOp::Extract { vector: value, .. }
         | IrOp::BranchConditional { cond: value, .. }
         | IrOp::GlobalLoad { addr: value }
+        | IrOp::LoadCodeData { byte_offset: value }
         | IrOp::SharedLoad { byte_offset: value } => map(value),
         IrOp::Demote { predicate } => map_opt_val(predicate, map),
         IrOp::Binary { lhs, rhs, .. }

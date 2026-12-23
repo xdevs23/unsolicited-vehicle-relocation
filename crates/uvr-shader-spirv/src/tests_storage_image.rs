@@ -53,6 +53,7 @@ fn build_storage_load_store_and_atomic_module() -> IrModule {
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -180,6 +181,7 @@ pub(crate) fn storage_compute_module(
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,

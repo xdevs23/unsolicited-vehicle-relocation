@@ -313,6 +313,7 @@ impl IrOp {
             | Self::Extract { vector: value, .. }
             | Self::BranchConditional { cond: value, .. }
             | Self::GlobalLoad { addr: value }
+            | Self::LoadCodeData { byte_offset: value }
             | Self::SharedLoad { byte_offset: value } => visit(*value),
             Self::Demote { predicate } => visit_opt(*predicate, visit),
             Self::Binary { lhs, rhs, .. }

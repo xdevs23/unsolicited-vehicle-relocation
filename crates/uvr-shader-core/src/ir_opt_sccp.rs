@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::ir::{BinaryOp, BlockId, IrBlock, IrInst, IrModule, IrOp, ScalarType, ValueId};
+use crate::ir::{
+    BinaryOp, BlockId, CodeDataTable, IrBlock, IrInst, IrModule, IrOp, IrType, ScalarType, ValueId,
+};
 use crate::ir_cfg::{is_dce_root, is_int_scalar, type_scalar};
 use crate::ir_const_eval::{ConstValue, eval_binary, eval_const_op, eval_select, scalar_mask};
 use crate::ir_opt_cfg::{can_fold_cond_branch, fold_cond_branch_in_block, normalize_cfg};
@@ -42,6 +44,7 @@ const fn is_const_foldable_op(op: &IrOp) -> bool {
 }
 
 struct SccpState<'a> {
+    code_data: Option<&'a CodeDataTable>,
     by_id: BTreeMap<BlockId, &'a IrBlock>,
     users: BTreeMap<ValueId, Vec<(BlockId, usize)>>,
     values: BTreeMap<ValueId, Lattice>,
@@ -68,6 +71,7 @@ impl<'a> SccpState<'a> {
             cfg_worklist.push_back((None, module.entry_block));
         }
         Self {
+            code_data: module.code_data.as_ref(),
             by_id,
             users,
             values: BTreeMap::new(),
@@ -148,6 +152,19 @@ impl<'a> SccpState<'a> {
         }
     }
 
+    fn eval_code_data_load(&self, result_type: IrType, byte_offset: ValueId) -> Lattice {
+        match self.lattice(byte_offset) {
+            Lattice::Constant(offset) => self
+                .code_data
+                .zip(offset.as_u64().and_then(|bits| u32::try_from(bits).ok()))
+                .and_then(|(table, byte)| {
+                    ConstValue::from_const_op(result_type, u64::from(table.load(byte)))
+                })
+                .map_or(Lattice::Bottom, Lattice::Constant),
+            unresolved => unresolved,
+        }
+    }
+
     fn eval_inst_lattice(&self, block_id: BlockId, inst: &IrInst) -> Lattice {
         match &inst.op {
             IrOp::Phi { incoming } => self.eval_phi(block_id, incoming),
@@ -157,6 +174,9 @@ impl<'a> SccpState<'a> {
                 if_true,
                 if_false,
             } => self.eval_select_lattice(*cond, *if_true, *if_false),
+            IrOp::LoadCodeData { byte_offset } => {
+                self.eval_code_data_load(inst.result_type, *byte_offset)
+            }
             op if is_const_foldable_op(op) => {
                 let mut saw_bottom = false;
                 let mut saw_top = false;

@@ -116,10 +116,10 @@ fn lifts_inst_prefetch_and_pc_manipulation_ops() {
     let entry_ops = &module.blocks[0].instructions;
     let target_ops = &module.blocks[1].instructions;
     assert!(entry_ops.iter().any(|i| {
-        i.result_type == IrType::Scalar(ScalarType::U64) && matches!(i.op, IrOp::Const { bits: 8 })
+        i.result_type == IrType::Scalar(ScalarType::U32) && matches!(i.op, IrOp::Const { bits: 8 })
     }));
     assert!(entry_ops.iter().any(|i| {
-        i.result_type == IrType::Scalar(ScalarType::U64) && matches!(i.op, IrOp::Const { bits: 12 })
+        i.result_type == IrType::Scalar(ScalarType::U32) && matches!(i.op, IrOp::Const { bits: 12 })
     }));
     assert!(!module.blocks.iter().any(|block| {
         block

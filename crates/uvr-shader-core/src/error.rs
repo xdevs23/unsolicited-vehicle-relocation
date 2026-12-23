@@ -26,6 +26,12 @@ pub enum DecodeErrorKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeDataErrorKind {
+    Write,
+    AmbiguousAddress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IrErrorKind {
     MissingTerminator,
     UndefinedValue {
@@ -69,6 +75,7 @@ pub enum IrErrorKind {
         offset: i32,
     },
     ScalarReadOfDescriptorHandle,
+    CodeData(CodeDataErrorKind),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +178,25 @@ fn fmt_decode_error(
     }
 }
 
+fn fmt_code_data_error(
+    f: &mut fmt::Formatter<'_>,
+    block: BlockId,
+    reason: CodeDataErrorKind,
+) -> fmt::Result {
+    match reason {
+        CodeDataErrorKind::Write => {
+            write!(f, "write to shader code address in block {}", block.0)
+        }
+        CodeDataErrorKind::AmbiguousAddress => {
+            write!(
+                f,
+                "address mixes shader code and global memory in block {}",
+                block.0
+            )
+        }
+    }
+}
+
 fn fmt_ir_error(f: &mut fmt::Formatter<'_>, block: BlockId, reason: IrErrorKind) -> fmt::Result {
     match reason {
         IrErrorKind::MissingTerminator => write!(f, "IR block {} is missing a terminator", block.0),
@@ -269,6 +295,7 @@ fn fmt_ir_error(f: &mut fmt::Formatter<'_>, block: BlockId, reason: IrErrorKind)
         IrErrorKind::ScalarReadOfDescriptorHandle => {
             write!(f, "scalar read of descriptor handle in block {}", block.0)
         }
+        IrErrorKind::CodeData(reason) => fmt_code_data_error(f, block, reason),
     }
 }
 

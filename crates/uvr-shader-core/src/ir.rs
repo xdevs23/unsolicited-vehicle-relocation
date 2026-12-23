@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 pub use crate::ir_buffer::{BufferFormatAccess, FormatRegisterWidth};
+pub use crate::ir_code_data::CodeDataTable;
 pub use crate::ir_image::{
     ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IndexUniformity, ResourceRef,
     SamplerRef,
@@ -346,6 +347,9 @@ pub enum IrOp {
     SharedLoad {
         byte_offset: ValueId,
     },
+    LoadCodeData {
+        byte_offset: ValueId,
+    },
     SharedStore {
         byte_offset: ValueId,
         value: ValueId,
@@ -449,5 +453,6 @@ pub struct IrModule {
     pub root_argument_layout: RootArgumentLayout,
     pub mesh: Option<MeshContract>,
     pub fragment_control: FragmentExecutionControl,
+    pub code_data: Option<CodeDataTable>,
     pub blocks: Vec<IrBlock>,
 }

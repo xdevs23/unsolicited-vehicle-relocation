@@ -221,6 +221,7 @@ fn emits_valid_spirv_for_cas_loop_atomics_shared_atomics_and_image_atomics() {
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![
             IrBlock {
                 id: BlockId(0),
@@ -285,6 +286,7 @@ fn build_bias_sample_module(stage: ShaderStage) -> IrModule {
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -339,6 +341,7 @@ fn build_dref_grad_compute_module() -> IrModule {
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -442,6 +445,7 @@ fn emits_valid_spirv_for_early_return_selection_with_unreachable_merge() {
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![
             IrBlock {
                 id: BlockId(0),

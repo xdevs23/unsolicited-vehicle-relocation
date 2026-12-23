@@ -35,6 +35,7 @@ fn build_predicated_broadcast_first_module(wave_size: WaveSize) -> IrModule {
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -216,6 +217,7 @@ fn build_signed_overflow_module() -> IrModule {
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

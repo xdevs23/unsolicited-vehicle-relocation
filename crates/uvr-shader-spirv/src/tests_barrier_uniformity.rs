@@ -92,6 +92,7 @@ fn compute_module(blocks: Vec<IrBlock>, root_argument_layout: RootArgumentLayout
         root_argument_layout,
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks,
     }
 }
@@ -115,6 +116,7 @@ fn mesh_module(wave_size: WaveSize, blocks: Vec<IrBlock>) -> IrModule {
             outputs: Vec::new(),
         }),
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks,
     }
 }

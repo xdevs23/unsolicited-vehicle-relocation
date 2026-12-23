@@ -145,6 +145,7 @@ fn op_produces_dual(
         IrOp::Unary { value, .. }
         | IrOp::Convert { value }
         | IrOp::Bitcast { value }
+        | IrOp::LoadCodeData { byte_offset: value }
         | IrOp::Extract { vector: value, .. } => dual.contains(value),
         IrOp::BufferLoad {
             buffer,

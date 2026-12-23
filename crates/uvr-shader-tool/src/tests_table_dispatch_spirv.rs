@@ -420,6 +420,7 @@ fn validates_wave64_emulated_resource_heap_buffers_and_uav_reads_spirv() {
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,

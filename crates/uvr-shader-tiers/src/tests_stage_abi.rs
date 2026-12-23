@@ -178,6 +178,7 @@ impl IsaLifter for RectListTestLifter {
             root_argument_layout: root_layout.cloned().unwrap_or_default(),
             mesh: None,
             fragment_control: FragmentExecutionControl::default(),
+            code_data: None,
             blocks: vec![IrBlock {
                 id: BlockId(0),
                 instructions,

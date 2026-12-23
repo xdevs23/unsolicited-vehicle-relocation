@@ -30,6 +30,7 @@ fn image_load_module(dim: ImageDim, level_type: IrType, sample: Option<ValueId>)
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
         fragment_control: FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![

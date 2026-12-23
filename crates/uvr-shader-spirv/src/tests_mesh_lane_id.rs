@@ -48,6 +48,7 @@ fn mesh_module(wave_size: WaveSize, blocks: Vec<IrBlock>) -> IrModule {
             outputs: Vec::new(),
         }),
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks,
     }
 }

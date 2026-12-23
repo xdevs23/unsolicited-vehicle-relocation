@@ -277,6 +277,7 @@ fn is_draw_uniform_value(
             IrOp::Unary { value, .. }
             | IrOp::Convert { value }
             | IrOp::Bitcast { value }
+            | IrOp::LoadCodeData { byte_offset: value }
             | IrOp::Extract { vector: value, .. } => stack.push(*value),
             IrOp::Binary { lhs, rhs, .. }
             | IrOp::Compare { lhs, rhs, .. }

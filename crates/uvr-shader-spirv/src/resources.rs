@@ -12,6 +12,7 @@ use uvr_shader_core::{
     ShaderStage,
 };
 
+use crate::emit_code_data::{CodeDataVar, declare_code_data};
 use crate::policy::LoweringPlan;
 use crate::policy_scan::{BufferStrideUsage, ResourceHeapSampledKey, ResourceHeapStorageKey};
 pub use crate::resources_caps::{emit_capabilities_and_extensions, emit_execution_modes};
@@ -66,6 +67,7 @@ pub struct Resources {
     pub resource_heap_stride_table_var: Option<Word>,
     pub push_constant_var: Option<Word>,
     pub shared_var: Option<Word>,
+    pub(crate) code_data: Option<CodeDataVar>,
     pub global_va_table_var: Option<Word>,
     pub buffer_stride_table_var: Option<Word>,
     pub inputs: BTreeMap<u32, InterfaceVar>,
@@ -423,6 +425,7 @@ pub fn declare_resources(
         res.shared_var = Some(var);
     }
 
+    res.code_data = declare_code_data(builder, types, module, &mut res.interface_vars)?;
     declare_io_and_builtins(builder, types, module, plan, &mut res)?;
     declare_mesh_resources(builder, types, module, plan, &mut res)?;
     Ok(res)

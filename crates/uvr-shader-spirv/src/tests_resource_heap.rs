@@ -153,6 +153,7 @@ pub(crate) fn heap_buffer_compute_module(
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions: vec![
@@ -451,6 +452,7 @@ fn aliased_resource_heap_images_module() -> IrModule {
         root_argument_layout: RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,
@@ -466,20 +468,15 @@ fn emits_aliased_multi_type_sampled_and_storage_resource_heap_images() {
         panic!("multi-type resource heap image module must emit");
     };
     let parsed = parse_module(&words);
-    assert!(has_capability(&parsed, Capability::Sampled1D));
-    assert!(has_capability(
-        &parsed,
-        Capability::SampledImageArrayNonUniformIndexing
-    ));
-    assert!(has_capability(
-        &parsed,
-        Capability::StorageImageArrayNonUniformIndexing
-    ));
-    assert!(has_capability(
-        &parsed,
-        Capability::StorageImageWriteWithoutFormat
-    ));
-    assert!(has_capability(&parsed, Capability::Int64ImageEXT));
+    for capability in [
+        Capability::Sampled1D,
+        Capability::SampledImageArrayNonUniformIndexing,
+        Capability::StorageImageArrayNonUniformIndexing,
+        Capability::StorageImageWriteWithoutFormat,
+        Capability::Int64ImageEXT,
+    ] {
+        assert!(has_capability(&parsed, capability), "{capability:?}");
+    }
     assert_eq!(
         count_descriptor_vars(
             &parsed,

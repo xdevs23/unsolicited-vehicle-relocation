@@ -19,6 +19,12 @@ mod cfg_route;
 mod cfg_scalar_effects;
 mod cfg_scalar_liveness;
 mod cfg_struct;
+mod code_data;
+mod code_data_offset;
+mod code_pointer;
+mod code_provenance;
+mod code_provenance_add;
+mod code_provenance_paths;
 mod decoder;
 mod decoder_inst;
 mod decoder_six;
@@ -42,6 +48,7 @@ mod ir_select_cse;
 mod ir_select_fold;
 mod ir_select_guard;
 mod ir_select_implication;
+mod lane_mask;
 mod lift;
 mod lift_atomic;
 mod lift_bindings;
@@ -85,6 +92,7 @@ mod opcodes;
 mod opcodes_scalar;
 mod operand;
 mod operand_sdwa;
+mod path_facts;
 mod program_scan;
 mod reg_table;
 mod root_user_data;
@@ -92,6 +100,7 @@ mod root_user_data_sampler;
 mod spill_table;
 mod ssa;
 mod ssa_fold;
+mod ssa_graph;
 mod ssa_phi;
 mod ssa_rewrite;
 mod uniformity;
@@ -127,6 +136,16 @@ mod tests_cfg_route;
 mod tests_cfg_route_pipeline;
 #[cfg(test)]
 mod tests_cfg_support;
+#[cfg(test)]
+mod tests_code_data;
+#[cfg(test)]
+mod tests_code_data_diamonds;
+#[cfg(test)]
+mod tests_code_data_lanes;
+#[cfg(test)]
+mod tests_code_data_paths;
+#[cfg(test)]
+mod tests_code_data_support;
 #[cfg(test)]
 mod tests_compute_ops;
 #[cfg(test)]

@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{BlockId, BufferFormatAccess, IrInst, IrOp, IrType, ScalarType, ValueId};
+use crate::ir::{
+    BlockId, BufferFormatAccess, CodeDataTable, IrInst, IrOp, IrType, ScalarType, ValueId,
+};
 use crate::ir_verify::DefSite;
 use crate::ir_verify_error::IrVerifyError;
 use crate::ir_verify_ops::{
@@ -70,6 +72,35 @@ fn verify_buffer_or_shared_atomics(
         }
         _ => Ok(()),
     }
+}
+
+pub(crate) fn verify_code_data_load(
+    code_data: Option<&CodeDataTable>,
+    defs: &BTreeMap<ValueId, DefSite>,
+    block: BlockId,
+    idx: usize,
+    inst: &IrInst,
+) -> Result<(), IrVerifyError> {
+    let IrOp::LoadCodeData { byte_offset } = inst.op else {
+        return Ok(());
+    };
+    let word_ty = IrType::Scalar(ScalarType::U32);
+    if inst.result_type != word_ty {
+        return Err(IrVerifyError::TypeMismatch {
+            block,
+            inst_index: idx,
+            expected: word_ty,
+            actual: inst.result_type,
+        });
+    }
+    require_type(defs, block, idx, byte_offset, word_ty)?;
+    if code_data.is_none() {
+        return Err(IrVerifyError::MissingCodeData {
+            block,
+            inst_index: idx,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_buffer_or_shared_types(

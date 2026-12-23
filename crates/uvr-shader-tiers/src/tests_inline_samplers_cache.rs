@@ -116,6 +116,7 @@ fn build_module(
         root_argument_layout: root_layout.cloned().unwrap_or_default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,

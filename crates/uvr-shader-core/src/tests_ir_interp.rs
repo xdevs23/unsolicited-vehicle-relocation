@@ -13,14 +13,16 @@ use crate::tests_ir_interp_ops::{
 };
 
 struct InterpState<'a> {
+    module: &'a IrModule,
     input: &'a InterpInput,
     values: BTreeMap<ValueId, InterpValue>,
     out: InterpOutput,
 }
 
 impl<'a> InterpState<'a> {
-    fn new(input: &'a InterpInput) -> Self {
+    fn new(module: &'a IrModule, input: &'a InterpInput) -> Self {
         Self {
+            module,
             input,
             values: BTreeMap::new(),
             out: InterpOutput {
@@ -159,6 +161,12 @@ impl<'a> InterpState<'a> {
                 let i = usize::try_from(*index).map_err(|_| fail())?;
                 *v.lanes.get_mut(i).ok_or_else(fail)? = e.lanes[0];
                 v
+            }
+            IrOp::LoadCodeData { byte_offset } => {
+                let byte = u32::try_from(self.get(*byte_offset)?.lanes[0]).map_err(|_| fail())?;
+                let table = self.module.code_data.as_ref().ok_or_else(fail)?;
+                InterpValue::scalar(inst.result_type, u64::from(table.load(byte)))
+                    .ok_or_else(fail)?
             }
             _ => return Ok(None),
         };
@@ -413,7 +421,7 @@ pub(crate) fn interpret_module(
     input: &InterpInput,
 ) -> Result<InterpOutput, InterpError> {
     let by_id: BTreeMap<BlockId, &IrBlock> = module.blocks.iter().map(|b| (b.id, b)).collect();
-    let mut state = InterpState::new(input);
+    let mut state = InterpState::new(module, input);
     let mut prev_block: Option<BlockId> = None;
     let mut cur_block = module.entry_block;
     let max_steps = if input.max_steps == 0 {

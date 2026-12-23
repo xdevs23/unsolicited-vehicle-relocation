@@ -35,6 +35,7 @@ const fn is_pure_lane_local(result_type: IrType, op: &IrOp) -> bool {
         | IrOp::BitFieldInsert { .. }
         | IrOp::Compare { .. }
         | IrOp::Select { .. }
+        | IrOp::LoadCodeData { .. }
         | IrOp::Bitcast { .. }
         | IrOp::Construct { .. }
         | IrOp::Extract { .. }

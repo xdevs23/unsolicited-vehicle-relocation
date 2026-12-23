@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{BlockId, IrBlock, IrModule, IrOp, IrType, ValueId};
 use crate::ir_cfg::{CfgAnalysis, block_successors, is_terminator};
+use crate::ir_verify_buffer::verify_code_data_load;
 pub use crate::ir_verify_error::IrVerifyError;
 use crate::ir_verify_types::verify_inst_types;
 
@@ -387,6 +388,7 @@ pub fn verify_module(module: &IrModule) -> Result<(), IrVerifyError> {
         verify_block_uses_and_phis(&cfg, &all_preds, &defs, block)?;
         for (idx, inst) in block.instructions.iter().enumerate() {
             verify_inst_types(module.stage, &defs, block.id, idx, inst)?;
+            verify_code_data_load(module.code_data.as_ref(), &defs, block.id, idx, inst)?;
         }
     }
     Ok(())

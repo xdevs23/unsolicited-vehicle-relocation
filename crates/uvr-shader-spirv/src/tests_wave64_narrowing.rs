@@ -31,6 +31,7 @@ fn wave64_compute_module(workgroup_size: [u32; 3], instructions: Vec<IrInst>) ->
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,
@@ -418,6 +419,7 @@ fn wave64_vertex_with_active_lanes_narrows_to_wave32_and_validates() {
         root_argument_layout: uvr_shader_core::RootArgumentLayout::default(),
         mesh: None,
         fragment_control: uvr_shader_core::FragmentExecutionControl::default(),
+        code_data: None,
         blocks: vec![IrBlock {
             id: BlockId(0),
             instructions,

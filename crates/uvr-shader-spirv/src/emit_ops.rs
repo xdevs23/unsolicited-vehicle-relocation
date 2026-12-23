@@ -298,6 +298,9 @@ impl Emitter<'_> {
                 lod,
             } => self.emit_image_load(*texture, *dim, *coords, *sample, *lod, result_type),
             IrOp::SharedLoad { byte_offset } => self.emit_shared_load(*byte_offset, result_type),
+            IrOp::LoadCodeData { byte_offset } => {
+                self.emit_code_data_load(*byte_offset, result_type)
+            }
             IrOp::LoadRootConstant { parameter, dword } => {
                 self.emit_load_root_constant(*parameter, *dword, result_type)
             }

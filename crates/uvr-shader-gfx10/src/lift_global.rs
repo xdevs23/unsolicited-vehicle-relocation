@@ -235,13 +235,7 @@ fn emit_global_sub_dword_store_cas(
             not_helper,
         );
     }
-    let init_expected = ctx.ssa.emit(
-        pre_block,
-        IrType::Scalar(ScalarType::U32),
-        IrOp::GlobalLoad {
-            addr: inputs.aligned_addr,
-        },
-    );
+    let init_expected = ctx.emit_lane_global_load(pre_block, inputs.aligned_addr);
 
     let cas_head = ctx.ssa.alloc_block(vec![pre_block], false)?;
     let cas_body = ctx.ssa.alloc_block(vec![cas_head], true)?;
@@ -270,6 +264,7 @@ fn emit_global_sub_dword_store_cas(
     let (next_pending, observed) = emit_global_sub_dword_cas_body(
         ctx, cas_body, cas_merge, cas_cont, inputs, pending, expected,
     );
+    ctx.record_access_lanes(observed, init_pending);
 
     ctx.ssa
         .emit_void(cas_cont, IrOp::Branch { target: cas_head });
@@ -306,11 +301,7 @@ fn lift_flat_sub_dword(
             let block = *cur_block;
             let (aligned_addr, bit_shift) =
                 align_dword_and_bit_shift_u64(ctx, block, addr_u64, spec.width);
-            let word = ctx.ssa.emit(
-                block,
-                IrType::Scalar(ScalarType::U32),
-                IrOp::GlobalLoad { addr: aligned_addr },
-            );
+            let word = ctx.emit_lane_global_load(block, aligned_addr);
             extract_and_write_sub_dword(ctx, block, word, bit_shift, vdst, spec);
         }
         SubDwordOp::Write { width, src_high } => {
@@ -432,11 +423,7 @@ pub fn lift_flat(
                 },
             );
         } else {
-            let val = ctx.ssa.emit(
-                block,
-                IrType::Scalar(ScalarType::U32),
-                IrOp::GlobalLoad { addr },
-            );
+            let val = ctx.emit_lane_global_load(block, addr);
             ctx.write_vgpr(block, args.vdst.wrapping_add(lane), val);
         }
     }
@@ -482,11 +469,7 @@ pub fn try_lift_smem_global_load(
     let aligned_addr = align_dword_u64(ctx, block, addr);
     for lane in 0..dwords {
         let lane_addr = add_byte_stride_u64(ctx, block, aligned_addr, u64::from(lane) * 4);
-        let loaded = ctx.ssa.emit(
-            block,
-            IrType::Scalar(ScalarType::U32),
-            IrOp::GlobalLoad { addr: lane_addr },
-        );
+        let loaded = ctx.emit_scalar_global_load(block, lane_addr);
         ctx.ssa
             .write_reg(RegKey::Sgpr(base_reg.wrapping_add(lane)), block, loaded);
     }

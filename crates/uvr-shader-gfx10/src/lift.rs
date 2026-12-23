@@ -8,6 +8,8 @@ use uvr_shader_core::{
 };
 
 use crate::cfg::ControlFlowGraph;
+use crate::code_data::embed_code_data;
+use crate::code_pointer::CodePointers;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::descriptor_flow::{DescriptorFlowAnalysis, ResolvedBindings, analyze_descriptor_flow};
 use crate::descriptor_track::{DescriptorFetchKind, find_descriptor_fetch_pcs, ranges_overlap};
@@ -31,7 +33,8 @@ use crate::lift_sopk::lift_sopk;
 use crate::lift_vector::{VopArgs, lift_vop};
 use crate::lift_vop3p::{Vop3pArgs, lift_vop3p};
 use crate::program_scan::{
-    program_has_fetch_shader, program_has_vintrp, program_max_vgpr, program_writes_exec,
+    program_has_fetch_shader, program_has_vintrp, program_max_vgpr, program_reads_pc,
+    program_writes_exec,
 };
 use crate::root_user_data::{find_legacy_resource_table_param, resolve_effective_root_layout};
 use crate::ssa::SsaBuilder;
@@ -54,6 +57,7 @@ pub struct LiftContext<'a> {
     pub(crate) active_loop_header: Option<ActiveLoopHeader>,
     pub ps_barycentrics: HashMap<u8, InterpolationMode>,
     pub(crate) lane_writes: LaneWrites,
+    pub(crate) code_pointers: CodePointers,
 }
 
 struct LiftInit {
@@ -64,6 +68,7 @@ struct LiftInit {
     legacy_resource_table_param: Option<u32>,
     inline_samplers: InlineSamplerTracker,
     max_vgpr: u8,
+    program_reads_pc: bool,
 }
 
 impl<'a> LiftContext<'a> {
@@ -93,6 +98,10 @@ impl<'a> LiftContext<'a> {
             active_loop_header: None,
             ps_barycentrics: HashMap::new(),
             lane_writes: LaneWrites::default(),
+            code_pointers: CodePointers {
+                program_reads_pc: init.program_reads_pc,
+                ..CodePointers::default()
+            },
         }
     }
 
@@ -395,6 +404,7 @@ pub fn lift_module(
             legacy_resource_table_param,
             inline_samplers,
             max_vgpr,
+            program_reads_pc: program_reads_pc(program),
         },
     );
     let has_fetch_shader = program_has_fetch_shader(program)
@@ -438,6 +448,7 @@ pub fn lift_module(
     let root_argument_layout = ctx.root_layout;
     let mut blocks = ctx.ssa.finish();
     forward_lane_spills(&mut blocks, &ctx.lane_writes);
+    let code_data = embed_code_data(&mut blocks, &ctx.code_pointers, &container.bytecode)?;
     resolve_heap_uniformity(&mut blocks);
     let fragment_control = if container.stage == ShaderStage::Fragment {
         container
@@ -460,6 +471,7 @@ pub fn lift_module(
         root_argument_layout,
         mesh: container.register_contract.mesh.clone(),
         fragment_control,
+        code_data,
         blocks,
     };
     fold_lane_mask_bits(&mut module);
