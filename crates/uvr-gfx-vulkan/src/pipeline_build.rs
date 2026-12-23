@@ -78,7 +78,7 @@ fn destroy_partial_pipelines(device: &ash::Device, pipelines: &[vk::Pipeline]) {
     }
 }
 
-pub(super) fn extract_single_pipeline(
+pub(crate) fn extract_single_pipeline(
     device: &ash::Device,
     result: Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>,
     op: GfxOperation,

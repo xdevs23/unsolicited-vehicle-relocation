@@ -17,6 +17,7 @@ use crate::command_slot_ring::{CommandSlotRing, SlotAcquireContext};
 use crate::command_timestamps::TimestampQueryConfig;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
+use crate::image_export_pipelines::ImageExportPipelines;
 use crate::pipeline_table::PipelineTable;
 use crate::resource_heap_set::ResourceHeapSetPool;
 use crate::sampler::{SamplerCache, SamplerDeviceCaps};
@@ -49,6 +50,7 @@ pub struct CommandSubmitter {
     transfer_pool: Option<CommandSlotRing>,
     default_sampler: vk::Sampler,
     samplers: SamplerCache,
+    image_exports: ImageExportPipelines,
     config: CommandSubmitterConfig,
     timestamps_enabled: bool,
     completed_timestamps: Vec<PipelineTimestampSample>,
@@ -100,6 +102,7 @@ impl CommandSubmitter {
             transfer_pool,
             default_sampler,
             samplers: SamplerCache::new(),
+            image_exports: ImageExportPipelines::default(),
             config,
             timestamps_enabled: false,
             completed_timestamps: Vec::new(),
@@ -228,6 +231,7 @@ impl CommandSubmitter {
             sampler_heaps: resources.sampler_heaps,
             resource_heaps: resources.resource_heaps,
             descriptor_arena: &mut slot.descriptor_arena,
+            image_exports: &mut self.image_exports,
             buffers: resources.buffers,
             images: resources.images,
             pipelines: resources.pipelines,
@@ -285,6 +289,7 @@ impl CommandSubmitter {
             pool.destroy(device);
         }
         self.samplers.destroy_all(device);
+        self.image_exports.destroy(device);
         if self.default_sampler != vk::Sampler::null() {
             // SAFETY: Device is idle during shutdown before destroying default sampler.
             unsafe { device.destroy_sampler(self.default_sampler, None) };

@@ -53,9 +53,9 @@ pub use command::{
     ClearColorSubresourceOp, ClearDepthStencilOp, ClearDepthStencilSubresourceOp,
     DescriptorBindingWrite, DescriptorResourceRef, DispatchIndirectOp, DispatchOp,
     DrawIndexedIndirectOp, DrawIndexedOp, DrawIndirectOp, DrawMeshTasksIndirectOp, DrawMeshTasksOp,
-    DrawOp, FillBufferOp, ImageCopyOp, IndexBufferBind, MemoryBarrierOp, PushConstantsOp,
-    RecordedGpuOp, RenderingAttachment, RenderingPassOp, RenderingPassSubresourceOp,
-    ResolveImageOp, ScissorOp, VertexBufferBind, ViewportOp,
+    DrawOp, ExportImageOp, FillBufferOp, ImageCopyOp, IndexBufferBind, MemoryBarrierOp,
+    PushConstantsOp, RecordedGpuOp, RenderingAttachment, RenderingPassOp,
+    RenderingPassSubresourceOp, ResolveImageOp, ScissorOp, VertexBufferBind, ViewportOp,
 };
 pub use error::{
     DriverStatus, GfxActorRole, GfxError, GfxOperation, PipelineErrorKind, PresentationFailureKind,

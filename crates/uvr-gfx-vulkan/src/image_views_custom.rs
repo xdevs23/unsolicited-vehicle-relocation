@@ -36,11 +36,14 @@ pub(crate) struct CustomViewSource {
     pub usage: vk::ImageUsageFlags,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ImageViewIncompatibility {
     MissingUsage,
     ViewTypeMismatch,
     ComponentTypeMismatch,
+    ViewFormatMismatch,
+    SubresourceOutOfBounds,
+    SwizzledStorageView,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

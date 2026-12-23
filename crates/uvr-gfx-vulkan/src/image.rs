@@ -16,7 +16,11 @@ use crate::image_create::{
     BoundImageCommit, allocate_image_backing, bind_image_and_create_views,
     commit_or_rollback_bound_image, create_raw_image_and_query,
 };
-use crate::image_format::{MutableViewPolicy, build_image_spec};
+use crate::image_diagnostics::ImageDiagnostics;
+use crate::image_export::ImageExportEndpoint;
+use crate::image_format::{
+    MutableViewPolicy, build_image_spec, cached_optimal_features, query_optimal_features,
+};
 use crate::image_views::{
     CreatedImageViews, ImageHandles, ImageSpec, destroy_image_handles, select_color_attachment_view,
 };
@@ -100,6 +104,45 @@ impl ImageRecord {
             array_layers: self.array_layers,
             usage: self.usage,
         }
+    }
+
+    pub(crate) fn plan_storage_view(
+        &self,
+        handle: ImageHandle,
+        view_spec: Option<ImageViewSpec>,
+        expected_component: Option<ImageComponentType>,
+        expected_view_kind: Option<ImageViewKind>,
+    ) -> Result<ImageViewPlan, GfxError> {
+        plan_custom_storage_view(
+            &self.custom_view_source(handle),
+            view_spec,
+            expected_component,
+            expected_view_kind,
+        )
+    }
+
+    pub(crate) fn export_endpoint(&self, handle: ImageHandle) -> ImageExportEndpoint {
+        ImageExportEndpoint {
+            handle,
+            image_type: self.image_type,
+            samples: self.samples,
+            vk_format: self.vk_format,
+            mutable_view_policy: self.mutable_view_policy,
+            usage: self.usage,
+            extent: self.extent,
+            mip_levels: self.mip_levels,
+            array_layers: self.array_layers,
+        }
+    }
+
+    pub(crate) fn get_or_create_resolved_view(
+        &mut self,
+        device: &ash::Device,
+        handle: ImageHandle,
+        key: ResolvedImageViewKey,
+    ) -> Result<vk::ImageView, VulkanError> {
+        let src = self.custom_view_source(handle);
+        get_or_create_custom_view(device, &mut self.custom_views, self.view, &src, Some(key))
     }
 
     #[must_use]
@@ -241,6 +284,7 @@ pub struct ImageTable {
     images: HashMap<ImageHandle, ImageRecord>,
     format_features: HashMap<vk::Format, vk::FormatFeatureFlags>,
     next_id: Option<NonZeroU64>,
+    pub(crate) diagnostics: ImageDiagnostics,
 }
 
 impl ImageTable {
@@ -250,7 +294,18 @@ impl ImageTable {
             images: HashMap::new(),
             format_features: HashMap::new(),
             next_id: Some(NonZeroU64::MIN),
+            diagnostics: ImageDiagnostics::default(),
         }
+    }
+
+    pub(crate) fn optimal_features(
+        &mut self,
+        ctx: &AllocatorContext<'_>,
+        format: vk::Format,
+    ) -> vk::FormatFeatureFlags {
+        cached_optimal_features(&mut self.format_features, format, |fmt| {
+            query_optimal_features(ctx, fmt)
+        })
     }
 
     pub(crate) fn prepare_spec(

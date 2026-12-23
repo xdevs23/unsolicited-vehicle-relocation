@@ -233,7 +233,7 @@ pub fn filter_image_usage(
     out
 }
 
-fn query_optimal_features(
+pub(crate) fn query_optimal_features(
     ctx: &AllocatorContext<'_>,
     format: vk::Format,
 ) -> vk::FormatFeatureFlags {

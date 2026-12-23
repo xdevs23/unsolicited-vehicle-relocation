@@ -120,6 +120,7 @@ pub(crate) fn collect_pass_resource_heaps(
             | RecordedGpuOp::CopyImageToBuffer(_)
             | RecordedGpuOp::CopyImage(_)
             | RecordedGpuOp::ResolveImage(_)
+            | RecordedGpuOp::ExportImage(_)
             | RecordedGpuOp::ClearColorImage(_)
             | RecordedGpuOp::ClearColorSubresource(_)
             | RecordedGpuOp::ClearDepthStencilImage(_)

@@ -123,6 +123,7 @@ impl SpanTracker {
             RecordedGpuOp::BeginRendering(_)
             | RecordedGpuOp::BeginRenderingSubresource(_)
             | RecordedGpuOp::EndRendering
+            | RecordedGpuOp::ExportImage(_)
             | RecordedGpuOp::MemoryBarrier(_) => {
                 if self.active_handle.take().is_some() {
                     SpanAction::Close

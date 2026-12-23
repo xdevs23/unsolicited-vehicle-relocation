@@ -15,6 +15,7 @@ use crate::command_timestamps::{SlotTimestamps, TimestampQueryConfig};
 use crate::descriptor_arena::DescriptorPoolArena;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
+use crate::image_export_pipelines::ImageExportPipelines;
 use crate::pipeline_table::PipelineTable;
 use crate::queue_tickets::QueueTicketSet;
 use crate::resource_heap_set::ResourceHeapSetPool;
@@ -95,6 +96,7 @@ pub struct RecordCommandArgs<'a> {
     pub sampler_heaps: &'a mut SamplerHeapSetPool,
     pub resource_heaps: &'a mut ResourceHeapSetPool,
     pub descriptor_arena: &'a mut DescriptorPoolArena,
+    pub(crate) image_exports: &'a mut ImageExportPipelines,
     pub buffers: &'a BufferTable,
     pub images: &'a mut ImageTable,
     pub pipelines: &'a PipelineTable,
@@ -137,6 +139,7 @@ pub struct RecordState<'a> {
     pub sampler_heaps: &'a mut SamplerHeapSetPool,
     pub resource_heaps: &'a mut ResourceHeapSetPool,
     pub descriptor_arena: &'a mut DescriptorPoolArena,
+    pub(crate) image_exports: &'a mut ImageExportPipelines,
     pub buffers: &'a BufferTable,
     pub images: &'a mut ImageTable,
     pub pipelines: &'a PipelineTable,

@@ -61,6 +61,13 @@ pub struct ResolveImageOp {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExportImageOp {
+    pub src: ImageHandle,
+    pub dst: ImageHandle,
+    pub subresource: ImageSubresourceRange,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClearColorOp {
     pub image: ImageHandle,
@@ -308,6 +315,7 @@ pub enum RecordedGpuOp {
     CopyImageToBuffer(BufferImageCopyOp),
     CopyImage(ImageCopyOp),
     ResolveImage(ResolveImageOp),
+    ExportImage(ExportImageOp),
     ClearColorImage(ClearColorOp),
     ClearColorSubresource(ClearColorSubresourceOp),
     ClearDepthStencilImage(ClearDepthStencilOp),

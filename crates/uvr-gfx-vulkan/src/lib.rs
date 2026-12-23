@@ -42,6 +42,12 @@ mod hud_render;
 mod hud_render_tests;
 mod image;
 mod image_create;
+#[forbid(unsafe_code)]
+mod image_diagnostics;
+mod image_export;
+mod image_export_pipelines;
+#[forbid(unsafe_code)]
+mod image_export_shaders;
 mod image_format;
 #[forbid(unsafe_code)]
 mod image_mutable_format;

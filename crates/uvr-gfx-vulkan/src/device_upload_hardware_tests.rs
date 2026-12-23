@@ -227,6 +227,21 @@ impl GatedDevice {
         dst: BufferHandle,
         waits: &[SubmissionTicket],
     ) -> QueueStep<SubmissionTicket> {
+        let copy = RecordedGpuOp::CopyBuffer(BufferCopyOp {
+            src,
+            src_offset: 0,
+            dst,
+            dst_offset: 0,
+            size: len_u64(BUFFER_BYTES),
+        });
+        self.submit_ops_step(&[copy], waits)
+    }
+
+    fn submit_ops_step(
+        &mut self,
+        ops: &[RecordedGpuOp],
+        waits: &[SubmissionTicket],
+    ) -> QueueStep<SubmissionTicket> {
         let ctx = self.ctx.allocator_context();
         let mut resources = SubmitResources {
             allocator: &mut self.memory.allocator,
@@ -237,22 +252,11 @@ impl GatedDevice {
             resource_heaps: &mut self.memory.resource_heaps,
             mesh_shader: None,
         };
-        let copy = RecordedGpuOp::CopyBuffer(BufferCopyOp {
-            src,
-            src_offset: 0,
-            dst,
-            dst_offset: 0,
-            size: len_u64(BUFFER_BYTES),
-        });
         must(
-            self.memory.commands.submit_ops(
-                &ctx,
-                &mut resources,
-                QueueRole::Graphics,
-                &[copy],
-                waits,
-            ),
-            "submit copy",
+            self.memory
+                .commands
+                .submit_ops(&ctx, &mut resources, QueueRole::Graphics, ops, waits),
+            "submit ops",
         )
     }
 
@@ -287,6 +291,9 @@ impl Drop for GatedDevice {
             eprintln!("device_wait_idle failed: {err}");
         }
         self.memory.commands.destroy(device);
+        self.memory
+            .images
+            .destroy_all(device, &mut self.memory.allocator);
         self.memory
             .buffers
             .destroy_all(device, &mut self.memory.allocator);
@@ -427,3 +434,6 @@ fn single_upload_to_in_flight_dynamic_buffer_waits_on_the_gpu_and_only_untransfe
 
 #[path = "command_slot_hardware_tests.rs"]
 mod command_slots;
+
+#[path = "image_export_hardware_tests.rs"]
+mod image_export;

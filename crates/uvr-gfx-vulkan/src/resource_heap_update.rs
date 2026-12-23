@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use ash::vk;
 use uvr_gfx_core::{
-    BufferElement, BufferHandle, GfxError, ImageHandle, RESOURCE_HEAP_BINDING,
+    BufferElement, BufferHandle, GfxError, ImageHandle, ImageViewSpec, RESOURCE_HEAP_BINDING,
     RESOURCE_HEAP_META_STRIDE_BYTES, ResourceHeapSlot, ResourceHeapUpdate,
 };
 
@@ -94,6 +94,27 @@ fn resolve_optional_heap_view(
     }
 }
 
+fn resolve_heap_storage_view(
+    ctx: &mut ResourceHeapUpdateContext<'_>,
+    image: ImageHandle,
+    view: Option<ImageViewSpec>,
+) -> Result<Option<vk::ImageView>, VulkanError> {
+    let expected_view_kind = view.and_then(|v| v.view_kind);
+    let storage_view =
+        resolve_optional_heap_view(ctx.images.get_mut(image)?.get_or_create_storage_view(
+            ctx.device,
+            image,
+            view,
+            None,
+            expected_view_kind,
+        ))?;
+    if storage_view.is_none() {
+        ctx.images
+            .note_dropped_storage_view(image, view, None, expected_view_kind);
+    }
+    Ok(storage_view)
+}
+
 fn resolve_slot_updates(
     ctx: &mut ResourceHeapUpdateContext<'_>,
     descriptor_count: u32,
@@ -149,15 +170,8 @@ fn resolve_slot_updates(
                 }
             }
             ResourceHeapSlot::StorageImage { image, view } => {
-                let img = ctx.images.get_mut(image)?;
-                let expected_view_kind = view.and_then(|v| v.view_kind);
-                let storage_view = resolve_optional_heap_view(img.get_or_create_storage_view(
-                    ctx.device,
-                    image,
-                    view,
-                    None,
-                    expected_view_kind,
-                ))?;
+                let storage_view = resolve_heap_storage_view(ctx, image, view)?;
+                let img = ctx.images.get(image)?;
                 let target_layout = img.heap_target_layout();
                 let needs_layout_transition = img.current_layout != target_layout;
                 ResolvedSlotUpdate::Image {
@@ -169,16 +183,10 @@ fn resolve_slot_updates(
                 }
             }
             ResourceHeapSlot::SampledAndStorageImage { image, view } => {
+                let storage_view = resolve_heap_storage_view(ctx, image, view)?;
                 let img = ctx.images.get_mut(image)?;
                 let expected_view_kind = view.and_then(|v| v.view_kind);
                 let sampled_view = resolve_optional_heap_view(img.get_or_create_sampled_view(
-                    ctx.device,
-                    image,
-                    view,
-                    None,
-                    expected_view_kind,
-                ))?;
-                let storage_view = resolve_optional_heap_view(img.get_or_create_storage_view(
                     ctx.device,
                     image,
                     view,

@@ -30,6 +30,7 @@ use crate::command_transfer::{
 };
 use crate::command_viewport::record_dynamic_state_op;
 use crate::error::VulkanError;
+use crate::image_export::record_export_image;
 use crate::queue_tickets::QueueTicketSet;
 
 pub(crate) const fn reject_if_transfer_only(transfer_only: bool) -> Result<(), VulkanError> {
@@ -141,6 +142,10 @@ fn record_single_op(
         RecordedGpuOp::ResolveImage(resolve) => {
             reject_if_transfer_only(rec.transfer_only)?;
             record_resolve_image(rec, *resolve)
+        }
+        RecordedGpuOp::ExportImage(export) => {
+            reject_if_transfer_only(rec.transfer_only)?;
+            record_export_image(rec, *export)
         }
         RecordedGpuOp::ClearColorImage(clear) => record_clear_color(rec, clear),
         RecordedGpuOp::ClearColorSubresource(clear) => {
@@ -259,6 +264,7 @@ pub fn record_command_ops(
         sampler_heaps: args.sampler_heaps,
         resource_heaps: args.resource_heaps,
         descriptor_arena: args.descriptor_arena,
+        image_exports: args.image_exports,
         buffers: args.buffers,
         images: args.images,
         pipelines: args.pipelines,

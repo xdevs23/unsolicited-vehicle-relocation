@@ -12,7 +12,7 @@ use uvr_gfx_core::{
 
 use crate::buffer::{BufferRecord, BufferTable};
 use crate::command_descriptors::{
-    ResolvedDescriptorBinding, resolve_descriptor_bindings_for_images,
+    ResolvedDescriptorBinding, resolve_descriptor_bindings_for_images_checked,
     transition_resolved_descriptor_images,
 };
 use crate::command_record::{NullDescriptorSupport, RecordState};
@@ -417,8 +417,11 @@ pub fn record_bind_descriptors(
     } else {
         Cow::Borrowed(&bundle.bindings)
     };
-    let resolved =
-        resolve_descriptor_bindings_for_images(resolve_specs.as_ref(), &bind.writes, rec.images);
+    let resolved = resolve_descriptor_bindings_for_images_checked(
+        resolve_specs.as_ref(),
+        &bind.writes,
+        rec.images,
+    );
     if !rec.in_render_pass {
         transition_resolved_descriptor_images(rec, &resolved, &[])?;
         if let Some(heap_handle) = bind.resource_heap {
