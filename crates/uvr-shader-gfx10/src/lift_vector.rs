@@ -26,8 +26,8 @@ use crate::opcodes::{
     VOP_SIN_F32, VOP_SQRT_F16, VOP_SQRT_F32, VOP_SUB_CO_CI_U32, VOP_SUB_F16, VOP_SUB_F32,
     VOP_SUB_NC_U32, VOP_SUBREV_CO_CI_U32, VOP_SUBREV_F16, VOP_SUBREV_F32, VOP_SUBREV_NC_U32,
     VOP_SWAP_B32, VOP_TRUNC_F16, VOP_TRUNC_F32, VOP_XOR_B32, VOP2_BASE, VOP3_ADD_CO_U32,
-    VOP3_MUL_HI_I32, VOP3_MUL_HI_U32, VOP3_MUL_LO_U32, VOP3_SUB_CO_U32, VOP3_SUBREV_CO_U32,
-    VopcKind, decode_vopc_op,
+    VOP3_ADD_F64, VOP3_MUL_HI_I32, VOP3_MUL_HI_U32, VOP3_MUL_LO_U32, VOP3_SUB_CO_U32,
+    VOP3_SUBREV_CO_U32, VopcKind, decode_vopc_op,
 };
 use crate::operand::{ScalarDst, SrcOperand, Vop3Modifiers};
 
@@ -362,6 +362,7 @@ pub(crate) const fn classify_vop_binary(op: u16) -> Option<(ScalarType, BinaryOp
         VOP_ADD_NC_U32 => Some((ScalarType::U32, BinaryOp::Add, false)),
         VOP_SUB_NC_U32 => Some((ScalarType::U32, BinaryOp::Sub, false)),
         VOP_SUBREV_NC_U32 => Some((ScalarType::U32, BinaryOp::Sub, true)),
+        VOP3_ADD_F64 => Some((ScalarType::F64, BinaryOp::Add, false)),
         VOP3_MUL_LO_U32 => Some((ScalarType::U32, BinaryOp::Mul, false)),
         VOP3_MUL_HI_U32 => Some((ScalarType::U32, BinaryOp::MulHigh, false)),
         VOP3_MUL_HI_I32 => Some((ScalarType::I32, BinaryOp::MulHigh, false)),

@@ -369,6 +369,8 @@ mod tests_spirv_support;
 #[cfg(test)]
 mod tests_table_dispatch_spirv;
 #[cfg(test)]
+mod tests_texel_types_spirv;
+#[cfg(test)]
 mod tests_vintrp_vopc16_flat_spirv;
 #[cfg(test)]
 mod tests_vs_ps_stage_abi;

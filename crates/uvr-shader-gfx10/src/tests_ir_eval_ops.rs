@@ -8,7 +8,9 @@ use uvr_shader_core::{
 };
 
 pub(crate) use crate::tests_ir_eval_float::f32_to_f16;
-use crate::tests_ir_eval_float::{f16_to_f32, f32_bits_to_i32, f32_bits_to_u32};
+use crate::tests_ir_eval_float::{
+    eval_f64_binary, eval_f64_unary, f16_to_f32, f32_bits_to_i32, f32_bits_to_u32,
+};
 
 #[derive(Clone)]
 pub(crate) enum EvalValue {
@@ -78,6 +80,7 @@ pub(crate) fn eval_unary(op: UnaryOp, scalar: ScalarType, v: u64) -> u64 {
         (UnaryOp::Saturate, ScalarType::F16) => {
             u64::from(f32_to_f16(f16_to_f32(as_u16(v)).clamp(0.0, 1.0)))
         }
+        (op, ScalarType::F64) => eval_f64_unary(op, v),
         other => panic!("unexpected unary op {other:?}"),
     }
 }
@@ -108,6 +111,7 @@ pub(crate) fn eval_binary(op: BinaryOp, scalar: ScalarType, lhs: u64, rhs: u64) 
             };
             u64::from(f32_to_f16(res))
         }
+        ScalarType::F64 => eval_f64_binary(op, lhs, rhs),
         ScalarType::Bool => u64::from(match op {
             BinaryOp::BitAnd => lhs != 0 && rhs != 0,
             BinaryOp::BitOr => lhs != 0 || rhs != 0,

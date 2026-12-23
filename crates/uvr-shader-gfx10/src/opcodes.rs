@@ -130,6 +130,7 @@ pub const VOP3_SAD_HI_U8: u16 = 0x15B;
 pub const VOP3_SAD_U16: u16 = 0x15C;
 pub const VOP3_SAD_U32: u16 = 0x15D;
 pub const VOP3_CVT_PK_U8_F32: u16 = 0x15E;
+pub const VOP3_ADD_F64: u16 = 0x164;
 pub const VOP3_MUL_LO_U32: u16 = 0x169;
 pub const VOP3_MUL_HI_U32: u16 = 0x16A;
 pub const VOP3_MUL_HI_I32: u16 = 0x16C;

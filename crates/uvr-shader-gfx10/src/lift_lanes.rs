@@ -216,6 +216,19 @@ impl LiftContext<'_> {
         Some(self.cached_exec_lane_predicate(block))
     }
 
+    pub(crate) fn write_masked_vgpr(
+        &mut self,
+        block: BlockId,
+        vdst: u8,
+        merged: ValueId,
+        arms: [ValueId; 2],
+    ) {
+        if !arms.contains(&merged) {
+            self.masked_writes.insert(merged);
+        }
+        self.ssa.write_reg(RegKey::Vgpr(vdst), block, merged);
+    }
+
     fn write_vgpr_u32(&mut self, block: BlockId, vdst: u8, mut u32_val: ValueId) {
         if let Some(dst) = self.active_sdwa.and_then(|s| s.dst) {
             u32_val = apply_sdwa_dst(self, block, vdst, u32_val, dst);
@@ -233,7 +246,7 @@ impl LiftContext<'_> {
                     if_false: old_val,
                 },
             );
-            self.ssa.write_reg(RegKey::Vgpr(vdst), block, merged);
+            self.write_masked_vgpr(block, vdst, merged, [u32_val, old_val]);
         } else {
             self.ssa.write_reg(RegKey::Vgpr(vdst), block, u32_val);
         }

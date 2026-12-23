@@ -11,6 +11,7 @@ use crate::cfg::ControlFlowGraph;
 use crate::code_data::embed_code_data;
 use crate::code_pointer::CodePointers;
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
+use crate::dense_val::DenseValSet;
 use crate::descriptor_flow::{DescriptorFlowAnalysis, ResolvedBindings, analyze_descriptor_flow};
 use crate::descriptor_track::{DescriptorFetchKind, find_descriptor_fetch_pcs, ranges_overlap};
 use crate::inline_sampler::InlineSamplerTracker;
@@ -38,6 +39,7 @@ use crate::program_scan::{
 };
 use crate::root_user_data::{find_legacy_resource_table_param, resolve_effective_root_layout};
 use crate::ssa::SsaBuilder;
+use crate::texel_scalar_rewrite::retype_integer_images;
 use crate::uniformity::resolve_heap_uniformity;
 
 pub struct LiftContext<'a> {
@@ -57,6 +59,7 @@ pub struct LiftContext<'a> {
     pub(crate) active_loop_header: Option<ActiveLoopHeader>,
     pub ps_barycentrics: HashMap<u8, InterpolationMode>,
     pub(crate) lane_writes: LaneWrites,
+    pub(crate) masked_writes: DenseValSet,
     pub(crate) code_pointers: CodePointers,
 }
 
@@ -98,6 +101,7 @@ impl<'a> LiftContext<'a> {
             active_loop_header: None,
             ps_barycentrics: HashMap::new(),
             lane_writes: LaneWrites::default(),
+            masked_writes: DenseValSet::default(),
             code_pointers: CodePointers {
                 program_reads_pc: init.program_reads_pc,
                 ..CodePointers::default()
@@ -479,6 +483,7 @@ pub fn lift_module(
     fold_lane_mask_bits(&mut module);
     fold_select_chains(&mut module);
     reduce_whole_wave_ladders(&mut module);
+    retype_integer_images(&mut module, &ctx.masked_writes);
     eliminate_dead_instructions(&mut module);
     module.bindings = reconcile_bindings(&container.bindings, &module.blocks, &inline_samplers);
     Ok(module)

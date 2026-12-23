@@ -66,11 +66,12 @@ fn widen_half_float(ctx: &mut LiftContext<'_>, block: BlockId, bits: ValueId) ->
 }
 
 fn narrow_to_half_float_bits(ctx: &mut LiftContext<'_>, block: BlockId, value: ValueId) -> ValueId {
-    let half = ctx.ssa.emit(
-        block,
-        IrType::Scalar(ScalarType::F16),
-        IrOp::Convert { value },
-    );
+    let half_ty = IrType::Scalar(ScalarType::F16);
+    let half = if ctx.ssa.value_type(value) == half_ty {
+        value
+    } else {
+        ctx.ssa.emit(block, half_ty, IrOp::Convert { value })
+    };
     ctx.ensure_scalar(block, half, ScalarType::U32)
 }
 
@@ -206,17 +207,15 @@ pub(crate) fn read_image_store_value(
     let access = args.data;
     let registers = read_format_registers(ctx, block, args.vdata, access);
     let mut components = split_half_registers(ctx, block, &registers, access).into_iter();
+    let scalar = args.texel_scalar();
     let elements = (0..4)
         .map(|channel| {
             let enabled = (args.dmask >> channel) & 1 != 0;
             match enabled.then(|| components.next()).flatten() {
-                Some(bits) if access.width == FormatRegisterWidth::Half => {
-                    widen_half_float(ctx, block, bits)
-                }
-                Some(bits) => ctx.ensure_scalar(block, bits, ScalarType::F32),
-                None => ctx.ssa.emit_const(ScalarType::F32, 0),
+                Some(bits) => ctx.ensure_scalar(block, bits, scalar),
+                None => ctx.ssa.emit_const(scalar, 0),
             }
         })
         .collect();
-    emit_vector(ctx, block, 4, ScalarType::F32, elements)
+    emit_vector(ctx, block, 4, scalar, elements)
 }

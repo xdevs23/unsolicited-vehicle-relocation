@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BlockId, BufferFormatAccess, ImageDim, IndexUniformity, IrOp, IrType, SamplerRef, ScalarType,
-    ShaderError,
+    BlockId, BufferFormatAccess, FormatRegisterWidth, ImageDim, IndexUniformity, IrOp, IrType,
+    SamplerRef, ScalarType, ShaderError,
 };
 
 use crate::decoder::Gfx10InstKind;
@@ -80,6 +80,13 @@ impl<'a> MimgArgs<'a> {
         mimg_address_layout(self.op, dim, self.a16).ok_or_else(|| self.unsupported(pc))
     }
 
+    pub(crate) const fn texel_scalar(&self) -> ScalarType {
+        match self.data.width {
+            FormatRegisterWidth::Dword => ScalarType::F32,
+            FormatRegisterWidth::Half => ScalarType::F16,
+        }
+    }
+
     pub(crate) fn unsupported(&self, pc: usize) -> ShaderError {
         ShaderError::UnsupportedInstruction {
             opcode: u32::from(self.op),
@@ -96,10 +103,8 @@ fn lift_mimg_load(
     dim: ImageDim,
     pc: usize,
 ) -> Result<(), ShaderError> {
-    let vec4_f32 = IrType::Vector {
-        lanes: 4,
-        scalar: ScalarType::F32,
-    };
+    let scalar = args.texel_scalar();
+    let texel = IrType::Vector { lanes: 4, scalar };
     let TexelAddress {
         coords,
         sample,
@@ -108,7 +113,7 @@ fn lift_mimg_load(
     dispatch_resource(ctx, cur_block, args.srsrc, texture, |ctx, blk, texture| {
         let loaded = ctx.ssa.emit(
             *blk,
-            vec4_f32,
+            texel,
             IrOp::ImageLoad {
                 texture,
                 dim,
@@ -117,7 +122,7 @@ fn lift_mimg_load(
                 lod: mip,
             },
         );
-        write_image_vector(ctx, *blk, args, loaded, ScalarType::F32);
+        write_image_vector(ctx, *blk, args, loaded, scalar);
         Ok(())
     })
 }

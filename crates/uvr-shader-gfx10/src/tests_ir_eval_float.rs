@@ -1,6 +1,29 @@
 // SPDX-License-Identifier: MIT
 
+use uvr_shader_core::{BinaryOp, UnaryOp};
+
 use crate::tests_ir_eval_ops::as_u16;
+
+pub(crate) fn eval_f64_unary(op: UnaryOp, bits: u64) -> u64 {
+    let value = f64::from_bits(bits);
+    match op {
+        UnaryOp::Abs => value.abs(),
+        UnaryOp::Neg => -value,
+        UnaryOp::Saturate => value.clamp(0.0, 1.0),
+        other => panic!("unexpected f64 unary op {other:?}"),
+    }
+    .to_bits()
+}
+
+pub(crate) fn eval_f64_binary(op: BinaryOp, lhs: u64, rhs: u64) -> u64 {
+    let (a, b) = (f64::from_bits(lhs), f64::from_bits(rhs));
+    match op {
+        BinaryOp::Add => a + b,
+        BinaryOp::Mul => a * b,
+        other => panic!("unexpected f64 binary op {other:?}"),
+    }
+    .to_bits()
+}
 
 pub(crate) fn f32_bits_to_u32(bits: u32) -> u32 {
     if (bits >> 31) != 0 {

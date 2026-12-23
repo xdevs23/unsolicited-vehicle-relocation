@@ -18,7 +18,7 @@ const VGPR1: u16 = 257;
 const VGPR2: u16 = 258;
 const CARRY_SGPR: u8 = 6;
 
-fn vop3(op: u16, vdst: u8, src: [u16; 3], opsel: u8, sdst: u8) -> [u32; 2] {
+pub(crate) fn vop3(op: u16, vdst: u8, src: [u16; 3], opsel: u8, sdst: u8) -> [u32; 2] {
     let w0 = (0x35u32 << 26)
         | (u32::from(op & 0x3FF) << 16)
         | (u32::from(opsel & 0xF) << 11)
@@ -30,7 +30,7 @@ fn vop3(op: u16, vdst: u8, src: [u16; 3], opsel: u8, sdst: u8) -> [u32; 2] {
     [w0, w1]
 }
 
-fn vop3_mod(
+pub(crate) fn vop3_mod(
     op: u16,
     vdst: u8,
     src: [u16; 3],
@@ -46,11 +46,11 @@ fn vop3_mod(
     ]
 }
 
-fn lift_program(words: &[u32], wave_size: WaveSize) -> BTreeMap<u32, u64> {
+pub(crate) fn lift_program(words: &[u32], wave_size: WaveSize) -> BTreeMap<u32, u64> {
     eval_module(&lift_compute(words, wave_size))
 }
 
-fn with_sources(sources: &[u32], body: &mut Vec<u32>) -> Vec<u32> {
+pub(crate) fn with_sources(sources: &[u32], body: &mut Vec<u32>) -> Vec<u32> {
     let mut words = Vec::new();
     for (reg, &bits) in (0u8..).zip(sources) {
         words.extend_from_slice(&vop1_mov_lit(reg, bits));
@@ -60,7 +60,7 @@ fn with_sources(sources: &[u32], body: &mut Vec<u32>) -> Vec<u32> {
     words
 }
 
-fn store_vgprs(body: &mut Vec<u32>, regs: &[u8]) {
+pub(crate) fn store_vgprs(body: &mut Vec<u32>, regs: &[u8]) {
     for (index, &reg) in regs.iter().enumerate() {
         let Ok(offset) = u16::try_from(index * 4) else {
             panic!("store offset overflow");

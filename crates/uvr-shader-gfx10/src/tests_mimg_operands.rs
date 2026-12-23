@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
-
-use uvr_shader_core::{
-    ImageConstOffset, ImageOffset, ImageSampleLod, IrInst, IrOp, IrType, ShaderStage, ValueId,
-};
+use uvr_shader_core::{ImageConstOffset, ImageOffset, ImageSampleLod, IrOp, ShaderStage};
 
 use crate::decoder_inst::Gfx10InstKind;
 use crate::mimg_operands::expected_mimg_addr_count;
-use crate::opcodes::SOPP_OP_ENDPGM;
-use crate::tests_exec_waterfall::{mubuf_store_dword, sopp};
-use crate::tests_image_dim::{lift_words, mimg};
-use crate::tests_ir_eval::vop1_mov_lit;
-use crate::tests_ir_eval_ops::{EvalValue, eval_inst, lookup_val};
+use crate::tests_image_dim::mimg;
+use crate::tests_image_run::{F16_FOUR, F16_HALF, F16_NEG_TWO, F16_ONE, ImageShaderRun, halves};
 use crate::vgpr_effects::{
     VgprWriteRange, inst_is_partial_vgpr_write, inst_reads_vgpr, inst_written_vgpr_range,
 };
@@ -21,21 +14,11 @@ const DIM_2D: u8 = 1;
 const DIM_3D: u8 = 2;
 const DIM_2D_ARRAY: u8 = 5;
 
-const TEXEL: [f32; 4] = [0.5, 1.0, -2.0, 4.0];
-const F16_HALF: u32 = 0x3800;
-const F16_ONE: u32 = 0x3C00;
-const F16_NEG_TWO: u32 = 0xC000;
-const F16_FOUR: u32 = 0x4400;
-
-const fn halves(low: u32, high: u32) -> u32 {
-    (high << 16) | low
-}
-
 const fn with_a16([w0, w1]: [u32; 2]) -> [u32; 2] {
     [w0, w1 | (1 << 30)]
 }
 
-const fn with_d16([w0, w1]: [u32; 2]) -> [u32; 2] {
+pub(crate) const fn with_d16([w0, w1]: [u32; 2]) -> [u32; 2] {
     [w0, w1 | (1 << 31)]
 }
 
@@ -45,98 +28,6 @@ const fn with_glc([w0, w1]: [u32; 2]) -> [u32; 2] {
 
 const fn with_nsa([w0, w1]: [u32; 2], rest: [u8; 4]) -> [u32; 3] {
     [w0 | (1 << 1), w1, u32::from_le_bytes(rest)]
-}
-
-struct ImageShaderRun {
-    instructions: Vec<IrInst>,
-    values: BTreeMap<ValueId, (IrType, EvalValue)>,
-    stored: BTreeMap<usize, u32>,
-}
-
-impl ImageShaderRun {
-    fn new(stage: ShaderStage, vgprs: &[(u8, u32)], image: &[u32], observed: &[u8]) -> Self {
-        let mut words: Vec<u32> = vgprs
-            .iter()
-            .flat_map(|&(vgpr, bits)| vop1_mov_lit(vgpr, bits))
-            .collect();
-        words.extend_from_slice(image);
-        for (offset, &vgpr) in (0u16..).step_by(4).zip(observed) {
-            words.extend_from_slice(&mubuf_store_dword(vgpr, offset));
-        }
-        words.push(sopp(SOPP_OP_ENDPGM, 0));
-        let module = lift_words(stage, &words);
-        let mut run = Self {
-            instructions: module
-                .blocks
-                .iter()
-                .flat_map(|b| b.instructions.clone())
-                .collect(),
-            values: BTreeMap::new(),
-            stored: BTreeMap::new(),
-        };
-        run.evaluate();
-        run
-    }
-
-    fn evaluate(&mut self) {
-        for inst in &self.instructions {
-            let value = match inst.op {
-                IrOp::ImageLoad { .. } | IrOp::ImageSample { .. } | IrOp::ImageGather { .. } => {
-                    let texel = TEXEL.map(|channel| u64::from(channel.to_bits()));
-                    match inst.result_type {
-                        IrType::Scalar(_) => EvalValue::Scalar(texel[0]),
-                        _ => EvalValue::Vector(texel.to_vec()),
-                    }
-                }
-                IrOp::ImageQuerySize { .. } => EvalValue::Vector(vec![0; 4]),
-                IrOp::ImageQueryLod { .. } => EvalValue::Vector(vec![0; 2]),
-                IrOp::ImageAtomic { .. } => EvalValue::Scalar(0),
-                IrOp::BufferStore { value, .. } => {
-                    let bits = lookup_val(&self.values, value).1.as_scalar();
-                    let Ok(bits) = u32::try_from(bits) else {
-                        panic!("stored register {bits:#x} must fit in a dword");
-                    };
-                    self.stored.extend([(self.stored.len(), bits)]);
-                    continue;
-                }
-                _ if inst.result.is_none() => continue,
-                _ => eval_inst(inst, 0, &self.values),
-            };
-            if let Some(result) = inst.result {
-                self.values.extend([(result, (inst.result_type, value))]);
-            }
-        }
-    }
-
-    fn image_op(&self) -> &IrOp {
-        let found = self.instructions.iter().find(|inst| {
-            matches!(
-                inst.op,
-                IrOp::ImageLoad { .. }
-                    | IrOp::ImageStore { .. }
-                    | IrOp::ImageAtomic { .. }
-                    | IrOp::ImageSample { .. }
-                    | IrOp::ImageGather { .. }
-                    | IrOp::ImageQuerySize { .. }
-                    | IrOp::ImageQueryLod { .. }
-            )
-        });
-        let Some(inst) = found else {
-            panic!("shader must contain an image operation");
-        };
-        &inst.op
-    }
-
-    fn lanes(&self, id: ValueId) -> Vec<u64> {
-        match &lookup_val(&self.values, id).1 {
-            EvalValue::Scalar(bits) => vec![*bits],
-            EvalValue::Vector(lanes) => lanes.clone(),
-        }
-    }
-
-    fn registers(&self) -> Vec<u32> {
-        self.stored.values().copied().collect()
-    }
 }
 
 fn float_bits<const N: usize>(values: [f32; N]) -> Vec<u64> {
@@ -405,7 +296,7 @@ fn stores_place_enabled_channels_and_zero_the_rest() {
                 (4, halves(F16_HALF, F16_ONE)),
                 (5, halves(F16_NEG_TWO, F16_FOUR)),
             ],
-            TEXEL,
+            [F16_HALF, F16_ONE, F16_NEG_TWO, F16_FOUR],
         ),
         (
             with_d16(mimg(0x08, 0x7, DIM_2D, 4, 0, 0, 0)),
@@ -413,19 +304,19 @@ fn stores_place_enabled_channels_and_zero_the_rest() {
                 (4, halves(F16_HALF, F16_ONE)),
                 (5, halves(F16_NEG_TWO, F16_FOUR)),
             ],
-            [0.5, 1.0, -2.0, 0.0],
+            [F16_HALF, F16_ONE, F16_NEG_TWO, 0],
         ),
         (
             mimg(0x08, 0x5, DIM_2D, 4, 0, 0, 0),
             [(4, one), (5, four)],
-            [1.0, 0.0, 4.0, 0.0],
+            [one, 0, four, 0],
         ),
     ] {
         let run = ImageShaderRun::new(ShaderStage::Compute, &vgprs, &image, &[]);
         let &IrOp::ImageStore { value, .. } = run.image_op() else {
             panic!("expected an image store");
         };
-        assert_eq!(run.lanes(value), float_bits(expected));
+        assert_eq!(run.lanes(value), expected.map(u64::from));
     }
 }
 

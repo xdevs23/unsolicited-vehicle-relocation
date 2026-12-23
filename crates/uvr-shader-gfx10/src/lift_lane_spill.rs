@@ -48,7 +48,7 @@ pub(crate) fn lift_vop_writelane(ctx: &mut LiftContext<'_>, block: BlockId, args
     if let Some(lane) = constant_lane {
         ctx.lane_writes.lane_by_result.extend([(next, lane)]);
     }
-    ctx.ssa.write_reg(RegKey::Vgpr(args.vdst), block, next);
+    ctx.write_masked_vgpr(block, args.vdst, next, [val, old]);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

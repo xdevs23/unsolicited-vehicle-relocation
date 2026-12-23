@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::BTreeMap;
+
+use uvr_shader_core::{IrInst, IrModule, IrOp, IrType, ResourceRef, ScalarType, ValueId};
+
+use crate::dense_val::DenseValSet;
+use crate::texel_numeric::{Evidence, NumericUse, ordered_use};
+use crate::texel_reads::{ValueUsers, visit_texel_uses};
+use crate::texel_walk::{FlowPath, ValueDefs};
+use crate::texel_writes::{TexelOrigin, visit_texel_origins};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ImageKey {
+    Binding(u32),
+    Heap(ValueId),
+}
+
+impl From<ResourceRef> for ImageKey {
+    fn from(resource: ResourceRef) -> Self {
+        match resource {
+            ResourceRef::Binding(binding) => Self::Binding(binding),
+            ResourceRef::Heap { index, .. } => Self::Heap(index),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ImageEvidence {
+    current_uses: Option<NumericUse>,
+    conclusive_integer: bool,
+    overwritten_float: bool,
+}
+
+impl ImageEvidence {
+    fn record(&mut self, evidence: Evidence, path: FlowPath) {
+        let float = evidence.numeric == NumericUse::Float;
+        if path == FlowPath::Overwritten {
+            self.overwritten_float |= float;
+            return;
+        }
+        self.current_uses = NumericUse::join(self.current_uses, Some(evidence.numeric));
+        self.conclusive_integer |= !float && evidence.conclusive && path == FlowPath::Straight;
+    }
+
+    const fn integer_scalar(self) -> Option<ScalarType> {
+        if self.overwritten_float && !self.conclusive_integer {
+            return None;
+        }
+        match self.current_uses {
+            None | Some(NumericUse::Float) => None,
+            Some(NumericUse::Signed) => Some(ScalarType::I32),
+            Some(NumericUse::Integer | NumericUse::Unsigned) => Some(ScalarType::U32),
+        }
+    }
+}
+
+struct TexelCopy {
+    from: ImageKey,
+    to: ImageKey,
+}
+
+#[derive(Default)]
+struct ImageEvidenceMap {
+    images: BTreeMap<ImageKey, ImageEvidence>,
+    copies: Vec<TexelCopy>,
+}
+
+impl ImageEvidenceMap {
+    fn record(&mut self, key: ImageKey, evidence: Evidence, path: FlowPath) {
+        self.images.entry(key).or_default().record(evidence, path);
+    }
+
+    fn numeric_class(&self, key: ImageKey) -> Option<NumericUse> {
+        let evidence = self
+            .images
+            .get(&key)
+            .filter(|evidence| evidence.current_uses.is_some())?;
+        Some(
+            evidence
+                .integer_scalar()
+                .map_or(NumericUse::Float, |scalar| {
+                    ordered_use(scalar).unwrap_or(NumericUse::Integer)
+                }),
+        )
+    }
+
+    fn inherit(&mut self, key: ImageKey, class: NumericUse) -> bool {
+        let before = self.numeric_class(key);
+        self.record(key, class.suggestive(), FlowPath::Joined);
+        self.numeric_class(key) != before
+    }
+
+    fn propagate_copies(&mut self) {
+        let copies = std::mem::take(&mut self.copies);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for copy in &copies {
+                if let Some(class) = self.numeric_class(copy.from) {
+                    changed |= self.inherit(copy.to, class);
+                }
+            }
+            if changed {
+                continue;
+            }
+            for copy in &copies {
+                if self.numeric_class(copy.from).is_none()
+                    && let Some(class) = self.numeric_class(copy.to)
+                {
+                    changed |= self.inherit(copy.from, class);
+                }
+            }
+        }
+    }
+
+    fn integer_scalars(&self) -> BTreeMap<ImageKey, ScalarType> {
+        self.images
+            .iter()
+            .filter_map(|(&key, evidence)| Some((key, evidence.integer_scalar()?)))
+            .collect()
+    }
+}
+
+fn loaded_image(inst: &IrInst) -> Option<ImageKey> {
+    match inst.op {
+        IrOp::ImageLoad { texture, .. } => Some(texture.into()),
+        _ => None,
+    }
+}
+
+type LoadedTexels = BTreeMap<ImageKey, Vec<(IrType, ValueId)>>;
+
+fn record_read_evidence(defs: &ValueDefs<'_>, loads: &LoadedTexels, images: &mut ImageEvidenceMap) {
+    let users = ValueUsers::of_defs(defs);
+    for (&key, loads) in loads {
+        for same_type in loads.chunk_by(|(a, _), (b, _)| a == b) {
+            let results: Vec<ValueId> = same_type.iter().map(|&(_, result)| result).collect();
+            visit_texel_uses(
+                defs,
+                &users,
+                (same_type[0].0, &results),
+                &mut |evidence, path| images.record(key, evidence, path),
+            );
+        }
+    }
+}
+
+fn record_write_evidence(
+    defs: &ValueDefs<'_>,
+    target: ImageKey,
+    written: (ValueId, Option<ValueId>),
+    images: &mut ImageEvidenceMap,
+) {
+    visit_texel_origins(defs, written, &mut |origin, path| match origin {
+        TexelOrigin::Evidence(evidence) => images.record(target, evidence, path),
+        TexelOrigin::LoadedTexel(vector) => {
+            if path != FlowPath::Overwritten
+                && let Some(source) = defs.inst(vector).and_then(loaded_image)
+            {
+                images.copies.push(TexelCopy {
+                    from: source,
+                    to: target,
+                });
+            }
+        }
+    });
+}
+
+pub(crate) fn infer_integer_images(
+    module: &IrModule,
+    masked_writes: &DenseValSet,
+) -> BTreeMap<ImageKey, ScalarType> {
+    let defs = ValueDefs::of_module(module, masked_writes);
+    let mut images = ImageEvidenceMap::default();
+    let mut loads = LoadedTexels::new();
+    let mut atomics = Vec::new();
+    for inst in defs.instructions() {
+        match inst.op {
+            IrOp::ImageSample { texture, .. }
+            | IrOp::ImageGather { texture, .. }
+            | IrOp::ImageQueryLod { texture, .. } => {
+                let filtered = NumericUse::Float.conclusive();
+                images.record(texture.into(), filtered, FlowPath::Straight);
+            }
+            IrOp::ImageStore {
+                texture,
+                value,
+                predicate,
+                ..
+            } => {
+                record_write_evidence(&defs, texture.into(), (value, predicate), &mut images);
+            }
+            IrOp::ImageAtomic { texture, .. }
+            | IrOp::ImageAtomicCompareExchange { texture, .. } => {
+                atomics.push(ImageKey::from(texture));
+            }
+            IrOp::ImageLoad { texture, .. } => {
+                if let Some(result) = inst.result {
+                    let texels = loads.entry(texture.into()).or_default();
+                    texels.push((inst.result_type, result));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !loads.is_empty() {
+        record_read_evidence(&defs, &loads, &mut images);
+    }
+    images.propagate_copies();
+    let mut scalars = images.integer_scalars();
+    scalars.extend(atomics.into_iter().map(|key| (key, ScalarType::U32)));
+    scalars
+}

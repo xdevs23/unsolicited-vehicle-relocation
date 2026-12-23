@@ -103,6 +103,13 @@ mod ssa_fold;
 mod ssa_graph;
 mod ssa_phi;
 mod ssa_rewrite;
+mod texel_numeric;
+mod texel_operand_use;
+mod texel_reads;
+mod texel_scalar_infer;
+mod texel_scalar_rewrite;
+mod texel_walk;
+mod texel_writes;
 mod uniformity;
 mod vgpr_effects;
 mod vop_arity;
@@ -177,6 +184,8 @@ mod tests_global_va;
 #[cfg(test)]
 mod tests_image_dim;
 #[cfg(test)]
+mod tests_image_run;
+#[cfg(test)]
 mod tests_inline_samplers;
 #[cfg(test)]
 mod tests_inline_samplers_cfg;
@@ -239,9 +248,15 @@ mod tests_table_bindings;
 #[cfg(test)]
 mod tests_table_dispatch;
 #[cfg(test)]
+mod tests_texel_reads;
+#[cfg(test)]
+mod tests_texel_writes;
+#[cfg(test)]
 mod tests_vintrp_vopc16_flat;
 #[cfg(test)]
 mod tests_vop3_bit_and_cvt;
+#[cfg(test)]
+mod tests_vop3_f64;
 #[cfg(test)]
 mod tests_vop3_ops;
 #[cfg(test)]

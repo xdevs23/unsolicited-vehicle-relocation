@@ -20,10 +20,10 @@ use crate::opcodes::{
     VOP_CNDMASK_B32, VOP_CVT_F32_F64, VOP_CVT_F64_F32, VOP_FMAC_F16, VOP_FMAC_F32,
     VOP_FMAC_LEGACY_F32, VOP_MAC_F32, VOP_MOVRELD_B32, VOP_MOVRELS_B32, VOP_MOVRELSD_B32, VOP_NOP,
     VOP_READFIRSTLANE_B32, VOP_SUB_CO_CI_U32, VOP_SUBREV_CO_CI_U32, VOP_SWAP_B32, VOP2_BASE,
-    VOP3_ASHRREV_I64, VOP3_LSHLREV_B64, VOP3_LSHRREV_B16, VOP3_LSHRREV_B64, VOP3_MAD_U64_U32,
-    VOP3_MAX3_F16, VOP3_MAX3_I16, VOP3_MAX3_U16, VOP3_MED3_F16, VOP3_MED3_I16, VOP3_MED3_U16,
-    VOP3_MIN3_F16, VOP3_MIN3_I16, VOP3_MIN3_U16, VOP3_READLANE_B32, VOP3_WRITELANE_B32,
-    VOP3P_FMA_MIXHI_F16, VOP3P_FMA_MIXLO_F16, VopcKind, decode_vopc_op,
+    VOP3_ADD_F64, VOP3_ASHRREV_I64, VOP3_LSHLREV_B64, VOP3_LSHRREV_B16, VOP3_LSHRREV_B64,
+    VOP3_MAD_U64_U32, VOP3_MAX3_F16, VOP3_MAX3_I16, VOP3_MAX3_U16, VOP3_MED3_F16, VOP3_MED3_I16,
+    VOP3_MED3_U16, VOP3_MIN3_F16, VOP3_MIN3_I16, VOP3_MIN3_U16, VOP3_READLANE_B32,
+    VOP3_WRITELANE_B32, VOP3P_FMA_MIXHI_F16, VOP3P_FMA_MIXLO_F16, VopcKind, decode_vopc_op,
 };
 use crate::operand::{SdwaDstUnused, SdwaSel, SrcOperand};
 use crate::vop_arity::vop_src_count;
@@ -48,8 +48,15 @@ pub(crate) const fn vop_src_widths(op: u16, lane_width: u8) -> (u8, u8, u8) {
             _ => (1, 1, 1),
         };
     }
-    let w0 = if op == VOP_CVT_F32_F64 { 2 } else { 1 };
-    let w1 = if matches!(op, VOP3_LSHLREV_B64 | VOP3_LSHRREV_B64 | VOP3_ASHRREV_I64) {
+    let w0 = if matches!(op, VOP_CVT_F32_F64 | VOP3_ADD_F64) {
+        2
+    } else {
+        1
+    };
+    let w1 = if matches!(
+        op,
+        VOP3_ADD_F64 | VOP3_LSHLREV_B64 | VOP3_LSHRREV_B64 | VOP3_ASHRREV_I64
+    ) {
         2
     } else {
         1
@@ -425,6 +432,7 @@ pub(crate) fn inst_written_vgpr_range(kind: &Gfx10InstKind) -> VgprWriteRange {
             let width = if matches!(
                 op,
                 VOP_CVT_F64_F32
+                    | VOP3_ADD_F64
                     | VOP3_LSHLREV_B64
                     | VOP3_LSHRREV_B64
                     | VOP3_ASHRREV_I64
