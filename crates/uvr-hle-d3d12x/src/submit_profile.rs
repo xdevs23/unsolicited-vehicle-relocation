@@ -3,9 +3,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use uvr_runtime_core::{DxMetricKind, SubmitStage, UmaSyncCounter};
+use uvr_runtime_core::{DxMetricKind, SubmitStage, SubmitSubStage, UmaSyncCounter};
 
 use crate::state::D3D12XInner;
+use crate::submit_detail::SubmitDetailTally;
 
 const SUBMIT_STAGE_COUNT: usize = 9;
 
@@ -84,6 +85,7 @@ pub(crate) struct SubmitProfile {
     stages: StageNanos,
     xmem_snapshots: AtomicU64,
     proc_maps_snapshots: AtomicU64,
+    detail: SubmitDetailTally,
 }
 
 fn add(counter: &AtomicU64, delta: u64) {
@@ -145,6 +147,28 @@ impl SubmitProfile {
         outcome
     }
 
+    pub(crate) fn time_sub_stage_excluding<T>(
+        &self,
+        sub_stage: SubmitSubStage,
+        nested: &[SubmitStage],
+        work: impl FnOnce() -> T,
+    ) -> T {
+        let nested_before = Self::local_total_nanos(nested);
+        let started = Instant::now();
+        let outcome = work();
+        let elapsed = started.elapsed();
+        let nested_nanos = Self::local_total_nanos(nested).saturating_sub(nested_before);
+        self.detail.add_elapsed(
+            sub_stage,
+            elapsed.saturating_sub(Duration::from_nanos(nested_nanos)),
+        );
+        outcome
+    }
+
+    pub(crate) const fn detail(&self) -> &SubmitDetailTally {
+        &self.detail
+    }
+
     pub(crate) fn count_xmem_snapshot(&self) {
         add(&self.xmem_snapshots, 1);
     }
@@ -169,6 +193,7 @@ impl SubmitProfile {
             let count = counter.load(Ordering::Relaxed);
             record_nonzero(inner, DxMetricKind::UmaSync(kind), count);
         }
+        self.detail.record(inner);
     }
 }
 

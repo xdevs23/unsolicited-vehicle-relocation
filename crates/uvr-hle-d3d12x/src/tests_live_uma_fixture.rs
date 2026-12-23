@@ -18,7 +18,9 @@ use crate::buffer_page_sync::{
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::fast_views::FastTableViews;
 use crate::queue_flush::snapshot_source_flushes;
-use crate::queue_page_mappings::{RemappedVaSpans, invalidate_remapped_uma_resources_on_tables};
+use crate::queue_page_mappings::{
+    PageMappingEvent, RemappedVaSpans, invalidate_remapped_uma_resources_on_tables,
+};
 use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::raw_uma_heap_buffers::{
     RawUmaHeapSpan, RawUmaHeapSpanCommit, commit_raw_uma_heap_spans_on_tables,
@@ -118,6 +120,7 @@ impl UniformPageStore {
                 map_version: 1,
                 ranges: Arc::from(mapped),
                 reserved_ranges: Arc::from(reserved),
+                pinned_store: None,
             }),
             snapshots: AtomicUsize::new(0),
         }
@@ -129,6 +132,7 @@ impl UniformPageStore {
                 map_version: current.map_version + 1,
                 ranges: Arc::from(mapped),
                 reserved_ranges: Arc::clone(&current.reserved_ranges),
+                pinned_store: None,
             };
             (next, ())
         });
@@ -175,6 +179,7 @@ impl PhysicalPageStore for UniformPageStore {
 
 pub(crate) struct SpanSubmit {
     pub(crate) flushes: Vec<(u64, Vec<u8>)>,
+    pub(crate) newly_unreadable: usize,
     pub(crate) profile: RecordedProfile,
 }
 
@@ -267,6 +272,7 @@ impl RawSpanFixture {
     pub(crate) fn submit(&mut self, store: Option<&dyn PhysicalPageStore>) -> SpanSubmit {
         let (resolved, profile) = self.resolve(store);
         SpanSubmit {
+            newly_unreadable: resolved.unreadable_commits.len(),
             flushes: self.commit(resolved),
             profile,
         }
@@ -277,10 +283,12 @@ impl RawSpanFixture {
     }
 
     pub(crate) fn remap(&mut self, mapped: &[(u64, u64)], unmapped: &[(u64, u64)]) {
-        let spans = RemappedVaSpans {
-            mapped: mapped.to_vec(),
-            unmapped: unmapped.to_vec(),
-        };
+        let events = unmapped
+            .iter()
+            .map(|&(s, e)| PageMappingEvent::Unmapped(s, e))
+            .chain(mapped.iter().map(|&(s, e)| PageMappingEvent::Mapped(s, e)))
+            .collect();
+        let spans = RemappedVaSpans { events };
         if let Some(tracker) = &self.tracker {
             tracker.record_and_rearm_remapped_va_ranges(&spans.combined_coalesced());
         }

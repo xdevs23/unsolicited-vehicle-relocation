@@ -4,6 +4,7 @@
 mod linux_x86_64 {
     use std::collections::HashSet;
     use std::ptr;
+    use std::sync::Arc;
 
     use uvr_actor::ConsistentCell;
     use uvr_gfx_core::{ContentDigest, DrawVariantKey};
@@ -53,16 +54,23 @@ mod linux_x86_64 {
     }
 
     struct CountingXMemStore {
-        inner: XMemAddressSpace,
-        counters: ConsistentCell<StoreCounters>,
+        inner: Arc<dyn PhysicalPageStore>,
+        counters: Arc<ConsistentCell<StoreCounters>>,
     }
 
     impl CountingXMemStore {
         fn new(inner: XMemAddressSpace) -> Self {
             Self {
-                inner,
-                counters: ConsistentCell::new(StoreCounters::default()),
+                inner: Arc::new(inner),
+                counters: Arc::new(ConsistentCell::new(StoreCounters::default())),
             }
+        }
+
+        fn wrap(&self, inner: Arc<dyn PhysicalPageStore>) -> Arc<dyn PhysicalPageStore> {
+            Arc::new(Self {
+                inner,
+                counters: Arc::clone(&self.counters),
+            })
         }
 
         fn reset(&self) {
@@ -107,7 +115,15 @@ mod linux_x86_64 {
         fn snapshot_mapped_virtual_ranges(
             &self,
         ) -> Result<Option<MappedVirtualRanges>, RuntimeError> {
-            self.inner.snapshot_mapped_virtual_ranges()
+            let snapshot = self.inner.snapshot_mapped_virtual_ranges()?;
+            Ok(snapshot.map(|snapshot| {
+                let pinned_store = snapshot.pinned_store.map(|inner| self.wrap(inner));
+                assert!(pinned_store.is_some());
+                MappedVirtualRanges {
+                    pinned_store,
+                    ..snapshot
+                }
+            }))
         }
 
         fn written_virtual_ranges_since(

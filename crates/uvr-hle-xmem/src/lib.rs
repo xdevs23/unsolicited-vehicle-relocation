@@ -32,6 +32,8 @@ mod phys_io;
 #[forbid(unsafe_code)]
 mod phys_read_plan;
 #[forbid(unsafe_code)]
+mod pinned_store;
+#[forbid(unsafe_code)]
 mod pressure;
 #[forbid(unsafe_code)]
 mod slab;

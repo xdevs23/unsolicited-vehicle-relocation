@@ -462,13 +462,13 @@ fn dirty_log_evictions_counts_evicted_epochs_accurately() {
     let Some((full_log_epoch, _)) = scan_since(armed_epoch) else {
         panic!("a full log without evictions must still answer");
     };
-    assert_eq!(tracker.take_dirty_log_evictions(), 0);
+    assert_eq!(tracker.telemetry().take_log_evictions(), 0);
 
     for _ in 0..2 {
         tracker.record_dirty_va_ranges(&[(elsewhere, elsewhere + byte_len)]);
     }
     assert_eq!(scan_since(armed_epoch), None);
     assert!(scan_since(full_log_epoch).is_some());
-    assert_eq!(tracker.take_dirty_log_evictions(), 2);
-    assert_eq!(tracker.take_dirty_log_evictions(), 0);
+    assert_eq!(tracker.telemetry().take_log_evictions(), 2);
+    assert_eq!(tracker.telemetry().take_log_evictions(), 0);
 }

@@ -13,6 +13,7 @@ pub(crate) use crate::arena_region::{
 };
 use crate::error::XmemError;
 use crate::mapped_intervals::MappedIntervalMap;
+use crate::phys_read_plan::FileBackedPages;
 use crate::slab::{PageIoTarget, PhysicalSlabPool};
 use crate::sys::{VaBacking, VaReservation, map_anonymous_fixed};
 use crate::write_log::{ExternalWriteLog, MappedPfnIndex};
@@ -24,6 +25,7 @@ pub struct XMemArena {
     pub(crate) placeholders: BTreeMap<u64, PlaceholderRegion>,
     pub(crate) mapped_pfn_index: MappedPfnIndex,
     pub(crate) mapped_intervals: MappedIntervalMap,
+    pub(crate) file_pages: FileBackedPages,
     pub(crate) external_write_log: ExternalWriteLog,
     pub(crate) reserved_virtual_bytes: u64,
     pub(crate) committed_virtual_bytes: u64,
@@ -41,6 +43,7 @@ impl XMemArena {
             placeholders: BTreeMap::new(),
             mapped_pfn_index: MappedPfnIndex::new(),
             mapped_intervals: MappedIntervalMap::new(),
+            file_pages: FileBackedPages::new(),
             external_write_log: ExternalWriteLog::new(),
             reserved_virtual_bytes: 0,
             committed_virtual_bytes: 0,
@@ -443,6 +446,7 @@ impl XMemArena {
         }
         self.mapped_pfn_index.clear();
         self.mapped_intervals.clear();
+        self.file_pages.clear();
         self.reserved_virtual_bytes = 0;
         self.committed_virtual_bytes = 0;
         self.active_mappings = 0;

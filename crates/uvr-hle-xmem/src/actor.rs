@@ -15,7 +15,7 @@ pub(crate) use self::cmd::{
 use crate::arena::{XMemArena, release_reservation_or_log};
 use crate::arena_heap::TakenRelease;
 use crate::error::XmemError;
-use crate::phys_read_plan::plan_virtual_read;
+use crate::phys_read_plan::{ReadSnapshotGuard, ReadableSnapshot, VirtualReadPlan};
 
 struct XMemArenaActor {
     arena: XMemArena,
@@ -193,7 +193,10 @@ impl XMemArenaActor {
                 self.flush_same_pfn_skips();
                 reply.send(copied.map(|outcome| outcome.remapped_ranges));
             }
-            XMemPhysicalCommand::RecordPhysicalPageWrites {
+            XMemPhysicalCommand::PinPageIoTargets { pfns, reply } => {
+                reply.send(self.arena.slabs.pin_page_io_targets(&pfns));
+            }
+            XMemPhysicalCommand::FinishPinnedPageWrite {
                 pfns,
                 first_page_offset,
                 byte_len,
@@ -201,7 +204,11 @@ impl XMemArenaActor {
             } => {
                 self.arena
                     .record_physical_page_writes(&pfns, first_page_offset, byte_len);
+                self.arena.slabs.unpin_page_io_targets(&pfns);
                 reply.send(());
+            }
+            XMemPhysicalCommand::ReleaseReadSnapshot { snapshot_id } => {
+                self.arena.slabs.release_read_snapshot(snapshot_id);
             }
         }
     }
@@ -222,14 +229,23 @@ impl XMemArenaActor {
             XMemQueryCommand::ResolvePageIoTargets { pfns, reply } => {
                 reply.send(self.arena.resolve_page_io_targets(&pfns));
             }
-            XMemQueryCommand::PlanVirtualRead { va, len, reply } => {
-                reply.send(plan_virtual_read(&self.arena, va, len));
+            XMemQueryCommand::SnapshotReadPlan { reply } => {
+                reply.send(self.arena.raw_read_plan_snapshot());
             }
-            XMemQueryCommand::SnapshotMappedVirtualRanges { reply } => {
-                reply.send(Ok(self.arena.mapped_virtual_ranges()));
+            XMemQueryCommand::SnapshotReadable { reply } => {
+                reply.send(self.arena.raw_readable_snapshot());
             }
             XMemQueryCommand::WrittenVirtualRangesSince { cursor, reply } => {
                 reply.send(Ok(self.arena.written_virtual_ranges_since(cursor)));
+            }
+            XMemQueryCommand::WrittenVirtualRangesBetween {
+                since_cursor,
+                up_to_cursor,
+                reply,
+            } => {
+                reply.send(Ok(self
+                    .arena
+                    .written_virtual_ranges_between(since_cursor, up_to_cursor)));
             }
             XMemQueryCommand::AliasedVirtualRanges { reply } => {
                 reply.send(Ok(self.arena.aliased_virtual_ranges()));
@@ -275,6 +291,7 @@ pub(crate) struct XMemArenaInner {
     actor: ConsistentCell<Option<ActorHandle<XMemCommand>>>,
     carrier_host: ConsistentCell<Option<Arc<dyn CarrierHost>>>,
     same_pfn_skipped_pages: Arc<AtomicU64>,
+    read_actor_calls: AtomicU64,
 }
 
 impl XMemArenaInner {
@@ -285,6 +302,7 @@ impl XMemArenaInner {
             actor: ConsistentCell::new(Some(actor)),
             carrier_host: ConsistentCell::new(None),
             same_pfn_skipped_pages,
+            read_actor_calls: AtomicU64::new(0),
         })
     }
 
@@ -301,6 +319,7 @@ impl XMemArenaInner {
             actor: ConsistentCell::new(actor),
             carrier_host: ConsistentCell::new(None),
             same_pfn_skipped_pages,
+            read_actor_calls: AtomicU64::new(0),
         }
     }
 
@@ -321,6 +340,44 @@ impl XMemArenaInner {
 
     pub(crate) fn take_same_pfn_skipped_pages(&self) -> u64 {
         self.same_pfn_skipped_pages.swap(0, Ordering::Relaxed)
+    }
+
+    pub(crate) fn take_read_actor_calls(&self) -> u64 {
+        self.read_actor_calls.swap(0, Ordering::Relaxed)
+    }
+
+    pub(crate) fn snapshot_read_plan(&self) -> Result<VirtualReadPlan, XmemError> {
+        let earlier = self.read_actor_calls.fetch_add(1, Ordering::Relaxed);
+        debug_assert!(earlier < u64::MAX);
+        let actor = self.ensure_actor()?;
+        let raw = actor
+            .ask(|reply| XMemCommand::Query(XMemQueryCommand::SnapshotReadPlan { reply }))
+            .map_err(|source| XmemError::ActorAskFailed { source })?;
+        Ok(VirtualReadPlan::new(
+            raw.file_pages,
+            raw.readable,
+            ReadSnapshotGuard::new(actor.downgrade(), raw.snapshot_id),
+        ))
+    }
+
+    pub(crate) fn snapshot_readable(&self) -> Result<ReadableSnapshot, XmemError> {
+        let earlier = self.read_actor_calls.fetch_add(1, Ordering::Relaxed);
+        debug_assert!(earlier < u64::MAX);
+        let actor = self.ensure_actor()?;
+        let raw = actor
+            .ask(|reply| XMemCommand::Query(XMemQueryCommand::SnapshotReadable { reply }))
+            .map_err(|source| XmemError::ActorAskFailed { source })?;
+        Ok(ReadableSnapshot {
+            map_version: raw.map_version,
+            ranges: raw.ranges,
+            reserved: raw.reserved,
+            write_log_cursor: raw.plan.write_log_cursor,
+            plan: VirtualReadPlan::new(
+                raw.plan.file_pages,
+                raw.plan.readable,
+                ReadSnapshotGuard::new(actor.downgrade(), raw.plan.snapshot_id),
+            ),
+        })
     }
 
     pub(crate) fn set_carrier_host(&self, host: Arc<dyn CarrierHost>) {

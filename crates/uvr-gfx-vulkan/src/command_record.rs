@@ -237,6 +237,7 @@ pub fn record_command_ops(
     // SAFETY: `args.cmd_buf` was reset or freshly allocated and belongs to `args.device`.
     unsafe { args.device.begin_command_buffer(args.cmd_buf, &begin_info) }
         .map_err(|err| VulkanError::driver(GfxOperation::RecordCommands, err))?;
+    args.busy_queries.record_start(args.device, args.cmd_buf);
 
     let dirty_heap_images = args.resource_heaps.dirty_heap_images_snapshot();
     let mut rec = RecordState {
@@ -307,6 +308,7 @@ pub fn record_command_ops(
     }
     finish_or_reset_timestamps(args.timestamps, record_res)?;
     rec.close_render_pass();
+    args.busy_queries.record_end(args.device, args.cmd_buf);
 
     // SAFETY: Unavoidable Vulkan FFI (`vkEndCommandBuffer`) via `ash::Device` with no safe wrapper. `args.cmd_buf` is recording and any active render pass was closed above.
     let end_res = unsafe { args.device.end_command_buffer(args.cmd_buf) }

@@ -17,6 +17,7 @@ use crate::tests_raw_uma_bound_fixture::PageAlignedGuestBuffer;
 use crate::tests_uma_dirty_track::{CountingLivePageStore, buffer_handle, make_mock_device};
 use crate::uma_raw_pack::pack_raw_uma_slices;
 use crate::uma_read::LiveUmaSource;
+use crate::uma_readable_run::probe_readable_runs;
 
 const DIRTY_RANGES: usize = 1200;
 const SPAN_PAGES: usize = DIRTY_RANGES * 2;
@@ -212,3 +213,144 @@ fn pack_raw_uma_slices_does_not_issue_redundant_page_store_probe_reads() {
     assert_eq!(offsets.len(), 3);
     assert_eq!(store.counts(), (3, 3 * 256));
 }
+
+#[test]
+fn unmapped_reserved_addresses_and_bogus_constants_never_parse_proc_maps() {
+    let base = 0x0000_2B90_0000_0000u64;
+    let tile = 1u64 << 20;
+    let mapped = (base + 16 * BUFFER_SYNC_PAGE_SIZE, base + tile / 2);
+    let store = UniformPageStore::with_reserved(0x5A, &[mapped], &[(base, base + 8 * tile)]);
+    let profile = SubmitProfile::default();
+    let map = LiveUmaReadabilityMap::snapshot(Some(&store), &profile)
+        .unwrap_or_else(|err| panic!("snapshot failed: {err:?}"));
+    let tile_len = usize::try_from(tile).unwrap_or(0);
+    let ranges: Vec<(u64, usize)> = (0..8)
+        .map(|idx| (base + idx * tile, tile_len))
+        .chain([(mapped.0, BUFFER_SYNC_PAGE_LEN), (base + tile, 64)])
+        .collect();
+    let sources = classify_live_uma_ranges(&ranges, &map, |&range| range)
+        .unwrap_or_else(|err| panic!("classify failed: {err:?}"));
+    let readable: Vec<usize> = (0..ranges.len())
+        .filter(|&idx| sources[idx].is_some())
+        .collect();
+    assert_eq!(readable, [8]);
+
+    let runs = probe_readable_runs(base, 2 * tile_len, &map)
+        .unwrap_or_else(|err| panic!("probe failed: {err:?}"));
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].skipped_pages, 16);
+
+    let bogus = [
+        base + 5 * tile,
+        0x3F80_0000_3F80_0000,
+        0xFFFF_FFFF_0000_0010,
+        0x0000_0007_0001_0000,
+        0x1_0000,
+    ];
+    for va in bogus {
+        let bytes = map.read_bounded(va, 64 * 1024);
+        assert!(matches!(bytes, Ok(None)), "0x{va:x}");
+        let source = map.classify_range(va, 256);
+        assert!(matches!(source, Ok(None)), "0x{va:x}");
+    }
+    let recorded = RecordedProfile::of(&profile);
+    assert_eq!(recorded.counter(UmaSyncCounter::ProcMapsSnapshots), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn host_pages_beside_a_reserved_hole_stay_readable() {
+    let pages = GuardedPages::new(4);
+    let page_len = pages.page_size();
+    let page_u64 = u64::try_from(page_len).unwrap_or(0);
+    let base = pages.addr();
+    pages.protect_none(1);
+    pages.protect_none(2);
+    pages.write_page(3, &vec![0x33u8; page_len]);
+    let store = UniformPageStore::with_reserved(
+        0xAA,
+        &[(base, base + page_u64)],
+        &[(base, base + 3 * page_u64)],
+    );
+    let profile = SubmitProfile::default();
+    let map = LiveUmaReadabilityMap::snapshot(Some(&store), &profile)
+        .unwrap_or_else(|err| panic!("snapshot failed: {err:?}"));
+    let sync_pages = page_u64 / BUFFER_SYNC_PAGE_SIZE;
+    let runs = probe_readable_runs(base, 4 * page_len, &map)
+        .unwrap_or_else(|err| panic!("probe failed: {err:?}"));
+    let found: Vec<_> = runs
+        .iter()
+        .map(|run| (run.source, run.skipped_pages, run.pages))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (LiveUmaSource::PageStore, 0, sync_pages),
+            (LiveUmaSource::HostProcess, 3 * sync_pages, sync_pages),
+        ]
+    );
+    let bytes = map
+        .read_bounded(base + 3 * page_u64, page_len)
+        .unwrap_or_else(|err| panic!("read failed: {err:?}"));
+    assert_eq!(bytes, Some(vec![0x33u8; page_len]));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn readable_host_page_inside_xmem_reserved_range_is_not_skipped_while_unmapped_avoids_proc_maps() {
+    let pages = GuardedPages::new(3);
+    let page_len = pages.page_size();
+    let page_u64 = u64::try_from(page_len).unwrap_or(0);
+    let base = pages.addr();
+    pages.protect_none(0);
+    pages.write_page(1, &vec![0x7Du8; page_len]);
+    pages.protect_none(2);
+
+    let store = UniformPageStore::with_reserved(0xAA, &[], &[(base, base + 3 * page_u64)]);
+    let unmapped_profile = SubmitProfile::default();
+    let unmapped_map = LiveUmaReadabilityMap::snapshot(Some(&store), &unmapped_profile)
+        .unwrap_or_else(|err| panic!("snapshot failed: {err:?}"));
+    assert_eq!(
+        unmapped_map
+            .classify_range(base, page_len)
+            .unwrap_or_else(|err| panic!("classify failed: {err:?}")),
+        None
+    );
+    assert_eq!(
+        unmapped_map
+            .read_bounded(base, page_len)
+            .unwrap_or_else(|err| panic!("read failed: {err:?}")),
+        None
+    );
+    assert_eq!(
+        RecordedProfile::of(&unmapped_profile).counter(UmaSyncCounter::ProcMapsSnapshots),
+        0
+    );
+
+    let host_page = base + page_u64;
+    let host_profile = SubmitProfile::default();
+    let host_map = LiveUmaReadabilityMap::snapshot(Some(&store), &host_profile)
+        .unwrap_or_else(|err| panic!("snapshot failed: {err:?}"));
+    assert_eq!(
+        host_map
+            .classify_range(host_page, page_len)
+            .unwrap_or_else(|err| panic!("classify failed: {err:?}")),
+        Some(LiveUmaSource::HostProcess)
+    );
+    assert_eq!(
+        host_map
+            .read_bounded(host_page, page_len)
+            .unwrap_or_else(|err| panic!("read failed: {err:?}")),
+        Some(vec![0x7Du8; page_len])
+    );
+    let sync_pages = page_u64 / BUFFER_SYNC_PAGE_SIZE;
+    let runs = probe_readable_runs(host_page, page_len, &host_map)
+        .unwrap_or_else(|err| panic!("probe failed: {err:?}"));
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].source, LiveUmaSource::HostProcess);
+    assert_eq!(runs[0].skipped_pages, 0);
+    assert_eq!(runs[0].pages, sync_pages);
+}
+
+#[path = "tests_uma_pinned_reads.rs"]
+mod pinned_read_tests;

@@ -12,7 +12,7 @@ use super::{len_u64, mut_ptr_u64, ptr_u64, slice_from_va, slice_from_va_mut, sym
 const PAGE_64K_U64: u64 = 64 * 1024;
 const PAGE_64K_USIZE: usize = 64 * 1024;
 
-fn allocate_64k_pfns(module: &XMemModule, count: usize) -> Vec<u64> {
+pub(super) fn allocate_64k_pfns(module: &XMemModule, count: usize) -> Vec<u64> {
     let mut page_count = len_u64(count);
     let mut pfns = vec![0u64; count];
     let alloc = module.invoke(
@@ -29,7 +29,7 @@ fn allocate_64k_pfns(module: &XMemModule, count: usize) -> Vec<u64> {
     pfns
 }
 
-fn reserve_physical_va(module: &XMemModule, page_count: u64) -> u64 {
+pub(super) fn reserve_physical_va(module: &XMemModule, page_count: u64) -> u64 {
     let outcome = module.invoke(
         &sym("XMemVirtualAlloc"),
         &[

@@ -120,6 +120,10 @@ impl DxCounters {
                 self.submit_profile.record_stage_micros(stage, count);
                 return;
             }
+            DxMetricKind::SubmitDetail(detail) => {
+                self.submit_profile.detail.record(detail, count);
+                return;
+            }
             DxMetricKind::UmaSync(sync_counter) => {
                 self.submit_profile.record_sync_counter(sync_counter, count);
                 return;

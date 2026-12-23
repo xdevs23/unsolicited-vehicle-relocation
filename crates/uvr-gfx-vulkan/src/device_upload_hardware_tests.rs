@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 
 use uvr_gfx_core::{
     BufferCopyOp, BufferDesc, BufferHandle, BufferUsageFlags, MemoryRole, RecordedGpuOp,
-    StagingUploadResult, UploadRoute,
+    StagingUploadResult, SubmissionTicket, UploadRoute,
 };
 
 use super::*;
@@ -16,6 +16,7 @@ use crate::sync::QueueStep;
 
 const BUFFER_BYTES: usize = 64 * 1024;
 const PAGE_BYTES: usize = 4096;
+const LAST_GATE: u64 = u32::MAX as u64;
 const OLD: u8 = 0x11;
 const NEW: u8 = 0xEE;
 
@@ -114,7 +115,7 @@ impl GatedDevice {
         }
     }
 
-    fn block_graphics_queue_until_gate(&self) {
+    fn block_graphics_queue_until_gate(&self, value: u64) {
         // SAFETY: Queue index 0 of the graphics family was created by `create_logical_device`.
         let queue = unsafe {
             self.ctx
@@ -122,7 +123,7 @@ impl GatedDevice {
                 .get_device_queue(self.ctx.queue_families[0], 0)
         };
         let waits = [self.gate];
-        let values = [1u64];
+        let values = [value];
         let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
         let mut timeline =
             vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
@@ -141,11 +142,11 @@ impl GatedDevice {
         );
     }
 
-    fn open_gate(&self) {
+    fn open_gate(&self, value: u64) {
         let info = vk::SemaphoreSignalInfo::default()
             .semaphore(self.gate)
-            .value(1);
-        // SAFETY: `gate` is a live timeline semaphore whose current value is 0.
+            .value(value);
+        // SAFETY: `gate` is a live timeline semaphore whose current value is below `value`.
         must(
             unsafe { self.ctx.device.signal_semaphore(&info) },
             "signal gate",
@@ -212,8 +213,20 @@ impl GatedDevice {
         &mut self,
         src: BufferHandle,
         dst: BufferHandle,
-        waits: &[uvr_gfx_core::SubmissionTicket],
-    ) -> uvr_gfx_core::SubmissionTicket {
+        waits: &[SubmissionTicket],
+    ) -> SubmissionTicket {
+        match self.submit_copy_step(src, dst, waits) {
+            QueueStep::Done(ticket) => ticket,
+            QueueStep::Wait(ticket) => panic!("submit must not wait on the CPU for {ticket:?}"),
+        }
+    }
+
+    fn submit_copy_step(
+        &mut self,
+        src: BufferHandle,
+        dst: BufferHandle,
+        waits: &[SubmissionTicket],
+    ) -> QueueStep<SubmissionTicket> {
         let ctx = self.ctx.allocator_context();
         let mut resources = SubmitResources {
             allocator: &mut self.memory.allocator,
@@ -231,7 +244,7 @@ impl GatedDevice {
             dst_offset: 0,
             size: len_u64(BUFFER_BYTES),
         });
-        match must(
+        must(
             self.memory.commands.submit_ops(
                 &ctx,
                 &mut resources,
@@ -240,17 +253,14 @@ impl GatedDevice {
                 waits,
             ),
             "submit copy",
-        ) {
-            QueueStep::Done(ticket) => ticket,
-            QueueStep::Wait(ticket) => panic!("submit must not wait on the CPU for {ticket:?}"),
-        }
+        )
     }
 
-    fn is_completed(&self, ticket: uvr_gfx_core::SubmissionTicket) -> bool {
+    fn is_completed(&self, ticket: SubmissionTicket) -> bool {
         must(self.ctx.completion.is_completed(ticket), "query ticket")
     }
 
-    fn wait(&self, ticket: uvr_gfx_core::SubmissionTicket) {
+    fn wait(&self, ticket: SubmissionTicket) {
         must(self.ctx.completion.wait_ticket(ticket), "wait ticket");
     }
 
@@ -269,8 +279,8 @@ impl Drop for GatedDevice {
         let device = &self.ctx.device;
         // SAFETY: `gate` is a live timeline semaphore owned by this rig.
         let opened = unsafe { device.get_semaphore_counter_value(self.gate) };
-        if opened == Ok(0) {
-            self.open_gate();
+        if opened != Ok(LAST_GATE) {
+            self.open_gate(LAST_GATE);
         }
         // SAFETY: The gate is open, so every submission completes before the objects are destroyed.
         if let Err(err) = unsafe { device.device_wait_idle() } {
@@ -316,7 +326,7 @@ fn in_flight_dynamic_buffer_update_is_ordered_on_the_gpu_between_reader_submissi
     assert_eq!(initial[0].route, UploadRoute::DirectWrite);
     assert_eq!(initial[0].ticket, None);
 
-    rig.block_graphics_queue_until_gate();
+    rig.block_graphics_queue_until_gate(1);
     let submit_a = rig.submit_copy(source, seen_by_a, &[]);
     assert!(!rig.is_completed(submit_a));
 
@@ -339,7 +349,7 @@ fn in_flight_dynamic_buffer_update_is_ordered_on_the_gpu_between_reader_submissi
     assert!(tickets.iter().all(|&ticket| !rig.is_completed(ticket)));
     assert!(!rig.is_completed(submit_b));
 
-    rig.open_gate();
+    rig.open_gate(1);
     rig.wait(submit_b);
 
     assert_eq!(rig.read(seen_by_a), vec![OLD; BUFFER_BYTES]);
@@ -371,7 +381,7 @@ fn single_upload_to_in_flight_dynamic_buffer_waits_on_the_gpu_and_only_untransfe
             .all(|res| res.route == UploadRoute::DirectWrite)
     );
 
-    rig.block_graphics_queue_until_gate();
+    rig.block_graphics_queue_until_gate(1);
     let reads_source = rig.submit_copy(source, sink, &[]);
     let payload = vec![NEW; PAGE_BYTES];
     let ctx = rig.ctx.allocator_context();
@@ -410,7 +420,10 @@ fn single_upload_to_in_flight_dynamic_buffer_waits_on_the_gpu_and_only_untransfe
     };
     assert_eq!(ticket, reads_untransferable);
 
-    rig.open_gate();
+    rig.open_gate(1);
     rig.wait(copy_ticket);
     assert_eq!(rig.read(source)[..PAGE_BYTES], payload[..]);
 }
+
+#[path = "command_slot_hardware_tests.rs"]
+mod command_slots;

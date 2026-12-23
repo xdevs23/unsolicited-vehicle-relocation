@@ -3,72 +3,84 @@
 
 use uvr_gfx_core::SubmissionTicket;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SlotIndex {
-    Front,
-    Back,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DoubleBufferSlot {
-    Unallocated,
-    Idle,
-    InFlight(SubmissionTicket),
-}
+pub(crate) const INITIAL_COMMAND_SLOTS: u32 = 4;
+pub(crate) const MAX_COMMAND_SLOTS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SlotAcquisition {
-    Reuse(SlotIndex),
-    Allocate(SlotIndex),
+    Reuse(usize),
+    Grow {
+        additional: u32,
+        fallback_wait: Option<SubmissionTicket>,
+    },
     Wait(SubmissionTicket),
 }
 
-enum PendingSlot {
-    Unallocated,
-    Busy(SubmissionTicket),
+fn growth_step(slot_count: usize) -> Option<u32> {
+    let headroom = MAX_COMMAND_SLOTS.saturating_sub(slot_count);
+    u32::try_from(slot_count.min(headroom))
+        .ok()
+        .filter(|&additional| additional > 0)
 }
 
-fn check_double_buffer_slot<F, E>(
-    slot: DoubleBufferSlot,
-    is_completed: &mut F,
-) -> Result<Option<PendingSlot>, E>
-where
-    F: FnMut(SubmissionTicket) -> Result<bool, E>,
-{
-    match slot {
-        DoubleBufferSlot::Unallocated => Ok(Some(PendingSlot::Unallocated)),
-        DoubleBufferSlot::Idle => Ok(None),
-        DoubleBufferSlot::InFlight(ticket) => {
-            if is_completed(ticket)? {
-                Ok(None)
-            } else {
-                Ok(Some(PendingSlot::Busy(ticket)))
-            }
-        }
-    }
-}
-
-pub(crate) fn select_double_buffer_slot<F, E>(
-    slots: [DoubleBufferSlot; 2],
-    mut is_completed: F,
+pub(crate) fn select_command_slot<F, E>(
+    in_flight_tickets: impl IntoIterator<Item = Option<SubmissionTicket>>,
+    is_completed: F,
 ) -> Result<SlotAcquisition, E>
 where
-    F: FnMut(SubmissionTicket) -> Result<bool, E>,
+    F: FnOnce(SubmissionTicket) -> Result<bool, E>,
 {
-    let [front, back] = slots;
-    let Some(front_pending) = check_double_buffer_slot(front, &mut is_completed)? else {
-        return Ok(SlotAcquisition::Reuse(SlotIndex::Front));
-    };
-    let Some(back_pending) = check_double_buffer_slot(back, &mut is_completed)? else {
-        return Ok(SlotAcquisition::Reuse(SlotIndex::Back));
-    };
-    Ok(match (front_pending, back_pending) {
-        (PendingSlot::Unallocated, _) => SlotAcquisition::Allocate(SlotIndex::Front),
-        (_, PendingSlot::Unallocated) => SlotAcquisition::Allocate(SlotIndex::Back),
-        (PendingSlot::Busy(t0), PendingSlot::Busy(t1)) => {
-            SlotAcquisition::Wait(if t0.point <= t1.point { t0 } else { t1 })
+    let mut slot_count = 0usize;
+    let mut oldest: Option<(usize, SubmissionTicket)> = None;
+    for (idx, in_flight) in in_flight_tickets.into_iter().enumerate() {
+        let Some(ticket) = in_flight else {
+            return Ok(SlotAcquisition::Reuse(idx));
+        };
+        if oldest.is_none_or(|(_, earliest)| ticket.point < earliest.point) {
+            oldest = Some((idx, ticket));
         }
-    })
+        slot_count += 1;
+    }
+    let Some((idx, ticket)) = oldest else {
+        return Ok(SlotAcquisition::Grow {
+            additional: INITIAL_COMMAND_SLOTS,
+            fallback_wait: None,
+        });
+    };
+    if is_completed(ticket)? {
+        return Ok(SlotAcquisition::Reuse(idx));
+    }
+    Ok(
+        growth_step(slot_count).map_or(SlotAcquisition::Wait(ticket), |additional| {
+            SlotAcquisition::Grow {
+                additional,
+                fallback_wait: Some(ticket),
+            }
+        }),
+    )
+}
+
+pub(crate) fn acquire_or_grow_slot<G, E>(
+    selection: SlotAcquisition,
+    grow: G,
+) -> Result<Result<usize, SubmissionTicket>, E>
+where
+    G: FnOnce(u32) -> Result<usize, E>,
+{
+    match selection {
+        SlotAcquisition::Reuse(idx) => Ok(Ok(idx)),
+        SlotAcquisition::Wait(ticket) => Ok(Err(ticket)),
+        SlotAcquisition::Grow {
+            additional,
+            fallback_wait,
+        } => match grow(additional) {
+            Ok(idx) => Ok(Ok(idx)),
+            Err(err) => match fallback_wait {
+                Some(ticket) => Ok(Err(ticket)),
+                None => Err(err),
+            },
+        },
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

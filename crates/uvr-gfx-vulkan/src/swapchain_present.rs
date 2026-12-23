@@ -309,6 +309,9 @@ pub(crate) fn execute_present_blit_on_memory(
     subsystem: &mut MemorySubsystem,
     command: &PresentBlitCommand,
 ) -> Result<SubmissionTicket, VulkanError> {
+    subsystem
+        .commands
+        .harvest_completed_busy_timings(ctx.device, ctx.completion)?;
     let src = {
         let rec = subsystem.images.get(command.image)?;
         BlitSource {

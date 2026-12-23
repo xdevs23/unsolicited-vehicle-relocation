@@ -14,10 +14,10 @@ use uvr_runtime_core::{
 };
 
 pub(crate) use self::invalidate::{
-    EvictedRawUmaBuffers, RemappedVaSpans, invalidate_remapped_uma_resources_on_tables,
+    EvictedRawUmaBuffers, PageMappingEvent, RemappedVaSpans,
+    invalidate_remapped_uma_resources_on_tables,
 };
 use crate::buffer_dirty_track::UmaDirtyTracker;
-use crate::buffer_page_sync::coalesce_page_ranges;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
 use crate::raw_uma_heap_buffers::destroy_raw_uma_heap_buffer;
@@ -60,17 +60,18 @@ const _: () = {
 struct ParsedBatch {
     destination_va: u64,
     ranges: Vec<PageMappingRange>,
-    mapped_spans: Vec<(u64, u64)>,
-    unmapped_spans: Vec<(u64, u64)>,
+    events: Vec<PageMappingEvent>,
 }
 
-fn push_adjacent_span(spans: &mut Vec<(u64, u64)>, start: u64, end: u64) {
-    if let Some((_, last_end)) = spans.last_mut()
-        && *last_end == start
-    {
-        *last_end = end;
-    } else {
-        spans.push((start, end));
+fn push_adjacent_event(events: &mut Vec<PageMappingEvent>, next: PageMappingEvent) {
+    match (events.last_mut(), next) {
+        (Some(PageMappingEvent::Mapped(_, prev_end)), PageMappingEvent::Mapped(start, end))
+        | (Some(PageMappingEvent::Unmapped(_, prev_end)), PageMappingEvent::Unmapped(start, end))
+            if *prev_end == start =>
+        {
+            *prev_end = end;
+        }
+        _ => events.push(next),
     }
 }
 
@@ -103,8 +104,7 @@ fn read_batch_ranges(
         return Ok(ParsedBatch {
             destination_va,
             ranges: Vec::new(),
-            mapped_spans: Vec::new(),
-            unmapped_spans: Vec::new(),
+            events: Vec::new(),
         });
     }
     if ranges_ptr == 0 {
@@ -117,8 +117,7 @@ fn read_batch_ranges(
     ranges
         .try_reserve_exact(count_usize)
         .map_err(|_| D3D12XError::OutOfMemory)?;
-    let mut mapped_spans: Vec<(u64, u64)> = Vec::new();
-    let mut unmapped_spans: Vec<(u64, u64)> = Vec::new();
+    let mut events: Vec<PageMappingEvent> = Vec::new();
     let mut cursor_va = destination_va;
     for idx in 0..range_count {
         let addr = u64::from(idx)
@@ -138,10 +137,13 @@ fn read_batch_ranges(
         if raw_range.page_count > 0 {
             match decoded {
                 PageMappingRange::CopyFromPool { .. } | PageMappingRange::RepeatPoolPage { .. } => {
-                    push_adjacent_span(&mut mapped_spans, cursor_va, next_va);
+                    push_adjacent_event(&mut events, PageMappingEvent::Mapped(cursor_va, next_va));
                 }
                 PageMappingRange::Unmap { .. } => {
-                    push_adjacent_span(&mut unmapped_spans, cursor_va, next_va);
+                    push_adjacent_event(
+                        &mut events,
+                        PageMappingEvent::Unmapped(cursor_va, next_va),
+                    );
                 }
                 PageMappingRange::LeaveUnchanged { .. } => {}
             }
@@ -152,8 +154,7 @@ fn read_batch_ranges(
     Ok(ParsedBatch {
         destination_va,
         ranges,
-        mapped_spans,
-        unmapped_spans,
+        events,
     })
 }
 
@@ -305,22 +306,17 @@ fn begin_copy_page_mappings_batch_x(
     let Some(store) = inner.physical_page_store() else {
         return Err(com_err(&D3D12XError::NotImplemented));
     };
-    let mapped_cap: usize = parsed.iter().map(|b| b.mapped_spans.len()).sum();
-    let unmapped_cap: usize = parsed.iter().map(|b| b.unmapped_spans.len()).sum();
-    let mut mapped = Vec::new();
-    let mut unmapped = Vec::new();
-    if mapped.try_reserve_exact(mapped_cap).is_err()
-        || unmapped.try_reserve_exact(unmapped_cap).is_err()
-    {
+    let event_cap: usize = parsed.iter().map(|b| b.events.len()).sum();
+    let mut events = Vec::new();
+    if events.try_reserve_exact(event_cap).is_err() {
         return Err(com_err(&D3D12XError::OutOfMemory));
     }
     for batch in &parsed {
-        mapped.extend_from_slice(&batch.mapped_spans);
-        unmapped.extend_from_slice(&batch.unmapped_spans);
+        for &event in &batch.events {
+            push_adjacent_event(&mut events, event);
+        }
     }
-    coalesce_page_ranges(&mut mapped);
-    coalesce_page_ranges(&mut unmapped);
-    let spans = RemappedVaSpans { mapped, unmapped };
+    let spans = RemappedVaSpans { events };
     let write_seq = inner
         .tables
         .get_queue_write_seq(handle)

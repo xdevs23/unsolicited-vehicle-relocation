@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
+
 use ash::vk;
 use uvr_gfx_core::{
     GfxOperation, PipelineTimestampSample, QueueRole, RecordedGpuOp, SubmissionTicket,
@@ -7,177 +9,20 @@ use uvr_gfx_core::{
 
 use crate::allocator::{AllocatorContext, VulkanAllocator};
 use crate::buffer::BufferTable;
-use crate::command_pool_slot::{
-    DoubleBufferSlot, SlotAcquisition, SlotIndex, SlotTimestampAction, select_double_buffer_slot,
-    slot_timestamp_action,
-};
 use crate::command_record::{
     BufferDescriptorLimits, NullDescriptorSupport, RecordCommandArgs, ViewportCountMode,
     finish_or_reset_timestamps, record_command_ops,
 };
-use crate::command_timestamps::{SlotTimestamps, TimestampQueryConfig};
-use crate::descriptor_arena::DescriptorPoolArena;
+use crate::command_slot_ring::{CommandSlotRing, SlotAcquireContext};
+use crate::command_timestamps::TimestampQueryConfig;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
 use crate::pipeline_table::PipelineTable;
 use crate::resource_heap_set::ResourceHeapSetPool;
 use crate::sampler::{SamplerCache, SamplerDeviceCaps};
 use crate::sampler_heap_set::SamplerHeapSetPool;
+use crate::submission_timing::SubmissionTimingCounters;
 use crate::sync::{CompletionEngine, QueueStep};
-
-struct CommandSlot {
-    cmd_buf: vk::CommandBuffer,
-    in_flight: Option<SubmissionTicket>,
-    descriptor_arena: DescriptorPoolArena,
-    timestamps: SlotTimestamps,
-}
-
-impl CommandSlot {
-    const fn state(slot: Option<&Self>) -> DoubleBufferSlot {
-        match slot {
-            None => DoubleBufferSlot::Unallocated,
-            Some(Self {
-                in_flight: None, ..
-            }) => DoubleBufferSlot::Idle,
-            Some(Self {
-                in_flight: Some(ticket),
-                ..
-            }) => DoubleBufferSlot::InFlight(*ticket),
-        }
-    }
-}
-
-struct RolePool {
-    pool: vk::CommandPool,
-    slots: [Option<CommandSlot>; 2],
-}
-
-impl RolePool {
-    fn new(device: &ash::Device, family_index: u32) -> Result<Self, VulkanError> {
-        let info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(family_index)
-            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        // SAFETY: `device` is a live logical device and `family_index` was enabled at device creation.
-        let pool = unsafe { device.create_command_pool(&info, None) }
-            .map_err(|err| VulkanError::driver(GfxOperation::CreateCommandPool, err))?;
-        Ok(Self {
-            pool,
-            slots: [None, None],
-        })
-    }
-
-    fn acquire_slot(
-        &mut self,
-        device: &ash::Device,
-        completion: &CompletionEngine,
-        timestamp_config: TimestampQueryConfig,
-        timestamps_enabled: bool,
-        completed_timestamps: &mut Vec<PipelineTimestampSample>,
-    ) -> Result<QueueStep<&mut CommandSlot>, VulkanError> {
-        let states = [
-            CommandSlot::state(self.slots[0].as_ref()),
-            CommandSlot::state(self.slots[1].as_ref()),
-        ];
-        let idx = match select_double_buffer_slot(states, |ticket| completion.is_completed(ticket))?
-        {
-            SlotAcquisition::Reuse(idx) | SlotAcquisition::Allocate(idx) => idx,
-            SlotAcquisition::Wait(ticket) => return Ok(QueueStep::Wait(ticket)),
-        };
-        let slot_entry = match idx {
-            SlotIndex::Front => &mut self.slots[0],
-            SlotIndex::Back => &mut self.slots[1],
-        };
-        let slot = match slot_entry {
-            Some(slot) => {
-                match slot_timestamp_action(
-                    slot.timestamps.has_recorded_spans(),
-                    timestamps_enabled,
-                    slot.in_flight.is_some(),
-                ) {
-                    SlotTimestampAction::None => {}
-                    SlotTimestampAction::Harvest => {
-                        slot.timestamps.harvest_completed(
-                            device,
-                            timestamp_config,
-                            completed_timestamps,
-                        );
-                    }
-                    SlotTimestampAction::Reset => slot.timestamps.reset_recorded(),
-                }
-                slot.in_flight = None;
-                slot.descriptor_arena.reset_used(device)?;
-                // SAFETY: Vulkan FFI (`vkResetCommandBuffer`) is unavoidable via `ash::Device`; previous submission on `slot.cmd_buf` completed and `self.pool` was created with `RESET_COMMAND_BUFFER`.
-                unsafe {
-                    device.reset_command_buffer(slot.cmd_buf, vk::CommandBufferResetFlags::empty())
-                }
-                .map_err(|err| VulkanError::driver(GfxOperation::RecordCommands, err))?;
-                slot
-            }
-            empty @ None => {
-                let alloc_info = vk::CommandBufferAllocateInfo::default()
-                    .command_pool(self.pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1);
-                // SAFETY: `self.pool` belongs to `device` and access is serialized by the memory actor.
-                let bufs = unsafe { device.allocate_command_buffers(&alloc_info) }
-                    .map_err(|err| VulkanError::driver(GfxOperation::CreateCommandPool, err))?;
-                let Some(&cmd_buf) = bufs.first() else {
-                    return Err(VulkanError::driver(
-                        GfxOperation::CreateCommandPool,
-                        vk::Result::ERROR_OUT_OF_HOST_MEMORY,
-                    ));
-                };
-                empty.insert(CommandSlot {
-                    cmd_buf,
-                    in_flight: None,
-                    descriptor_arena: DescriptorPoolArena::new(),
-                    timestamps: SlotTimestamps::new(),
-                })
-            }
-        };
-        Ok(QueueStep::Done(slot))
-    }
-
-    fn harvest_completed_timestamps(
-        &mut self,
-        device: &ash::Device,
-        completion: &CompletionEngine,
-        timestamp_config: TimestampQueryConfig,
-        out: &mut Vec<PipelineTimestampSample>,
-    ) -> Result<(), VulkanError> {
-        if !timestamp_config.is_supported() {
-            return Ok(());
-        }
-        for slot in self.slots.iter_mut().flatten() {
-            if !slot.timestamps.has_recorded_spans() {
-                continue;
-            }
-            let Some(ticket) = slot.in_flight else {
-                slot.timestamps.reset_recorded();
-                continue;
-            };
-            if completion.is_completed(ticket)? {
-                slot.timestamps
-                    .harvest_completed(device, timestamp_config, out);
-            }
-        }
-        Ok(())
-    }
-
-    fn destroy(&mut self, device: &ash::Device) {
-        for slot in &mut self.slots {
-            if let Some(mut slot) = slot.take() {
-                slot.timestamps.destroy(device);
-                slot.descriptor_arena.destroy(device);
-            }
-        }
-        if self.pool != vk::CommandPool::null() {
-            // SAFETY: Device is idle during shutdown before destroying command pools.
-            unsafe { device.destroy_command_pool(self.pool, None) };
-            self.pool = vk::CommandPool::null();
-        }
-    }
-}
 
 pub struct SubmitResources<'a> {
     pub allocator: &'a mut VulkanAllocator,
@@ -200,13 +45,14 @@ pub struct CommandSubmitterConfig {
 }
 
 pub struct CommandSubmitter {
-    graphics_pool: RolePool,
-    transfer_pool: Option<RolePool>,
+    graphics_pool: CommandSlotRing,
+    transfer_pool: Option<CommandSlotRing>,
     default_sampler: vk::Sampler,
     samplers: SamplerCache,
     config: CommandSubmitterConfig,
     timestamps_enabled: bool,
     completed_timestamps: Vec<PipelineTimestampSample>,
+    timing: Arc<SubmissionTimingCounters>,
 }
 
 impl CommandSubmitter {
@@ -216,11 +62,13 @@ impl CommandSubmitter {
         transfer_family: u32,
         config: CommandSubmitterConfig,
     ) -> Result<Self, VulkanError> {
-        let mut graphics_pool = RolePool::new(device, graphics_family)?;
+        let mut graphics_pool =
+            CommandSlotRing::new(device, graphics_family, config.timestamp_query)?;
         let mut transfer_pool = if transfer_family == graphics_family {
             None
         } else {
-            match RolePool::new(device, transfer_family) {
+            match CommandSlotRing::new(device, transfer_family, TimestampQueryConfig::unsupported())
+            {
                 Ok(pool) => Some(pool),
                 Err(err) => {
                     graphics_pool.destroy(device);
@@ -255,7 +103,25 @@ impl CommandSubmitter {
             config,
             timestamps_enabled: false,
             completed_timestamps: Vec::new(),
+            timing: Arc::default(),
         })
+    }
+
+    pub(crate) fn timing(&self) -> Arc<SubmissionTimingCounters> {
+        Arc::clone(&self.timing)
+    }
+
+    pub fn harvest_completed_busy_timings(
+        &mut self,
+        device: &ash::Device,
+        completion: &CompletionEngine,
+    ) -> Result<(), VulkanError> {
+        self.graphics_pool
+            .harvest_completed_busy_timings(device, completion, &self.timing)?;
+        if let Some(transfer_pool) = self.transfer_pool.as_mut() {
+            transfer_pool.harvest_completed_busy_timings(device, completion, &self.timing)?;
+        }
+        Ok(())
     }
 
     pub fn set_pipeline_timestamps_enabled(&mut self, enabled: bool) {
@@ -326,13 +192,14 @@ impl CommandSubmitter {
             .resource_heaps
             .reap_retired(ctx.device, ctx.completion)?;
         let timestamps_enabled = self.timestamps_enabled;
-        let slot = match pool.acquire_slot(
-            ctx.device,
-            ctx.completion,
-            config.timestamp_query,
+        let slot = match pool.acquire_slot(&mut SlotAcquireContext {
+            device: ctx.device,
+            completion: ctx.completion,
+            timestamp_config: config.timestamp_query,
             timestamps_enabled,
-            &mut self.completed_timestamps,
-        )? {
+            completed_timestamps: &mut self.completed_timestamps,
+            timing: &self.timing,
+        })? {
             QueueStep::Done(slot) => slot,
             QueueStep::Wait(ticket) => return Ok(QueueStep::Wait(ticket)),
         };
@@ -367,6 +234,7 @@ impl CommandSubmitter {
             ops,
             wait_tickets,
             timestamps: &mut slot.timestamps,
+            busy_queries: &slot.busy_queries,
             timestamp_config: config.timestamp_query,
             record_timestamps: timestamps_enabled,
         };
@@ -379,6 +247,7 @@ impl CommandSubmitter {
                 .submit_command_buffer_with_waits(role, cmd_buf, outcome.all_waits),
         )?;
         slot.in_flight = Some(ticket);
+        slot.busy_pending = true;
         for (handle, layout) in outcome.final_layouts {
             if let Ok(record) = resources.images.get_mut(handle) {
                 record.current_layout = layout;

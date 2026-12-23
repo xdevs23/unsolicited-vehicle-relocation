@@ -11,6 +11,7 @@ pub mod guest_clock;
 pub mod input;
 pub mod io_stream;
 pub mod memory;
+pub mod submit_detail;
 pub mod surface;
 pub mod telemetry;
 
@@ -48,6 +49,7 @@ pub use memory::{
     PhysicalPageStoreConsumer, PhysicalPageStoreConsumerSlot, PhysicalPageStoreSlot,
     WrittenVirtualRanges,
 };
+pub use submit_detail::{SubmitDetail, SubmitSubStage};
 pub use surface::{
     LinearSubresourcePitch, SurfaceDesc, SurfaceLayout, SurfaceLayoutCalculator,
     SurfaceLayoutCalculatorConsumer, SurfaceLayoutCalculatorConsumerSlot,

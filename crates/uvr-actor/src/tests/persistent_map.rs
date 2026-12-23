@@ -351,3 +351,29 @@ fn published_map_scales_across_twelve_thousand_inserts_and_removals() {
     assert!(reader.is_empty());
     assert_eq!(full_snap.len(), count_usize);
 }
+
+#[test]
+fn range_from_floor_starts_at_the_greatest_key_not_above_the_bound() {
+    let mut rng = XorShift64::new(0x0123_4567_89AB_CDEF);
+    let mut actual: PersistentMap<u32, u32> = PersistentMap::new();
+    let mut expected: BTreeMap<u32, u32> = BTreeMap::new();
+    assert_eq!(actual.range_from_floor(&5).next(), None);
+    for _ in 0..3_000 {
+        let key = rng.next_range(4_000) * 4;
+        if rng.next_range(4) == 0 {
+            assert_eq!(actual.remove(&key), expected.remove(&key));
+        } else {
+            assert_eq!(actual.insert(key, !key), expected.insert(key, !key));
+        }
+    }
+    for bound in 0..16_100u32 {
+        let floor = expected
+            .range(..=bound)
+            .next_back()
+            .map_or(bound, |(&key, _)| key);
+        let want: Vec<(&u32, &u32)> = expected.range(floor..).take(40).collect();
+        let got: Vec<(&u32, &u32)> = actual.range_from_floor(&bound).take(40).collect();
+        assert_eq!(got, want, "bound {bound}");
+    }
+    assert_eq!(actual.range_from_floor(&0).count(), expected.len());
+}

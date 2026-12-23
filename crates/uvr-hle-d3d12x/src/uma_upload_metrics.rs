@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_runtime_core::{DxMetricKind, PhysicalPageStore, UmaSyncCounter, UmaUploadSource};
+use uvr_runtime_core::{
+    DxMetricKind, PhysicalPageStore, SubmitDetail, SubmitSubStage, UmaSyncCounter, UmaUploadSource,
+};
 
 use crate::buffer_dirty_track::UmaDirtyTracker;
-use crate::state::D3D12XInner;
+use crate::state::{D3D12XInner, ObjectTables};
+use crate::state_services::D3D12XServices;
 use crate::submit_profile::record_nonzero;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -132,13 +135,69 @@ pub(crate) fn record_dirty_tracker_state(
     record_nonzero(
         inner,
         DxMetricKind::UmaSync(UmaSyncCounter::DirtyLogEvictions),
-        tracker.map_or(0, UmaDirtyTracker::take_dirty_log_evictions),
+        tracker.map_or(0, |tracker| tracker.telemetry().take_log_evictions()),
+    );
+    if let Some(telemetry) = tracker.map(UmaDirtyTracker::telemetry) {
+        for (sub_stage, elapsed) in [
+            (
+                SubmitSubStage::DirtyPlanDirtyScan,
+                telemetry.take_scan_time(),
+            ),
+            (
+                SubmitSubStage::DirtyPlanEpochWalk,
+                telemetry.take_epoch_walk_time(),
+            ),
+        ] {
+            record_nonzero(
+                inner,
+                DxMetricKind::SubmitDetail(SubmitDetail::SubStageMicros(sub_stage)),
+                u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+            );
+        }
+    }
+    record_nonzero(
+        inner,
+        DxMetricKind::SubmitDetail(SubmitDetail::XmemReadActorCalls),
+        page_store.map_or(0, PhysicalPageStore::take_read_actor_calls),
     );
     record_nonzero(
         inner,
         DxMetricKind::UmaSync(UmaSyncCounter::RemapSamePfnSkippedPages),
         page_store.map_or(0, PhysicalPageStore::take_same_pfn_skipped_pages),
     );
+}
+
+pub(crate) fn record_raw_span_resident_bytes(services: &D3D12XServices, tables: &ObjectTables) {
+    let total_resident_bytes: u64 = tables
+        .devices
+        .values()
+        .map(|dev| dev.raw_uma_heap_buffers.resident_bytes())
+        .sum();
+    services.record_dx_metric(
+        DxMetricKind::SubmitDetail(SubmitDetail::RawSpansResidentBytes),
+        total_resident_bytes,
+    );
+}
+
+pub(crate) fn record_raw_span_activity(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+) {
+    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
+        return;
+    };
+    let activity = dev.raw_uma_heap_buffers.take_activity();
+    for (detail, count) in [
+        (SubmitDetail::RawSpansCreated, activity.created),
+        (SubmitDetail::RawSpansEvictedLru, activity.evicted_lru),
+        (SubmitDetail::RawSpansEvictedUnmap, activity.evicted_unmap),
+    ] {
+        if count > 0 {
+            services.record_dx_metric(DxMetricKind::SubmitDetail(detail), count);
+        }
+    }
+    record_raw_span_resident_bytes(services, tables);
 }
 
 #[cfg(test)]

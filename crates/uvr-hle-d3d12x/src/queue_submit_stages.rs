@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use uvr_gfx_core::{BufferHandle, QueueRole};
 use uvr_runtime_core::SubmitStage;
@@ -77,6 +78,7 @@ pub(crate) fn prepare_execution_submission(
             )
         },
     )?;
+    let snapshot_requested_at = Instant::now();
     let mut snapshot = profile.time(SubmitStage::DirtyPlan, || {
         inner.tables.snapshot_submit_prep(
             dev_handle,
@@ -86,6 +88,9 @@ pub(crate) fn prepare_execution_submission(
             readability.map_version(),
         )
     })?;
+    profile
+        .detail()
+        .add_snapshot_timing(snapshot_requested_at, &snapshot.timing);
     if live_guest_mem && !snapshot.pooled_raw_uma.is_empty() {
         snapshot.pooled_raw_uma.retain_readable(&readability)?;
     }
@@ -119,6 +124,7 @@ pub(crate) fn prepare_execution_submission(
         new_uma_staging,
         resolved_flushes,
         preupload,
+        page_store: readability.shared_page_store(inner),
     };
     let translated = profile.time(SubmitStage::Translate, || {
         inner.tables.translate_submit_execution(translate_input)

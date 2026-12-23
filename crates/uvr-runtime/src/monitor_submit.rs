@@ -7,6 +7,7 @@ use serde::Serialize;
 use uvr_runtime_core::{SubmitStage, UmaSyncCounter};
 
 use crate::monitor_metrics::add_counter;
+use crate::monitor_submit_detail::{SubmitDetailCounters, SubmitDetailTotals};
 
 #[derive(Default)]
 pub(crate) struct SubmitCounters {
@@ -25,6 +26,7 @@ pub(crate) struct SubmitCounters {
     remap_same_pfn_skipped_pages: AtomicU64,
     heap_span_bytes_no_digest: AtomicU64,
     heap_span_bytes_content_changed: AtomicU64,
+    pub(crate) detail: SubmitDetailCounters,
 }
 
 impl SubmitCounters {
@@ -74,6 +76,7 @@ impl SubmitCounters {
             remap_same_pfn_skipped_pages: load(&self.remap_same_pfn_skipped_pages),
             heap_span_bytes_no_digest: load(&self.heap_span_bytes_no_digest),
             heap_span_bytes_content_changed: load(&self.heap_span_bytes_content_changed),
+            detail: self.detail.snapshot(),
         }
     }
 }
@@ -95,6 +98,8 @@ pub(crate) struct SubmitTotals {
     pub(crate) remap_same_pfn_skipped_pages: u64,
     pub(crate) heap_span_bytes_no_digest: u64,
     pub(crate) heap_span_bytes_content_changed: u64,
+    #[serde(flatten)]
+    pub(crate) detail: SubmitDetailTotals,
 }
 
 #[cfg(test)]

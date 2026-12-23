@@ -2,17 +2,25 @@
 
 use std::io;
 use std::num::NonZeroUsize;
-use std::panic;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::thread;
 
-use crate::affinity::{host_parallelism, restore_host_affinity};
+use crate::affinity::host_parallelism;
 use crate::error::SpawnError;
+use crate::fork_join_workers::run_lanes;
+use crate::sync::lock_unpoisoned;
 
 #[must_use]
 pub fn default_parallelism() -> NonZeroUsize {
     host_parallelism()
+}
+
+fn in_index_order<R>(mut indexed_results: Vec<(usize, R)>) -> Vec<R> {
+    indexed_results.sort_unstable_by_key(|&(index, _)| index);
+    indexed_results
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect()
 }
 
 pub fn fork_join<A, B, FA, FB>(left: FA, right: FB) -> Result<(A, B), SpawnError>
@@ -21,38 +29,28 @@ where
     FB: FnOnce() -> B,
     A: Send,
 {
-    thread::scope(|scope| {
-        let (tx, rx) = mpsc::sync_channel::<FA>(1);
-        match thread::Builder::new().spawn_scoped(scope, move || {
-            restore_host_affinity();
-            rx.recv().map(|job| job())
-        }) {
-            Ok(left_handle) => {
-                let unsent = match tx.send(left) {
-                    Ok(()) => None,
-                    Err(mpsc::SendError(job)) => Some(job),
-                };
-                let right_value = right();
-                match left_handle.join() {
-                    Ok(Ok(left_value)) => Ok((left_value, right_value)),
-                    Ok(Err(_)) => match unsent {
-                        Some(job) => Ok((job(), right_value)),
-                        None => Err(SpawnError::ThreadSpawn {
-                            source: io::Error::other("fork_join worker dropped job channel"),
-                        }),
-                    },
-                    Err(payload) => panic::resume_unwind(payload),
-                }
-            }
-            Err(err) => {
-                drop(tx);
-                eprintln!("uvr-actor: fork_join spawn failed, running serially: {err}");
-                let left_value = left();
-                let right_value = right();
-                Ok((left_value, right_value))
-            }
+    let left_job = Mutex::new(Some(left));
+    let left_value = Mutex::new(None);
+    let run_left = |_lane: usize| {
+        let job = lock_unpoisoned(&left_job).take();
+        if let Some(job) = job {
+            let value = job();
+            *lock_unpoisoned(&left_value) = Some(value);
         }
-    })
+    };
+    let right_value = run_lanes(1, &run_left, |dispatch| {
+        if let Some(err) = dispatch.refusal {
+            eprintln!("uvr-actor: fork_join spawn failed, running serially: {err}");
+            run_left(0);
+        }
+        right()
+    });
+    let left_value = lock_unpoisoned(&left_value).take();
+    left_value
+        .map(|left_value| (left_value, right_value))
+        .ok_or_else(|| SpawnError::ThreadSpawn {
+            source: io::Error::other("fork_join worker dropped its job"),
+        })
 }
 
 pub fn fork_join_all<T, R, F>(
@@ -77,46 +75,29 @@ where
     for (index, item) in items.into_iter().enumerate() {
         buckets[index % lane_count].push((index, item));
     }
-
-    let mut bucket_iter = buckets.into_iter();
-    let local_bucket = bucket_iter.next().unwrap_or_default();
-    let remote_buckets: Vec<Vec<(usize, T)>> = bucket_iter.collect();
-
-    let mut indexed_results: Vec<(usize, R)> = thread::scope(|scope| {
-        let op = &operation;
-        let mut handles = Vec::with_capacity(remote_buckets.len());
-        for bucket in remote_buckets {
-            let handle = thread::Builder::new()
-                .spawn_scoped(scope, move || {
-                    restore_host_affinity();
-                    bucket
-                        .into_iter()
-                        .map(|(index, item)| (index, op(item)))
-                        .collect::<Vec<(usize, R)>>()
-                })
-                .map_err(|source| SpawnError::ThreadSpawn { source })?;
-            handles.push(handle);
-        }
-
-        let mut combined: Vec<(usize, R)> = local_bucket
+    let run_bucket = |bucket: Vec<(usize, T)>| -> Vec<(usize, R)> {
+        bucket
             .into_iter()
-            .map(|(index, item)| (index, op(item)))
-            .collect();
+            .map(|(index, item)| (index, operation(item)))
+            .collect()
+    };
 
-        for handle in handles {
-            match handle.join() {
-                Ok(mut part) => combined.append(&mut part),
-                Err(payload) => panic::resume_unwind(payload),
-            }
-        }
-        Ok(combined)
+    let mut buckets = buckets.into_iter();
+    let local_bucket = buckets.next().unwrap_or_default();
+    let remote_buckets: Vec<Mutex<Vec<(usize, T)>>> = buckets.map(Mutex::new).collect();
+    let remote_results = Mutex::new(Vec::new());
+    let run_remote = |lane: usize| {
+        let bucket = std::mem::take(&mut *lock_unpoisoned(&remote_buckets[lane]));
+        let mut part = run_bucket(bucket);
+        lock_unpoisoned(&remote_results).append(&mut part);
+    };
+    let mut combined = run_lanes(remote_buckets.len(), &run_remote, |dispatch| {
+        dispatch
+            .refusal
+            .map_or_else(|| Ok(run_bucket(local_bucket)), Err)
     })?;
-
-    indexed_results.sort_by_key(|(index, _)| *index);
-    Ok(indexed_results
-        .into_iter()
-        .map(|(_, value)| value)
-        .collect())
+    combined.append(&mut lock_unpoisoned(&remote_results));
+    Ok(in_index_order(combined))
 }
 
 fn drain_indexed<R, F>(cursor: &AtomicUsize, count: usize, op: &F) -> Vec<(usize, R)>
@@ -152,40 +133,20 @@ where
     }
 
     let next_index = AtomicUsize::new(0);
-    let mut indexed_results: Vec<(usize, R)> = thread::scope(|scope| {
-        let op = &operation;
-        let cursor = &next_index;
-        let mut handles = Vec::with_capacity(lane_count - 1);
-        for _ in 1..lane_count {
-            match thread::Builder::new().spawn_scoped(scope, move || {
-                restore_host_affinity();
-                drain_indexed(cursor, count, op)
-            }) {
-                Ok(handle) => handles.push(handle),
-                Err(err) => {
-                    eprintln!(
-                        "uvr-actor: fork_join_indexed helper spawn failed ({} of {} lanes active): {err}",
-                        handles.len() + 1,
-                        lane_count,
-                    );
-                    break;
-                }
-            }
+    let remote_results = Mutex::new(Vec::new());
+    let drain_remote = |_lane: usize| {
+        let mut part = drain_indexed(&next_index, count, &operation);
+        lock_unpoisoned(&remote_results).append(&mut part);
+    };
+    let mut combined = run_lanes(lane_count - 1, &drain_remote, |dispatch| {
+        if let Some(err) = dispatch.refusal {
+            eprintln!(
+                "uvr-actor: fork_join_indexed helper spawn failed ({} of {lane_count} lanes active): {err}",
+                dispatch.helper_lanes + 1,
+            );
         }
-
-        let mut combined = drain_indexed(cursor, count, op);
-        for handle in handles {
-            match handle.join() {
-                Ok(mut part) => combined.append(&mut part),
-                Err(payload) => panic::resume_unwind(payload),
-            }
-        }
-        combined
+        drain_indexed(&next_index, count, &operation)
     });
-
-    indexed_results.sort_by_key(|(index, _)| *index);
-    Ok(indexed_results
-        .into_iter()
-        .map(|(_, value)| value)
-        .collect())
+    combined.append(&mut lock_unpoisoned(&remote_results));
+    Ok(in_index_order(combined))
 }

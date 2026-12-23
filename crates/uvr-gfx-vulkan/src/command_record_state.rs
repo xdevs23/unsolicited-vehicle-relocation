@@ -20,6 +20,7 @@ use crate::queue_tickets::QueueTicketSet;
 use crate::resource_heap_set::ResourceHeapSetPool;
 use crate::sampler::{SamplerCache, SamplerDeviceCaps};
 use crate::sampler_heap_set::SamplerHeapSetPool;
+use crate::submission_timing::SlotBusyQueries;
 use crate::sync::CompletionEngine;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +101,7 @@ pub struct RecordCommandArgs<'a> {
     pub ops: &'a [RecordedGpuOp],
     pub wait_tickets: &'a [SubmissionTicket],
     pub timestamps: &'a mut SlotTimestamps,
+    pub(crate) busy_queries: &'a SlotBusyQueries,
     pub timestamp_config: TimestampQueryConfig,
     pub record_timestamps: bool,
 }

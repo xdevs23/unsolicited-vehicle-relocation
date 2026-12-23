@@ -228,6 +228,16 @@ fn build_sub_run_plans(
     log: &DirtyTrackLogState,
     aliased_ranges: Option<&[(u64, u64)]>,
 ) -> HashMap<(usize, usize), Vec<PlannedSubRun>> {
+    log.telemetry
+        .time_epoch_walk(|| walk_sub_run_epochs(runs, pending_plans, log, aliased_ranges))
+}
+
+fn walk_sub_run_epochs(
+    runs: &[LiveUmaRunInput],
+    pending_plans: Vec<PendingRunArmPlan>,
+    log: &DirtyTrackLogState,
+    aliased_ranges: Option<&[(u64, u64)]>,
+) -> HashMap<(usize, usize), Vec<PlannedSubRun>> {
     let snap_epoch = log.current_epoch;
     let mut planned = HashMap::with_capacity(pending_plans.len());
     for plan in pending_plans {
@@ -352,13 +362,15 @@ pub(super) fn plan_live_uma_start(
 
     let mut scanned_dirty = Vec::new();
     let mut fallback_vas = Vec::new();
-    let discovered_splits = scan_va_clusters(
-        page_tracker,
-        &scan_vas,
-        &log.non_wp_split_vas,
-        &mut scanned_dirty,
-        &mut fallback_vas,
-    );
+    let discovered_splits = log.telemetry.time_scan(|| {
+        scan_va_clusters(
+            page_tracker,
+            &scan_vas,
+            &log.non_wp_split_vas,
+            &mut scanned_dirty,
+            &mut fallback_vas,
+        )
+    });
     for split_va in discovered_splits {
         log.record_non_wp_split(split_va);
     }

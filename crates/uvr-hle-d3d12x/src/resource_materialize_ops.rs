@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use uvr_runtime_core::PhysicalPageStore;
+use uvr_runtime_core::{PhysicalPageStore, SubmitSubStage};
 
 use crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER;
 use crate::descriptor_table_cache::DescriptorTableCache;
@@ -321,19 +321,25 @@ pub(crate) fn materialize_recorded_ops_resources(
     live_guest_mem: bool,
     readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<UncoveredHeapStaging, D3D12XError> {
+    let detail = readability.profile().detail();
     let UnmaterializedOps {
         resource_handles: pending,
         uncovered_raw_slices,
-    } = inner.tables.collect_unmaterialized_ops(
-        dev_handle,
-        Arc::clone(&recorded_ops),
-        live_guest_mem,
-    )?;
-    match pending.as_slice() {
-        [] => {}
-        [handle] => ensure_resource_backing_gpu(inner, *handle)?,
-        _ => materialize_resource_batch(inner, pending)?,
-    }
+    } = detail.time(SubmitSubStage::MaterializeScanOps, || {
+        inner.tables.collect_unmaterialized_ops(
+            dev_handle,
+            Arc::clone(&recorded_ops),
+            live_guest_mem,
+            readability.shared_page_store(inner),
+        )
+    })?;
+    detail.time(SubmitSubStage::MaterializeAllocBuffers, || {
+        match pending.as_slice() {
+            [] => Ok(()),
+            [handle] => ensure_resource_backing_gpu(inner, *handle),
+            _ => materialize_resource_batch(inner, pending),
+        }
+    })?;
     if live_guest_mem {
         materialize_resource_heap_raw_uma_spans(
             inner,

@@ -4,10 +4,9 @@ use std::num::NonZeroU64;
 
 use uvr_gfx_core::{GfxError, QueueRole, SubmissionTicket, TimelinePoint};
 
-use super::DoubleBufferSlot::{Idle, InFlight, Unallocated};
-use super::SlotIndex::{Back, Front};
 use super::{
-    SlotAcquisition, SlotTimestampAction, select_double_buffer_slot, slot_timestamp_action,
+    SlotAcquisition, SlotTimestampAction, acquire_or_grow_slot, select_command_slot,
+    slot_timestamp_action,
 };
 
 fn ticket(raw: u64) -> SubmissionTicket {
@@ -21,70 +20,86 @@ fn ticket(raw: u64) -> SubmissionTicket {
 }
 
 #[test]
-fn allocates_front_then_back_then_waits_for_oldest_ticket() {
+fn grows_by_doubling_until_the_cap_then_waits_for_the_oldest_ticket() {
     let never_done = |_: SubmissionTicket| -> Result<bool, GfxError> { Ok(false) };
-
+    let mut in_flight: Vec<Option<SubmissionTicket>> = Vec::new();
+    let mut grown_to = Vec::new();
+    let mut next_ticket = 1u64;
+    loop {
+        match select_command_slot(in_flight.iter().copied(), never_done) {
+            Ok(SlotAcquisition::Grow { additional, .. }) => {
+                for _ in 0..additional {
+                    in_flight.push(Some(ticket(next_ticket)));
+                    next_ticket += 1;
+                }
+                grown_to.push(in_flight.len());
+            }
+            other => {
+                assert_eq!(other, Ok(SlotAcquisition::Wait(ticket(1))));
+                break;
+            }
+        }
+    }
+    assert_eq!(grown_to, [4, 8, 16, 32, 64]);
+    in_flight[0] = Some(ticket(900));
+    in_flight[17] = Some(ticket(901));
     assert_eq!(
-        select_double_buffer_slot([Unallocated, Unallocated], never_done),
-        Ok(SlotAcquisition::Allocate(Front))
-    );
-    assert_eq!(
-        select_double_buffer_slot([InFlight(ticket(1)), Unallocated], never_done),
-        Ok(SlotAcquisition::Allocate(Back))
-    );
-    assert_eq!(
-        select_double_buffer_slot([Unallocated, InFlight(ticket(1))], never_done),
-        Ok(SlotAcquisition::Allocate(Front))
-    );
-    assert_eq!(
-        select_double_buffer_slot([InFlight(ticket(1)), InFlight(ticket(2))], never_done),
-        Ok(SlotAcquisition::Wait(ticket(1)))
-    );
-    assert_eq!(
-        select_double_buffer_slot([InFlight(ticket(3)), InFlight(ticket(2))], never_done),
+        select_command_slot(in_flight, never_done),
         Ok(SlotAcquisition::Wait(ticket(2)))
     );
 }
 
 #[test]
-fn reuses_completed_slot_immediately_without_waiting_or_allocating() {
-    let completed_at_1 = |t: SubmissionTicket| -> Result<bool, GfxError> { Ok(t == ticket(1)) };
+fn reuses_the_oldest_completed_slot_instead_of_growing() {
+    let completed_through_3 =
+        |t: SubmissionTicket| -> Result<bool, GfxError> { Ok(t.point <= ticket(3).point) };
     assert_eq!(
-        select_double_buffer_slot([InFlight(ticket(1)), InFlight(ticket(2))], completed_at_1),
-        Ok(SlotAcquisition::Reuse(Front))
+        select_command_slot(
+            [5, 3, 4, 2].map(|raw| Some(ticket(raw))),
+            completed_through_3
+        ),
+        Ok(SlotAcquisition::Reuse(3))
     );
     assert_eq!(
-        select_double_buffer_slot([Unallocated, InFlight(ticket(1))], completed_at_1),
-        Ok(SlotAcquisition::Reuse(Back))
-    );
-
-    let completed_at_2 = |t: SubmissionTicket| -> Result<bool, GfxError> { Ok(t == ticket(2)) };
-    assert_eq!(
-        select_double_buffer_slot([InFlight(ticket(3)), InFlight(ticket(2))], completed_at_2),
-        Ok(SlotAcquisition::Reuse(Back))
+        select_command_slot(
+            [5, 6, 4, 7].map(|raw| Some(ticket(raw))),
+            completed_through_3
+        ),
+        Ok(SlotAcquisition::Grow {
+            additional: 4,
+            fallback_wait: Some(ticket(4)),
+        })
     );
 }
 
 #[test]
-fn reuses_idle_slot_before_allocating_and_propagates_completion_errors() {
+fn growth_oom_falls_back_to_waiting_for_oldest_ticket_unless_no_slots_exist() {
     let never_done = |_: SubmissionTicket| -> Result<bool, GfxError> { Ok(false) };
-    assert_eq!(
-        select_double_buffer_slot([Idle, Unallocated], never_done),
-        Ok(SlotAcquisition::Reuse(Front))
-    );
-    assert_eq!(
-        select_double_buffer_slot([Unallocated, Idle], never_done),
-        Ok(SlotAcquisition::Reuse(Back))
-    );
-    assert_eq!(
-        select_double_buffer_slot([InFlight(ticket(1)), Idle], never_done),
-        Ok(SlotAcquisition::Reuse(Back))
-    );
+    let oom = GfxError::OutOfDeviceMemory {
+        requested_bytes: 4096,
+        available_bytes: Some(0),
+    };
+    let selection = select_command_slot([5, 6, 4, 7].map(|raw| Some(ticket(raw))), never_done)
+        .unwrap_or_else(|err| panic!("selection failed: {err}"));
+    let fallback = acquire_or_grow_slot(selection, |_| Err(oom.clone()));
+    assert_eq!(fallback, Ok(Err(ticket(4))));
 
+    let empty_selection = select_command_slot(std::iter::empty(), never_done)
+        .unwrap_or_else(|err| panic!("empty selection failed: {err}"));
+    let empty_oom = acquire_or_grow_slot(empty_selection, |_| Err(oom.clone()));
+    assert_eq!(empty_oom, Err(oom));
+}
+
+#[test]
+fn reuses_an_idle_slot_without_asking_for_completion_and_propagates_errors() {
     let failed =
         |_: SubmissionTicket| -> Result<bool, GfxError> { Err(GfxError::CompletionActorStopped) };
     assert_eq!(
-        select_double_buffer_slot([InFlight(ticket(1)), InFlight(ticket(2))], failed),
+        select_command_slot([Some(ticket(1)), None], failed),
+        Ok(SlotAcquisition::Reuse(1))
+    );
+    assert_eq!(
+        select_command_slot([Some(ticket(1)), Some(ticket(2))], failed),
         Err(GfxError::CompletionActorStopped)
     );
 }

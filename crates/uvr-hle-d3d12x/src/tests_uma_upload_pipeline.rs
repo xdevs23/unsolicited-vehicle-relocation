@@ -452,6 +452,7 @@ fn concurrent_preupload_and_resolve_source_flushes_preserves_outputs_without_dea
             new_uma_staging: None,
             resolved_flushes,
             preupload,
+            page_store: None,
         })
     else {
         panic!("translate_submit_execution must succeed");

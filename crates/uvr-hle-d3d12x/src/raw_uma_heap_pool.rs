@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "raw_uma_heap_evict.rs"]
+mod evict;
+
 use std::collections::BTreeMap;
 
 use uvr_gfx_core::{BufferHandle, GpuCapabilities};
 
+pub(crate) use self::evict::{BoundSpanCap, RawSpanActivity};
 use crate::buffer_dirty_track::overlaps_sorted;
 use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_SIZE, coalesce_page_ranges};
 use crate::uma_image_chunks::uma_image_chunk_budget_bytes;
@@ -15,11 +19,12 @@ pub(crate) struct RawUmaHeapSpan {
     pub buffer: BufferHandle,
 }
 
-#[derive(Clone, Copy)]
 struct PooledSpan {
     insert_order: u64,
     last_used_submit: u64,
+    last_used_frame: u64,
     in_resource_heap: bool,
+    unmapped: Vec<(u64, u64)>,
     span: RawUmaHeapSpan,
 }
 
@@ -46,7 +51,10 @@ pub(crate) struct RawUmaHeapBufferPool {
     max_extra_span_bytes: u64,
     next_insert_order: u64,
     submit_gen: u64,
+    frame: u64,
     bound_only_bytes: u64,
+    resident_bytes: u64,
+    activity: RawSpanActivity,
 }
 
 impl RawUmaHeapBufferPool {
@@ -62,6 +70,10 @@ impl RawUmaHeapBufferPool {
 
     pub(crate) fn advance_submit_gen(&mut self) {
         self.submit_gen = self.submit_gen.saturating_add(1);
+    }
+
+    pub(crate) const fn advance_frame(&mut self) {
+        self.frame = self.frame.saturating_add(1);
     }
 
     fn extra_spans_reaching(&self, start: u64, end: u64) -> impl Iterator<Item = &PooledSpan> {
@@ -130,9 +142,10 @@ impl RawUmaHeapBufferPool {
         size: u64,
     ) -> Option<RawUmaHeapSpan> {
         let loc = self.find_covering_locator(gpu_va, size)?;
-        let submit_gen = self.submit_gen;
+        let (submit_gen, frame) = (self.submit_gen, self.frame);
         let pooled = self.get_mut_by_locator(loc)?;
         pooled.last_used_submit = submit_gen;
+        pooled.last_used_frame = frame;
         Some(pooled.span)
     }
 
@@ -193,9 +206,13 @@ impl RawUmaHeapBufferPool {
         let pooled = PooledSpan {
             insert_order,
             last_used_submit: self.submit_gen,
+            last_used_frame: self.frame,
             in_resource_heap,
+            unmapped: Vec::new(),
             span,
         };
+        self.resident_bytes = self.resident_bytes.saturating_add(span.byte_size);
+        self.activity.created += 1;
         if !in_resource_heap {
             self.bound_only_bytes = self.bound_only_bytes.saturating_add(span.byte_size);
         }
@@ -216,90 +233,6 @@ impl RawUmaHeapBufferPool {
             .map(|pooled| pooled.span.byte_size)
             .max()
             .unwrap_or(0);
-    }
-
-    pub(crate) fn remove_bound_only_overlapping(
-        &mut self,
-        sorted_ranges: &[(u64, u64)],
-    ) -> Vec<BufferHandle> {
-        if sorted_ranges.is_empty() || self.bound_only_bytes == 0 {
-            return Vec::new();
-        }
-        let mut removed = Vec::new();
-        let mut removed_bytes = 0u64;
-        self.spans.retain(|_, pooled| {
-            if !pooled.in_resource_heap
-                && overlaps_sorted(sorted_ranges, pooled.span.base_va, pooled.end())
-            {
-                removed.push(pooled.span.buffer);
-                removed_bytes = removed_bytes.saturating_add(pooled.span.byte_size);
-                false
-            } else {
-                true
-            }
-        });
-        let extra_before = self.extra_spans.len();
-        self.extra_spans.retain(|_, pooled| {
-            if !pooled.in_resource_heap
-                && overlaps_sorted(sorted_ranges, pooled.span.base_va, pooled.end())
-            {
-                removed.push(pooled.span.buffer);
-                removed_bytes = removed_bytes.saturating_add(pooled.span.byte_size);
-                false
-            } else {
-                true
-            }
-        });
-        if self.extra_spans.len() != extra_before {
-            self.recompute_max_extra_span_bytes();
-        }
-        self.bound_only_bytes = self.bound_only_bytes.saturating_sub(removed_bytes);
-        removed
-    }
-
-    pub(crate) fn evict_lru_bound_only(&mut self, max_bytes: u64) -> Vec<BufferHandle> {
-        if self.bound_only_bytes <= max_bytes {
-            return Vec::new();
-        }
-        let current_gen = self.submit_gen;
-        let mut victims: Vec<(u64, u64, SpanLocator)> = self
-            .spans
-            .iter()
-            .filter(|(_, p)| !p.in_resource_heap && p.last_used_submit < current_gen)
-            .map(|(&k, p)| (p.last_used_submit, p.insert_order, SpanLocator::Primary(k)))
-            .chain(
-                self.extra_spans
-                    .iter()
-                    .filter(|(_, p)| !p.in_resource_heap && p.last_used_submit < current_gen)
-                    .map(|(&k, p)| (p.last_used_submit, p.insert_order, SpanLocator::Extra(k))),
-            )
-            .collect();
-        if victims.is_empty() {
-            return Vec::new();
-        }
-        victims.sort_unstable_by_key(|&(used, order, _)| (used, order));
-        let mut evicted = Vec::new();
-        let mut removed_extra = false;
-        for (_, _, loc) in victims {
-            if self.bound_only_bytes <= max_bytes {
-                break;
-            }
-            let removed = match loc {
-                SpanLocator::Primary(k) => self.spans.remove(&k),
-                SpanLocator::Extra(k) => {
-                    removed_extra = true;
-                    self.extra_spans.remove(&k)
-                }
-            };
-            if let Some(pooled) = removed {
-                self.bound_only_bytes = self.bound_only_bytes.saturating_sub(pooled.span.byte_size);
-                evicted.push(pooled.span.buffer);
-            }
-        }
-        if removed_extra {
-            self.recompute_max_extra_span_bytes();
-        }
-        evicted
     }
 
     pub(crate) fn for_each_overlapping(
@@ -351,6 +284,7 @@ impl RawUmaHeapBufferPool {
 
     pub(crate) fn take_all_buffers(&mut self) -> Vec<BufferHandle> {
         self.bound_only_bytes = 0;
+        self.resident_bytes = 0;
         self.max_extra_span_bytes = 0;
         std::mem::take(&mut self.spans)
             .into_values()

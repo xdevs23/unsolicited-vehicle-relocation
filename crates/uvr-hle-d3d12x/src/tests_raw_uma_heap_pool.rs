@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 use uvr_gfx_core::BufferHandle;
 
 use super::{
-    RawUmaHeapBufferPool, RawUmaHeapSpan, align_slice_to_pages, overlaps_sorted,
+    BoundSpanCap, RawUmaHeapBufferPool, RawUmaHeapSpan, align_slice_to_pages, overlaps_sorted,
     plan_raw_uma_heap_spans,
 };
 
@@ -123,12 +123,18 @@ fn resource_heap_spans_excludes_bound_only_until_upgraded_and_lru_evicts_cold_bo
     let heap_bufs: Vec<BufferHandle> = pool.resource_heap_spans().map(|s| s.buffer).collect();
     assert_eq!(heap_bufs, vec![test_buf(1)]);
 
+    for _ in 0..4 {
+        pool.advance_frame();
+    }
     pool.advance_submit_gen();
     assert!(pool.resolve_and_touch_span(0x20_000, 0x1000).is_some());
     assert!(pool.try_insert_with_kind(span(0x40_000, 0x4000, 4), false));
     assert_eq!(pool.bound_only_bytes(), 0xC000);
 
-    let evicted = pool.evict_lru_bound_only(0x8000);
+    let evicted = pool.evict_lru_bound_only(BoundSpanCap::KeepRecentFrames {
+        soft_cap_bytes: 0,
+        vram_share_bytes: u64::MAX,
+    });
     assert_eq!(evicted, vec![test_buf(3)]);
     assert_eq!(pool.bound_only_bytes(), 0x8000);
     assert!(pool.resolve(0x30_000, 0x1000).is_none());
@@ -145,34 +151,10 @@ fn resource_heap_spans_excludes_bound_only_until_upgraded_and_lru_evicts_cold_bo
     heap_bufs.sort_unstable_by_key(|b| b.get());
     assert_eq!(heap_bufs, vec![test_buf(1), test_buf(2)]);
 
-    let pressure_evicted = pool.evict_lru_bound_only(0);
+    let pressure_evicted = pool.evict_lru_bound_only(BoundSpanCap::KeepCurrentSubmit);
     assert_eq!(pressure_evicted, vec![test_buf(4)]);
     assert_eq!(pool.bound_only_bytes(), 0);
     assert!(pool.resolve(0x10_000, 0x1000).is_some());
     assert!(pool.resolve(0x20_000, 0x1000).is_some());
     assert!(pool.resolve(0x40_000, 0x1000).is_none());
-}
-
-#[test]
-fn unmap_removal_evicts_overlapping_bound_only_spans_and_keeps_resource_heap_spans() {
-    let mut pool = RawUmaHeapBufferPool::default();
-    let span = |base_va, byte_size, raw| RawUmaHeapSpan {
-        base_va,
-        byte_size,
-        buffer: test_buf(raw),
-    };
-    assert!(pool.try_insert_with_kind(span(0x10_000, 0x4000, 1), true));
-    assert!(pool.try_insert_with_kind(span(0x20_000, 0x4000, 2), false));
-    assert!(pool.try_insert_with_kind(span(0x22_000, 0x6000, 3), false));
-    assert!(pool.try_insert_with_kind(span(0x40_000, 0x4000, 4), false));
-
-    let mut removed =
-        pool.remove_bound_only_overlapping(&[(0x10_000, 0x14_000), (0x23_000, 0x25_000)]);
-    removed.sort_unstable_by_key(|b| b.get());
-    assert_eq!(removed, vec![test_buf(2), test_buf(3)]);
-    assert_eq!(pool.bound_only_bytes(), 0x4000);
-    assert!(pool.resolve(0x10_000, 0x1000).is_some());
-    assert!(pool.resolve(0x20_000, 0x1000).is_none());
-    assert!(pool.resolve(0x24_000, 0x1000).is_none());
-    assert!(pool.resolve(0x40_000, 0x1000).is_some());
 }

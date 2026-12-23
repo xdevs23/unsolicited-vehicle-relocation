@@ -236,6 +236,7 @@ pub(crate) fn prepare_present_on_tables(
         return Err(D3D12XError::UnknownHandle { handle: dev_handle });
     };
     dev.present_count = dev.present_count.saturating_add(1);
+    dev.raw_uma_heap_buffers.advance_frame();
     let obsolete_chunk_staging = if dev.chunk_staging_used_since_present {
         dev.chunk_staging_used_since_present = false;
         dev.quiet_presents_without_chunk_staging = 0;

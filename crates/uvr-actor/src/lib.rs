@@ -8,6 +8,7 @@ mod drain_queue;
 mod error;
 #[forbid(unsafe_code)]
 mod fork_join;
+mod fork_join_workers;
 #[forbid(unsafe_code)]
 mod handle;
 #[forbid(unsafe_code)]
@@ -16,6 +17,8 @@ mod mailbox;
 mod once;
 #[forbid(unsafe_code)]
 mod persistent_map;
+#[forbid(unsafe_code)]
+mod persistent_map_iter;
 #[forbid(unsafe_code)]
 mod persistent_node;
 #[forbid(unsafe_code)]
@@ -45,7 +48,8 @@ pub use error::{AskError, DrainPushError, PoolClosedError, SendError, SpawnError
 pub use fork_join::{default_parallelism, fork_join, fork_join_all, fork_join_indexed};
 pub use mailbox::{Backpressure, Coalesce, DeliveryMode, Intake, MergeQueue};
 pub use once::OnceInit;
-pub use persistent_map::{MapEntry, MapIter, OccupiedMapEntry, PersistentMap, VacantMapEntry};
+pub use persistent_map::{MapEntry, OccupiedMapEntry, PersistentMap, VacantMapEntry};
+pub use persistent_map_iter::{MapIter, MapRange};
 pub use pool::{PriorityPool, PriorityPoolHandle};
 pub use pool_types::{HeadroomGate, PoolMetrics, Priority, UnlimitedHeadroom};
 pub use priority::{

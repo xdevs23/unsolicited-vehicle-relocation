@@ -261,12 +261,50 @@ pub(crate) fn resolve_source_flushes(
     )?;
     readability.profile().time(SubmitStage::ReadHash, || {
         let resolved = resolve_chunks(&chunks, readability)?;
+        let (unique, uploaded) = uploaded_page_counts(&chunks, &resolved);
+        readability
+            .profile()
+            .detail()
+            .count_uploaded_pages(unique, uploaded);
         Ok(coalesce_chunk_flushes(
             resolved,
             armed_tracks,
             unreadable_commits,
         ))
     })
+}
+
+fn uploaded_page_counts(chunks: &[BufferSyncChunk<'_>], resolved: &[ResolvedChunk]) -> (u64, u64) {
+    let mut dirty_va_pages = Vec::new();
+    let mut uploaded = 0u64;
+    for (chunk, outcome) in chunks.iter().zip(resolved) {
+        let ChunkSource::LiveUma { base_addr, .. } = chunk.source else {
+            continue;
+        };
+        let base_page = base_addr / BUFFER_SYNC_PAGE_SIZE;
+        for &(start_page, end_page) in &outcome.read_pages {
+            if end_page > start_page {
+                dirty_va_pages.push((
+                    base_page.saturating_add(start_page),
+                    base_page.saturating_add(end_page),
+                ));
+            }
+        }
+        uploaded += u64::try_from(
+            outcome
+                .commits
+                .iter()
+                .filter(|commit| commit.uploaded)
+                .count(),
+        )
+        .unwrap_or(u64::MAX);
+    }
+    coalesce_page_ranges(&mut dirty_va_pages);
+    let unique = dirty_va_pages
+        .iter()
+        .map(|&(start, end)| end.saturating_sub(start))
+        .sum();
+    (unique, uploaded)
 }
 
 fn resolve_chunks(

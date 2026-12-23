@@ -26,6 +26,7 @@ use crate::probe::{ProbedDevice, QueueSelection, query_memory_budgets};
 use crate::resource_heap_set::ResourceHeapSetPool;
 use crate::sampler_heap_set::SamplerHeapSetPool;
 use crate::staging::StagingRing;
+use crate::submission_timing::SubmissionTimingCounters;
 use crate::sync::CompletionEngine;
 
 pub struct VulkanDeviceInner {
@@ -38,6 +39,7 @@ pub struct VulkanDeviceInner {
     completion: Arc<CompletionEngine>,
     pressure: PressureMonitor,
     memory_actor: MemoryActorHandle,
+    submission_timing: Arc<SubmissionTimingCounters>,
     pipeline_table: Arc<PipelineTable>,
     instance: Arc<VulkanInstance>,
 }
@@ -134,6 +136,10 @@ impl VulkanDeviceInner {
 
     pub(crate) const fn memory_actor(&self) -> &MemoryActorHandle {
         &self.memory_actor
+    }
+
+    pub(crate) fn submission_timing(&self) -> &SubmissionTimingCounters {
+        &self.submission_timing
     }
 
     pub(crate) fn finish_memory_op<T>(&self, outcome: MemoryOpOutcome<T>) -> Result<T, GfxError> {
@@ -401,6 +407,7 @@ impl VulkanDevice {
             completion: Arc::clone(&completion),
         };
 
+        let submission_timing = memory.commands.timing();
         let memory_actor = match MemoryActorHandle::spawn(memory_context, memory) {
             Ok(handle) => handle,
             Err(err) => {
@@ -422,6 +429,7 @@ impl VulkanDevice {
             completion,
             pressure: PressureMonitor::new(),
             memory_actor,
+            submission_timing,
             pipeline_table: pipelines,
             instance,
         };

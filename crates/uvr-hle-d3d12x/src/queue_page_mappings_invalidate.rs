@@ -11,39 +11,72 @@ use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_SIZE, coalesce_page_ranges};
 use crate::state::{ObjectTables, evict_map_key};
 use crate::uma_image_sync::{GPU_WRITABLE_IMAGE_FLAGS, mark_remapped_image};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageMappingEvent {
+    Mapped(u64, u64),
+    Unmapped(u64, u64),
+}
+
+impl PageMappingEvent {
+    #[must_use]
+    pub(crate) const fn range(self) -> (u64, u64) {
+        match self {
+            Self::Mapped(start, end) | Self::Unmapped(start, end) => (start, end),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RemappedVaSpans {
-    pub mapped: Vec<(u64, u64)>,
-    pub unmapped: Vec<(u64, u64)>,
+    pub events: Vec<PageMappingEvent>,
+}
+
+struct SplitRemappedSpans {
+    mapped: Vec<(u64, u64)>,
+    unmapped: Vec<(u64, u64)>,
 }
 
 impl RemappedVaSpans {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.mapped.is_empty() && self.unmapped.is_empty()
+        self.events.is_empty()
     }
 
     #[must_use]
     pub(crate) fn overlapping(&self, remapped: &[(u64, u64)]) -> Self {
-        Self {
-            mapped: intersect_sorted_ranges(&self.mapped, remapped),
-            unmapped: intersect_sorted_ranges(&self.unmapped, remapped),
+        let mut events = Vec::new();
+        for &event in &self.events {
+            let range = event.range();
+            let clipped = intersect_sorted_ranges(&[range], remapped);
+            for (start, end) in clipped {
+                events.push(match event {
+                    PageMappingEvent::Mapped(..) => PageMappingEvent::Mapped(start, end),
+                    PageMappingEvent::Unmapped(..) => PageMappingEvent::Unmapped(start, end),
+                });
+            }
         }
+        Self { events }
     }
 
     #[must_use]
     pub(crate) fn combined_coalesced(&self) -> Vec<(u64, u64)> {
-        if self.unmapped.is_empty() {
-            return self.mapped.clone();
-        }
-        if self.mapped.is_empty() {
-            return self.unmapped.clone();
-        }
-        let mut all = Vec::with_capacity(self.mapped.len().saturating_add(self.unmapped.len()));
-        all.extend_from_slice(&self.mapped);
-        all.extend_from_slice(&self.unmapped);
+        let mut all: Vec<(u64, u64)> = self.events.iter().map(|e| e.range()).collect();
         coalesce_page_ranges(&mut all);
         all
+    }
+
+    fn split_coalesced(&self) -> SplitRemappedSpans {
+        let mut mapped = Vec::new();
+        let mut unmapped = Vec::new();
+        for &event in &self.events {
+            match event {
+                PageMappingEvent::Mapped(start, end) => mapped.push((start, end)),
+                PageMappingEvent::Unmapped(start, end) => unmapped.push((start, end)),
+            }
+        }
+        coalesce_page_ranges(&mut mapped);
+        coalesce_page_ranges(&mut unmapped);
+        SplitRemappedSpans { mapped, unmapped }
     }
 }
 
@@ -221,9 +254,7 @@ pub(crate) fn invalidate_remapped_uma_resources_on_tables(
             devices, resources, ..
         } = tables;
         let dev = devices.get_mut(&dev_handle)?;
-        let evicted_bufs = dev
-            .raw_uma_heap_buffers
-            .remove_bound_only_overlapping(&spans.unmapped);
+        let evicted_bufs = dev.raw_uma_heap_buffers.note_remapped(&spans.events);
         for &buf in &evicted_bufs {
             evict_map_key(&mut dev.buffer_refcounts, &buf);
             evict_map_key(&mut dev.buffer_sync, &buf);
@@ -234,9 +265,10 @@ pub(crate) fn invalidate_remapped_uma_resources_on_tables(
             .filter(|_| !evicted_bufs.is_empty())
             .map(|gpu| (Arc::clone(gpu), evicted_bufs));
         let dirty_tracker_active = dev.uma_dirty_tracker.is_available();
+        let SplitRemappedSpans { mapped, unmapped } = spans.split_coalesced();
         let mut targets = OverlappingRemapTargets::default();
-        targets.collect_spans(dev, resources, dev_handle, &spans.mapped, false);
-        targets.collect_spans(dev, resources, dev_handle, &spans.unmapped, true);
+        targets.collect_spans(dev, resources, dev_handle, &mapped, false);
+        targets.collect_spans(dev, resources, dev_handle, &unmapped, true);
         let dirty_images = process_remapped_images(
             dev,
             resources,

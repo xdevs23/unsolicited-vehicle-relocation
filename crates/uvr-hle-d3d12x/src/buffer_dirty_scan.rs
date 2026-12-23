@@ -250,14 +250,16 @@ pub(super) fn scan_va_range_since_start(
         return ScanVaRangeStep::Ready(None);
     };
     let alias_mode = apply_alias_sync(page_tracker, log, alias_sync);
-    let (heap_dirty, heap_scan_failed) =
-        if let Some(dirty) = page_tracker.scan_dirty_and_rearm(start_va, byte_len) {
-            log.record_ranges(&dirty);
-            (dirty, false)
-        } else {
-            log.record_ranges(&[aligned]);
-            (vec![aligned], true)
-        };
+    let (heap_dirty, heap_scan_failed) = if let Some(dirty) = log
+        .telemetry
+        .time_scan(|| page_tracker.scan_dirty_and_rearm(start_va, byte_len))
+    {
+        log.record_ranges(&dirty);
+        (dirty, false)
+    } else {
+        log.record_ranges(&[aligned]);
+        (vec![aligned], true)
+    };
     match alias_mode {
         ResolvedAliasMode::Legacy(aliased_ranges) => {
             if heap_scan_failed {
@@ -293,13 +295,15 @@ pub(super) fn scan_va_range_since_start(
                 let alias_scan_vas = subtract_va_ranges(&log.alias.armed_alias_ranges, &[aligned]);
                 if !alias_scan_vas.is_empty() {
                     let mut alias_scanned = Vec::new();
-                    let discovered_splits = scan_va_clusters(
-                        page_tracker,
-                        &alias_scan_vas,
-                        &log.non_wp_split_vas,
-                        &mut alias_scanned,
-                        &mut fallback_vas,
-                    );
+                    let discovered_splits = log.telemetry.time_scan(|| {
+                        scan_va_clusters(
+                            page_tracker,
+                            &alias_scan_vas,
+                            &log.non_wp_split_vas,
+                            &mut alias_scanned,
+                            &mut fallback_vas,
+                        )
+                    });
                     for split_va in discovered_splits {
                         log.record_non_wp_split(split_va);
                     }

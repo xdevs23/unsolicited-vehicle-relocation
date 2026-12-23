@@ -34,6 +34,7 @@ use crate::queue_write_value::{
     PendingValueWrite, apply_value_writes, collect_recorded_value_writes,
 };
 use crate::state::{D3D12XInner, ObjectTables};
+use crate::submit_detail::submit_to_gpu;
 use crate::submit_profile::SubmitProfile;
 use crate::tables_msg::{CollectedCommandLists, SubmitCommitInput};
 use crate::uma_image_sync::{
@@ -256,11 +257,7 @@ fn execute_prepared_submission(
                         .chain(flush_tickets),
                 ))
             };
-        let ticket = profile
-            .time(SubmitStage::GpuSubmit, || {
-                sub.gpu_dev
-                    .submit_ops(sub.role, &sub.gpu_ops, &submit_waits)
-            })
+        let ticket = submit_to_gpu(inner, profile, &sub, &submit_waits)
             .map_err(|e| map_submit_ops_error(inner, dev_handle, sub.role, &sub.gpu_ops, e))?;
         submitted = Some(SubmittedGpuWork {
             gpu_dev: sub.gpu_dev,

@@ -2,6 +2,7 @@
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
+use std::sync::Arc;
 
 use rustix::io::{Errno, pread, pwrite};
 use uvr_runtime_core::{
@@ -12,7 +13,8 @@ use uvr_runtime_core::{
 use crate::XMemAddressSpace;
 use crate::actor::{OwnedPageMappingBatch, XMemCommand, XMemPhysicalCommand, XMemQueryCommand};
 use crate::error::{OsOperation, XmemError};
-use crate::phys_read_plan::VirtualReadChunk;
+use crate::phys_read_plan::{VirtualReadChunk, VirtualReadPlan};
+use crate::pinned_store::PinnedPageStore;
 use crate::slab::PageIoTarget;
 use crate::sys::host_page_size;
 use crate::sys_read::safe_read_va_into;
@@ -144,6 +146,103 @@ pub(crate) fn write_page_targets(
     Ok((cursor, write_err))
 }
 
+struct PinnedPageWrite<'a> {
+    space: &'a XMemAddressSpace,
+    pfns: Vec<u64>,
+}
+
+impl<'a> PinnedPageWrite<'a> {
+    fn begin(
+        space: &'a XMemAddressSpace,
+        pfns: &[u64],
+    ) -> Result<(Self, Vec<PageIoTarget>), XmemError> {
+        let targets = space.ask_arena(|reply| {
+            XMemCommand::Physical(XMemPhysicalCommand::PinPageIoTargets {
+                pfns: pfns.to_vec(),
+                reply,
+            })
+        })?;
+        let pin = Self {
+            space,
+            pfns: pfns.to_vec(),
+        };
+        Ok((pin, targets))
+    }
+
+    fn release(&mut self, first_page_offset: usize, byte_len: usize) -> Result<(), XmemError> {
+        let pfns = std::mem::take(&mut self.pfns);
+        if pfns.is_empty() {
+            return Ok(());
+        }
+        self.space.inner.ask(|reply| {
+            XMemCommand::Physical(XMemPhysicalCommand::FinishPinnedPageWrite {
+                pfns,
+                first_page_offset,
+                byte_len,
+                reply,
+            })
+        })
+    }
+
+    fn finish(mut self, first_page_offset: usize, byte_len: usize) -> Result<(), XmemError> {
+        self.release(first_page_offset, byte_len)
+    }
+}
+
+impl Drop for PinnedPageWrite<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = self.release(0, 0) {
+            eprintln!("uvr-hle-xmem: releasing pinned pages failed: {err}");
+        }
+    }
+}
+
+pub(crate) fn read_planned_range(
+    plan: &VirtualReadPlan,
+    va: u64,
+    out: &mut [u8],
+) -> Result<bool, XmemError> {
+    if out.is_empty() {
+        return Ok(false);
+    }
+    let Some(chunks) = plan.chunks(va, out.len())? else {
+        return Ok(false);
+    };
+    let page_size = host_page_size()?;
+    let mut has_backed_page = false;
+    for chunk in chunks {
+        match chunk {
+            VirtualReadChunk::Zero { dst_offset, len } => {
+                out[dst_offset..dst_offset + len].fill(0);
+            }
+            VirtualReadChunk::Memfd {
+                dst_offset,
+                fd,
+                fd_offset,
+                len,
+            } => {
+                pread_all(
+                    fd.as_fd(),
+                    fd_offset,
+                    &mut out[dst_offset..dst_offset + len],
+                )?;
+                has_backed_page = true;
+            }
+            VirtualReadChunk::SafeMemory {
+                dst_offset,
+                va: chunk_va,
+                len,
+            } => {
+                let dst = &mut out[dst_offset..dst_offset + len];
+                if safe_read_va_into(chunk_va, dst, page_size)? {
+                    has_backed_page = true;
+                }
+            }
+        }
+    }
+    Ok(has_backed_page)
+}
+
 impl XMemAddressSpace {
     fn write_pages_inner(
         &self,
@@ -154,32 +253,10 @@ impl XMemAddressSpace {
         if data.is_empty() {
             return Ok(());
         }
-        let targets = self.ask_arena(|reply| {
-            XMemCommand::Query(XMemQueryCommand::ResolvePageIoTargets {
-                pfns: pfns.to_vec(),
-                reply,
-            })
-        })?;
-        let (cursor, write_err) = write_page_targets(&targets, first_page_offset, data)?;
-        if cursor > 0 {
-            let record_res = self.inner.ask(|reply| {
-                XMemCommand::Physical(XMemPhysicalCommand::RecordPhysicalPageWrites {
-                    pfns: pfns.to_vec(),
-                    first_page_offset,
-                    byte_len: cursor,
-                    reply,
-                })
-            });
-            if let Err(err) = record_res
-                && write_err.is_none()
-            {
-                return Err(err);
-            }
-        }
-        if let Some(err) = write_err {
-            return Err(err);
-        }
-        Ok(())
+        let (pin, targets) = PinnedPageWrite::begin(self, pfns)?;
+        let (written, write_err) = write_page_targets(&targets, first_page_offset, data)?;
+        let recorded = pin.finish(first_page_offset, written);
+        write_err.map_or(recorded, Err)
     }
 
     fn read_pages_inner(
@@ -238,49 +315,23 @@ impl XMemAddressSpace {
         if out.is_empty() {
             return Ok(false);
         }
-        let page_size = host_page_size()?;
-        let Some(chunks) = self.ask_arena(|reply| {
-            XMemCommand::Query(XMemQueryCommand::PlanVirtualRead {
-                va,
-                len: out.len(),
+        let plan = self.inner.snapshot_read_plan()?;
+        read_planned_range(&plan, va, out)
+    }
+
+    pub(crate) fn written_virtual_ranges_between(
+        &self,
+        since_cursor: u64,
+        up_to_cursor: u64,
+    ) -> Result<WrittenVirtualRanges, RuntimeError> {
+        self.ask_arena(|reply| {
+            XMemCommand::Query(XMemQueryCommand::WrittenVirtualRangesBetween {
+                since_cursor,
+                up_to_cursor,
                 reply,
             })
-        })?
-        else {
-            return Ok(false);
-        };
-        let mut has_backed_page = false;
-        for chunk in chunks {
-            match chunk {
-                VirtualReadChunk::Zero { dst_offset, len } => {
-                    out[dst_offset..dst_offset + len].fill(0);
-                }
-                VirtualReadChunk::Memfd {
-                    dst_offset,
-                    fd,
-                    fd_offset,
-                    len,
-                } => {
-                    pread_all(
-                        fd.as_fd(),
-                        fd_offset,
-                        &mut out[dst_offset..dst_offset + len],
-                    )?;
-                    has_backed_page = true;
-                }
-                VirtualReadChunk::SafeMemory {
-                    dst_offset,
-                    va: chunk_va,
-                    len,
-                } => {
-                    let dst = &mut out[dst_offset..dst_offset + len];
-                    if safe_read_va_into(chunk_va, dst, page_size)? {
-                        has_backed_page = true;
-                    }
-                }
-            }
-        }
-        Ok(has_backed_page)
+        })
+        .map_err(XmemError::into_runtime_error)
     }
 }
 
@@ -311,11 +362,20 @@ impl PhysicalPageStore for XMemAddressSpace {
     }
 
     fn snapshot_mapped_virtual_ranges(&self) -> Result<Option<MappedVirtualRanges>, RuntimeError> {
-        self.ask_arena(|reply| {
-            XMemCommand::Query(XMemQueryCommand::SnapshotMappedVirtualRanges { reply })
-        })
-        .map(Some)
-        .map_err(XmemError::into_runtime_error)
+        let snapshot = self
+            .inner
+            .snapshot_readable()
+            .map_err(XmemError::into_runtime_error)?;
+        Ok(Some(MappedVirtualRanges {
+            map_version: snapshot.map_version,
+            ranges: snapshot.ranges,
+            reserved_ranges: snapshot.reserved,
+            pinned_store: Some(Arc::new(PinnedPageStore::new(
+                self.clone(),
+                snapshot.plan,
+                snapshot.write_log_cursor,
+            ))),
+        }))
     }
 
     fn written_virtual_ranges_since(
@@ -361,6 +421,10 @@ impl PhysicalPageStore for XMemAddressSpace {
 
     fn take_same_pfn_skipped_pages(&self) -> u64 {
         self.inner.take_same_pfn_skipped_pages()
+    }
+
+    fn take_read_actor_calls(&self) -> u64 {
+        self.inner.take_read_actor_calls()
     }
 
     fn copy_page_mappings(

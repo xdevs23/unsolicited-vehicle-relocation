@@ -142,7 +142,18 @@ fn append_host_runs(
     end_page: u64,
     out: &mut Vec<ReadableRun>,
 ) -> Result<(), D3D12XError> {
-    if end_page <= first_page {
+    let page_addr = |page: u64| {
+        bounds
+            .base_addr
+            .saturating_add(page.saturating_mul(BUFFER_SYNC_PAGE_SIZE))
+            .min(bounds.total_end)
+    };
+    let candidates = if end_page > first_page {
+        readability.host_candidate_subranges(page_addr(first_page), page_addr(end_page))?
+    } else {
+        Vec::new()
+    };
+    if candidates.is_empty() {
         return Ok(());
     }
     let Some(host_map) = readability.host_vma_map() else {
@@ -154,19 +165,9 @@ fn append_host_runs(
             out,
         );
     };
-    let page_addr = |page: u64| {
-        bounds
-            .base_addr
-            .saturating_add(page.saturating_mul(BUFFER_SYNC_PAGE_SIZE))
-            .min(bounds.total_end)
-    };
-    append_vma_runs(
-        host_map,
-        bounds,
-        (page_addr(first_page), page_addr(end_page)),
-        LiveUmaSource::HostProcess,
-        out,
-    );
+    for candidate in candidates {
+        append_vma_runs(host_map, bounds, candidate, LiveUmaSource::HostProcess, out);
+    }
     Ok(())
 }
 

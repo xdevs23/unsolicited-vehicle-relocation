@@ -2,10 +2,10 @@
 
 use std::borrow::Borrow;
 use std::fmt;
-use std::iter::FusedIterator;
 use std::mem;
 use std::sync::Arc;
 
+use crate::persistent_map_iter::MapIter;
 use crate::persistent_node::{InsertResult, Node, insert_into, remove_from};
 
 pub struct PersistentMap<K, V> {
@@ -84,6 +84,10 @@ impl<K, V> PersistentMap<K, V> {
     pub fn clear(&mut self) {
         self.root = None;
         self.len = 0;
+    }
+
+    pub(crate) fn root_node(&self) -> Option<&Node<K, V>> {
+        self.root.as_deref()
     }
 
     #[must_use]
@@ -254,64 +258,6 @@ where
         self.map.remove(&self.key)
     }
 }
-
-pub struct MapIter<'a, K, V> {
-    stack: Vec<(&'a Node<K, V>, usize)>,
-    remaining: usize,
-}
-
-impl<'a, K, V> MapIter<'a, K, V> {
-    fn new(root: Option<&'a Node<K, V>>, len: usize) -> Self {
-        let mut stack = Vec::new();
-        if let Some(root_node) = root {
-            Self::push_leftmost(&mut stack, root_node);
-        }
-        Self {
-            stack,
-            remaining: len,
-        }
-    }
-
-    fn push_leftmost(stack: &mut Vec<(&'a Node<K, V>, usize)>, mut node: &'a Node<K, V>) {
-        loop {
-            stack.push((node, 0));
-            match node.children.first() {
-                Some(first_child) => node = first_child,
-                None => break,
-            }
-        }
-    }
-}
-
-impl<'a, K, V> Iterator for MapIter<'a, K, V> {
-    type Item = (&'a K, &'a V);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (node, idx) = self.stack.pop()?;
-        let entry = node.entries.get(idx)?;
-        let next_idx = idx + 1;
-        if next_idx < node.entries.len() {
-            self.stack.push((node, next_idx));
-        }
-        if let Some(right_child) = node.children.get(next_idx) {
-            Self::push_leftmost(&mut self.stack, right_child);
-        }
-        self.remaining -= 1;
-        Some((&entry.0, &entry.1))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl<K, V> ExactSizeIterator for MapIter<'_, K, V> {
-    fn len(&self) -> usize {
-        self.remaining
-    }
-}
-
-impl<K, V> FusedIterator for MapIter<'_, K, V> {}
 
 impl<'a, K, V> IntoIterator for &'a PersistentMap<K, V> {
     type Item = (&'a K, &'a V);

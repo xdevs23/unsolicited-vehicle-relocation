@@ -1,35 +1,43 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use uvr_runtime_core::MappedVirtualRanges;
+use uvr_actor::PersistentMap;
 
-use crate::arena::{VirtualRegion, XMemArena};
+use crate::arena::VirtualRegion;
+
+pub(crate) type SharedRanges = Arc<[(u64, u64)]>;
 
 struct IntervalSet {
-    intervals: BTreeMap<u64, u64>,
-    published: Option<Arc<[(u64, u64)]>>,
+    intervals: PersistentMap<u64, u64>,
+    published: Option<SharedRanges>,
 }
 
 impl IntervalSet {
     const fn new() -> Self {
         Self {
-            intervals: BTreeMap::new(),
+            intervals: PersistentMap::new(),
             published: None,
         }
     }
 
     fn last_starting_at_or_before(&self, address: u64) -> Option<(u64, u64)> {
         self.intervals
-            .range(..=address)
-            .next_back()
+            .range_from_floor(&address)
+            .next()
+            .filter(|&(&start, _)| start <= address)
             .map(|(&start, &end)| (start, end))
     }
 
     fn take_first_starting_within(&mut self, first: u64, last: u64) -> Option<(u64, u64)> {
-        let start = *self.intervals.range(first..=last).next()?.0;
-        self.intervals.remove_entry(&start)
+        let start = self
+            .intervals
+            .range_from_floor(&first)
+            .find(|&(&start, _)| start >= first)
+            .filter(|&(&start, _)| start <= last)
+            .map(|(&start, _)| start)?;
+        let end = self.intervals.remove(&start)?;
+        Some((start, end))
     }
 
     fn insert(&mut self, start: u64, end: u64) -> bool {
@@ -92,7 +100,7 @@ impl IntervalSet {
         true
     }
 
-    fn snapshot(&mut self) -> Arc<[(u64, u64)]> {
+    fn snapshot(&mut self) -> SharedRanges {
         let intervals = &self.intervals;
         Arc::clone(self.published.get_or_insert_with(|| {
             intervals
@@ -100,6 +108,10 @@ impl IntervalSet {
                 .map(|(&start, &end)| (start, end))
                 .collect()
         }))
+    }
+
+    fn clone_persistent(&self) -> PersistentMap<u64, u64> {
+        self.intervals.clone()
     }
 }
 
@@ -155,12 +167,16 @@ impl MappedIntervalMap {
         }
     }
 
-    pub(crate) fn snapshot(&mut self) -> MappedVirtualRanges {
-        MappedVirtualRanges {
-            map_version: self.version,
-            ranges: self.mapped.snapshot(),
-            reserved_ranges: self.reserved.snapshot(),
-        }
+    pub(crate) fn mapped_persistent(&self) -> PersistentMap<u64, u64> {
+        self.mapped.clone_persistent()
+    }
+
+    pub(crate) fn snapshot(&mut self) -> (u64, SharedRanges, SharedRanges) {
+        (
+            self.version,
+            self.mapped.snapshot(),
+            self.reserved.snapshot(),
+        )
     }
 
     pub(crate) fn refresh_region_pages(
@@ -188,8 +204,21 @@ impl MappedIntervalMap {
     }
 }
 
-impl XMemArena {
-    pub(crate) fn mapped_virtual_ranges(&mut self) -> MappedVirtualRanges {
-        self.mapped_intervals.snapshot()
+#[cfg(test)]
+mod unit_tests {
+    use super::MappedIntervalMap;
+
+    #[test]
+    fn mapped_persistent_does_not_rebuild_published_interval_slices() {
+        let mut intervals = MappedIntervalMap::new();
+        intervals.insert_reserved(0x1000_0000, 0x2000_0000);
+        intervals.insert(0x1000_0000, 0x1001_0000);
+        assert!(intervals.mapped.published.is_none());
+        assert!(intervals.reserved.published.is_none());
+
+        let cloned = intervals.mapped_persistent();
+        assert_eq!(cloned.get(&0x1000_0000), Some(&0x1001_0000));
+        assert!(intervals.mapped.published.is_none());
+        assert!(intervals.reserved.published.is_none());
     }
 }

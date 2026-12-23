@@ -19,7 +19,9 @@ use crate::buffer_page_sync::{
 #[cfg(target_os = "linux")]
 use crate::fast_views::FastTableViews;
 #[cfg(target_os = "linux")]
-use crate::queue_page_mappings::{RemappedVaSpans, invalidate_remapped_uma_resources_on_tables};
+use crate::queue_page_mappings::{
+    PageMappingEvent, RemappedVaSpans, invalidate_remapped_uma_resources_on_tables,
+};
 #[cfg(target_os = "linux")]
 use crate::state::{DeviceState, ObjectTables};
 #[cfg(target_os = "linux")]
@@ -211,8 +213,7 @@ fn concurrent_submit_armed_and_digest_commit_cannot_suppress_remapped_tile() {
         &mut tables,
         dev_handle,
         &RemappedVaSpans {
-            mapped: vec![(remap_va, remap_va + page_u64)],
-            unmapped: Vec::new(),
+            events: vec![PageMappingEvent::Mapped(remap_va, remap_va + page_u64)],
         },
     );
     assert!(evicted.is_none());

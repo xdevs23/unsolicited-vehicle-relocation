@@ -4,7 +4,8 @@ use std::slice;
 
 use uvr_actor::fork_join;
 use uvr_gfx_core::{
-    BufferHandle, GraphicsDevice, MemoryPressure, QueueRole, RecordedGpuOp, SubmissionTicket,
+    BufferHandle, GraphicsDevice, MemoryBudgetSnapshot, MemoryPressure, QueueRole, RecordedGpuOp,
+    SubmissionTicket,
 };
 use uvr_runtime_core::{SubmitStage, SurfaceLayoutCalculator, UmaUploadSource};
 
@@ -67,12 +68,16 @@ pub(crate) fn chunk_upload_role(
     }
 }
 
+pub(crate) const fn is_pressure_elevated(snapshot: &MemoryBudgetSnapshot) -> bool {
+    matches!(
+        snapshot.pressure,
+        Some(MemoryPressure::Elevated | MemoryPressure::Critical)
+    )
+}
+
 pub(crate) fn is_memory_pressure_elevated(gpu_dev: &dyn GraphicsDevice) -> bool {
     match gpu_dev.refresh_memory_budgets() {
-        Ok(snapshot) => matches!(
-            snapshot.pressure,
-            Some(MemoryPressure::Elevated | MemoryPressure::Critical)
-        ),
+        Ok(snapshot) => is_pressure_elevated(&snapshot),
         Err(_) => false,
     }
 }
@@ -92,6 +97,10 @@ fn pack_chunk(
             &mut bytes,
         )
     })?;
+    req.readability
+        .profile()
+        .detail()
+        .count_images_hashed_unchanged(packed.hashed_unchanged);
     Ok(PackedChunk {
         upload_role,
         bytes,

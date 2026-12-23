@@ -11,10 +11,11 @@ use uvr_gfx_core::{
     BufferDesc, BufferHandle, BufferUsageFlags, GfxError, GpuFeatureFlags, GraphicsDevice,
     MemoryRole,
 };
+use uvr_runtime_core::{SubmitStage, SubmitSubStage};
 
 pub(crate) use pool::{
-    RawUmaHeapBufferPool, RawUmaHeapSpan, align_slice_to_pages, plan_raw_uma_heap_spans,
-    raw_uma_span_limits,
+    BoundSpanCap, RawUmaHeapBufferPool, RawUmaHeapSpan, align_slice_to_pages,
+    plan_raw_uma_heap_spans, raw_uma_span_limits,
 };
 
 use crate::abi::{
@@ -27,7 +28,7 @@ use crate::resource_heap_sync::collect_resource_heap_handles;
 use crate::state::{CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp, evict_map_key};
 use crate::uma_image_chunks::uma_image_chunk_budget_bytes;
 use crate::uma_readability::{LiveUmaReadabilityMap, probe_live_uma_ranges};
-use crate::uma_upload_pipeline::is_memory_pressure_elevated;
+use crate::uma_upload_pipeline::is_pressure_elevated;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UncoveredHeapStaging {
@@ -87,7 +88,7 @@ pub(crate) struct RawUmaHeapSpanPrep {
 
 pub(crate) struct RawUmaHeapSpanCommit {
     pub(crate) spans: Vec<(RawUmaHeapSpan, bool)>,
-    pub(crate) evict_bound_cap: Option<u64>,
+    pub(crate) evict_bound_cap: Option<BoundSpanCap>,
 }
 
 pub(crate) fn prepare_raw_uma_heap_spans_on_tables(
@@ -211,6 +212,33 @@ pub(crate) fn commit_raw_uma_heap_spans_on_tables(
     redundant
 }
 
+fn bound_span_cap(gpu_device: &dyn GraphicsDevice) -> BoundSpanCap {
+    let snapshot = gpu_device.refresh_memory_budgets().ok();
+    if snapshot.as_ref().is_some_and(is_pressure_elevated) {
+        return BoundSpanCap::KeepCurrentSubmit;
+    }
+    let caps = gpu_device.capabilities();
+    let live_budgets = snapshot.and_then(|snapshot| snapshot.budgets);
+    let vram_bytes = caps
+        .memory_heaps
+        .iter()
+        .filter(|heap| heap.device_local)
+        .map(|heap| {
+            live_budgets
+                .iter()
+                .flatten()
+                .find(|budget| budget.heap_index == heap.heap_index)
+                .map_or(heap.size_bytes, |budget| budget.budget_bytes)
+        })
+        .max()
+        .unwrap_or(0);
+    let soft_cap_bytes = uma_image_chunk_budget_bytes(caps);
+    BoundSpanCap::KeepRecentFrames {
+        soft_cap_bytes,
+        vram_share_bytes: (vram_bytes / 2).max(soft_cap_bytes),
+    }
+}
+
 pub(crate) fn destroy_raw_uma_heap_buffer(gpu_device: &dyn GraphicsDevice, buffer: BufferHandle) {
     if let Err(err) = gpu_device.destroy_buffer(buffer) {
         eprintln!("uvr-hle-d3d12x: destroy raw UMA heap buffer failed: {err}");
@@ -330,12 +358,42 @@ pub(crate) fn materialize_resource_heap_raw_uma_spans(
     bound_slices: Vec<(u64, u64)>,
     readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<UncoveredHeapStaging, D3D12XError> {
+    let profile = readability.profile();
+    let planned = profile.time_sub_stage_excluding(
+        SubmitSubStage::MaterializeProbePlan,
+        &[SubmitStage::ReadabilitySnapshot, SubmitStage::Probe],
+        || plan_raw_uma_spans(inner, dev_handle, recorded_ops, bound_slices, readability),
+    )?;
+    let Some(plan) = planned else {
+        return Ok(UncoveredHeapStaging::Collect);
+    };
+    profile
+        .detail()
+        .time(SubmitSubStage::MaterializeAllocBuffers, || {
+            allocate_planned_raw_uma_spans(inner, dev_handle, &plan)
+        })
+}
+
+struct RawUmaSpanPlan {
+    gpu_device: Arc<dyn GraphicsDevice>,
+    planned: Vec<(u64, u64, bool)>,
+    evict_bound_cap: Option<BoundSpanCap>,
+    fallback_mode: UncoveredHeapStaging,
+}
+
+fn plan_raw_uma_spans(
+    inner: &D3D12XInner,
+    dev_handle: u64,
+    recorded_ops: Arc<[RecordedCmdOp]>,
+    bound_slices: Vec<(u64, u64)>,
+    readability: &LiveUmaReadabilityMap<'_>,
+) -> Result<Option<RawUmaSpanPlan>, D3D12XError> {
     let Some(prep) =
         inner
             .tables
             .prepare_raw_uma_heap_spans(dev_handle, recorded_ops, bound_slices)?
     else {
-        return Ok(UncoveredHeapStaging::Collect);
+        return Ok(None);
     };
     let fallback_mode = if prep.has_staging_only_slices || prep.uncovered_slices.is_empty() {
         UncoveredHeapStaging::Collect
@@ -352,14 +410,11 @@ pub(crate) fn materialize_resource_heap_raw_uma_spans(
     };
     let mut evict_bound_cap = None;
     if !bound_readable.is_empty() {
-        if is_memory_pressure_elevated(prep.gpu_device.as_ref()) {
+        let cap = bound_span_cap(prep.gpu_device.as_ref());
+        if cap == BoundSpanCap::KeepCurrentSubmit {
             bound_readable.clear();
-            if prep.bound_only_bytes > 0 {
-                evict_bound_cap = Some(0);
-            }
-        } else {
-            evict_bound_cap = Some(uma_image_chunk_budget_bytes(prep.gpu_device.capabilities()));
         }
+        evict_bound_cap = (!bound_readable.is_empty() || prep.bound_only_bytes > 0).then_some(cap);
     }
     let heap_planned = plan_raw_uma_heap_spans(
         heap_readable,
@@ -388,13 +443,27 @@ pub(crate) fn materialize_resource_heap_raw_uma_spans(
     let mut planned = Vec::with_capacity(heap_planned.len() + bound_planned.len());
     planned.extend(heap_planned.into_iter().map(|(b, s)| (b, s, true)));
     planned.extend(bound_planned.into_iter().map(|(b, s)| (b, s, false)));
-    let (created, any_failed) = create_planned_span_buffers(prep.gpu_device.as_ref(), &planned)?;
+    Ok(Some(RawUmaSpanPlan {
+        gpu_device: prep.gpu_device,
+        planned,
+        evict_bound_cap,
+        fallback_mode,
+    }))
+}
+
+fn allocate_planned_raw_uma_spans(
+    inner: &D3D12XInner,
+    dev_handle: u64,
+    plan: &RawUmaSpanPlan,
+) -> Result<UncoveredHeapStaging, D3D12XError> {
+    let gpu_device = plan.gpu_device.as_ref();
+    let (created, any_failed) = create_planned_span_buffers(gpu_device, &plan.planned)?;
     let staging_mode = if any_failed {
         UncoveredHeapStaging::Collect
     } else {
-        fallback_mode
+        plan.fallback_mode
     };
-    if created.is_empty() && evict_bound_cap.is_none() {
+    if created.is_empty() && plan.evict_bound_cap.is_none() {
         return Ok(staging_mode);
     }
     let created_handles: Vec<BufferHandle> = created.iter().map(|(span, _)| span.buffer).collect();
@@ -402,19 +471,19 @@ pub(crate) fn materialize_resource_heap_raw_uma_spans(
         dev_handle,
         RawUmaHeapSpanCommit {
             spans: created,
-            evict_bound_cap,
+            evict_bound_cap: plan.evict_bound_cap,
         },
     ) {
         Ok(redundant) => redundant,
         Err(err) => {
             for buf in created_handles {
-                destroy_raw_uma_heap_buffer(prep.gpu_device.as_ref(), buf);
+                destroy_raw_uma_heap_buffer(gpu_device, buf);
             }
             return Err(err);
         }
     };
     for buf in redundant {
-        destroy_raw_uma_heap_buffer(prep.gpu_device.as_ref(), buf);
+        destroy_raw_uma_heap_buffer(gpu_device, buf);
     }
     Ok(staging_mode)
 }

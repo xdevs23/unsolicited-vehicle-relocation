@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use uvr_runtime_core::WrittenVirtualRanges;
 
@@ -14,6 +15,47 @@ const DIRTY_VA_LOG_MAX_INTERVALS: usize = 262_144;
 pub(super) const DIRTY_VA_LOG_MAX_EPOCHS: usize = 4096;
 const MAX_NON_WP_SPLIT_VAS: usize = 32_768;
 
+#[derive(Default)]
+pub(crate) struct DirtyTrackTelemetry {
+    log_evictions: AtomicU64,
+    scan_nanos: AtomicU64,
+    epoch_walk_nanos: AtomicU64,
+}
+
+fn add_elapsed(counter: &AtomicU64, started: Instant) {
+    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let earlier = counter.fetch_add(nanos, Ordering::Relaxed);
+    debug_assert!(earlier <= u64::MAX - nanos);
+}
+
+impl DirtyTrackTelemetry {
+    pub(crate) fn take_log_evictions(&self) -> u64 {
+        self.log_evictions.swap(0, Ordering::Relaxed)
+    }
+
+    pub(crate) fn take_scan_time(&self) -> Duration {
+        Duration::from_nanos(self.scan_nanos.swap(0, Ordering::Relaxed))
+    }
+
+    pub(crate) fn take_epoch_walk_time(&self) -> Duration {
+        Duration::from_nanos(self.epoch_walk_nanos.swap(0, Ordering::Relaxed))
+    }
+
+    pub(super) fn time_scan<T>(&self, scan: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let outcome = scan();
+        add_elapsed(&self.scan_nanos, started);
+        outcome
+    }
+
+    pub(super) fn time_epoch_walk<T>(&self, walk: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let outcome = walk();
+        add_elapsed(&self.epoch_walk_nanos, started);
+        outcome
+    }
+}
+
 pub(super) struct DirtyEpochEntry {
     pub(super) epoch: u64,
     pub(super) ranges: Vec<(u64, u64)>,
@@ -24,7 +66,7 @@ pub(super) struct DirtyTrackLogState {
     pub(super) xmem_cursor: u64,
     pub(super) current_epoch: u64,
     pub(super) min_retained_epoch: u64,
-    dirty_log_evictions: Arc<AtomicU64>,
+    pub(super) telemetry: Arc<DirtyTrackTelemetry>,
     pub(super) epochs: VecDeque<DirtyEpochEntry>,
     pub(super) total_intervals: usize,
     pub(super) armed_os_ranges: Vec<(u64, u64)>,
@@ -39,9 +81,9 @@ fn filter_coalesced_ranges(raw_ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
 }
 
 impl DirtyTrackLogState {
-    pub(super) fn counting_evictions_in(dirty_log_evictions: Arc<AtomicU64>) -> Self {
+    pub(super) fn reporting_to(telemetry: Arc<DirtyTrackTelemetry>) -> Self {
         Self {
-            dirty_log_evictions,
+            telemetry,
             ..Self::default()
         }
     }
@@ -72,7 +114,7 @@ impl DirtyTrackLogState {
             };
             self.total_intervals = self.total_intervals.saturating_sub(evicted.ranges.len());
             self.min_retained_epoch = self.min_retained_epoch.max(evicted.epoch);
-            let earlier = self.dirty_log_evictions.fetch_add(1, Ordering::Relaxed);
+            let earlier = self.telemetry.log_evictions.fetch_add(1, Ordering::Relaxed);
             debug_assert!(earlier < u64::MAX);
         }
     }

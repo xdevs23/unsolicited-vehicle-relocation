@@ -145,6 +145,10 @@ mod imp {
             _ => Ok(ThreadSchedulingClass::Normal),
         }
     }
+
+    pub(super) fn current_thread_nice() -> io::Result<i32> {
+        rustix::process::getpriority_process(None).map_err(io::Error::from)
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -167,6 +171,10 @@ mod imp {
     pub(super) fn current_thread_scheduling() -> io::Result<ThreadSchedulingClass> {
         Ok(ThreadSchedulingClass::Normal)
     }
+
+    pub(super) fn current_thread_nice() -> io::Result<i32> {
+        Ok(0)
+    }
 }
 
 pub fn set_current_thread_scheduling(class: ThreadSchedulingClass) -> io::Result<()> {
@@ -179,6 +187,10 @@ pub fn set_thread_scheduling(tid: i32, class: ThreadSchedulingClass) -> io::Resu
 
 pub fn current_thread_scheduling() -> io::Result<ThreadSchedulingClass> {
     imp::current_thread_scheduling()
+}
+
+pub(crate) fn current_thread_nice() -> io::Result<i32> {
+    imp::current_thread_nice()
 }
 
 pub fn enter_scheduling_class(class: ThreadSchedulingClass) {

@@ -136,10 +136,12 @@ pub(crate) struct ImageUnreadableCommit {
     pub dirty_generation: u64,
 }
 
+#[derive(Default)]
 pub(crate) struct PackedUmaImages {
     pub uploads: Vec<PendingImageUpload>,
     pub digest_commits: Vec<ImageDigestCommit>,
     pub unreadable_commits: Vec<ImageUnreadableCommit>,
+    pub hashed_unchanged: u64,
 }
 
 fn collect_pipeline_source_images(

@@ -22,7 +22,7 @@ use uvr_runtime_core::{PhysicalPageStore, WrittenVirtualRanges};
 use self::alias::{
     AliasSync, PageStoreSyncState, abort_alias_expand, expand_dirty_aliases, query_page_store,
 };
-use self::log::DirtyTrackLogState;
+use self::log::{DirtyTrackLogState, DirtyTrackTelemetry};
 use self::plan::{
     LiveUmaRunInput, PendingLiveUmaPlan, PlanLiveUmaStep, plan_live_uma_finish, plan_live_uma_start,
 };
@@ -105,10 +105,10 @@ struct UmaDirtyTrackerActor {
 }
 
 impl UmaDirtyTrackerActor {
-    fn new(page_tracker: Arc<PageDirtyTracker>, dirty_log_evictions: Arc<AtomicU64>) -> Self {
+    fn new(page_tracker: Arc<PageDirtyTracker>, telemetry: Arc<DirtyTrackTelemetry>) -> Self {
         Self {
             page_tracker,
-            log: DirtyTrackLogState::counting_evictions_in(dirty_log_evictions),
+            log: DirtyTrackLogState::reporting_to(telemetry),
         }
     }
 
@@ -245,7 +245,7 @@ pub(crate) struct UmaDirtyTracker {
     page_tracker: Option<Arc<PageDirtyTracker>>,
     actor: OnceInit<Option<ActorHandle<DirtyTrackerCmd>>>,
     write_log_overflows: AtomicU64,
-    dirty_log_evictions: Arc<AtomicU64>,
+    telemetry: Arc<DirtyTrackTelemetry>,
 }
 
 impl UmaDirtyTracker {
@@ -255,7 +255,7 @@ impl UmaDirtyTracker {
             page_tracker: shared_page_tracker(),
             actor: OnceInit::new(),
             write_log_overflows: AtomicU64::new(0),
-            dirty_log_evictions: Arc::default(),
+            telemetry: Arc::default(),
         }
     }
 
@@ -263,8 +263,8 @@ impl UmaDirtyTracker {
         self.write_log_overflows.swap(0, Ordering::Relaxed)
     }
 
-    pub(crate) fn take_dirty_log_evictions(&self) -> u64 {
-        self.dirty_log_evictions.swap(0, Ordering::Relaxed)
+    pub(crate) fn telemetry(&self) -> &DirtyTrackTelemetry {
+        &self.telemetry
     }
 
     fn sync_page_store(
@@ -294,7 +294,7 @@ impl UmaDirtyTracker {
                     Intake::unbounded(),
                     UmaDirtyTrackerActor::new(
                         Arc::clone(page_tracker),
-                        Arc::clone(&self.dirty_log_evictions),
+                        Arc::clone(&self.telemetry),
                     ),
                 ) {
                     Ok(handle) => Some(handle),

@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "slab_pins.rs"]
+mod pins;
+
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
+use self::pins::SlabEpochTracker;
 use crate::abi::{PageGranule, align_up};
 use crate::error::XmemError;
 use crate::pressure::{HostMemorySnapshot, compute_slab_bytes};
-use crate::sys::{create_memfd, punch_hole};
+use crate::sys::create_memfd;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlabPageBacking {
@@ -46,8 +50,10 @@ struct Slab {
     granule: PageGranule,
     allocated: Vec<bool>,
     map_refs: Vec<u32>,
+    deferred_free: Vec<bool>,
     allocated_count: usize,
     mapped_count: usize,
+    deferred_free_count: usize,
 }
 
 impl Slab {
@@ -67,13 +73,14 @@ impl Slab {
     }
 
     const fn is_reclaimable(&self) -> bool {
-        self.allocated_count == 0 && self.mapped_count == 0
+        self.allocated_count == 0 && self.mapped_count == 0 && self.deferred_free_count == 0
     }
 }
 
 pub struct PhysicalSlabPool {
     slabs: BTreeMap<u64, Slab>,
     allocated_bytes: u64,
+    epoch_pins: SlabEpochTracker,
 }
 
 impl PhysicalSlabPool {
@@ -82,6 +89,7 @@ impl PhysicalSlabPool {
         Self {
             slabs: BTreeMap::new(),
             allocated_bytes: 0,
+            epoch_pins: SlabEpochTracker::new(),
         }
     }
 
@@ -173,6 +181,12 @@ impl PhysicalSlabPool {
             .map_err(XmemError::AllocationCapacity)?;
         map_refs.resize(page_count, 0);
 
+        let mut deferred_free = Vec::new();
+        deferred_free
+            .try_reserve_exact(page_count)
+            .map_err(XmemError::AllocationCapacity)?;
+        deferred_free.resize(page_count, false);
+
         let fd = Arc::new(create_memfd(c"uvr-xmem-slab", actual_bytes)?);
         let slab = Slab {
             base_pfn,
@@ -181,8 +195,10 @@ impl PhysicalSlabPool {
             granule,
             allocated,
             map_refs,
+            deferred_free,
             allocated_count: 0,
             mapped_count: 0,
+            deferred_free_count: 0,
         };
         let inserted_base = match self.slabs.entry(base_pfn) {
             Entry::Occupied(_) => return Err(XmemError::OutOfMemory),
@@ -200,7 +216,7 @@ impl PhysicalSlabPool {
             if out.len() >= needed {
                 break;
             }
-            if slab.allocated[idx] || slab.map_refs[idx] != 0 {
+            if slab.allocated[idx] || slab.map_refs[idx] != 0 || slab.deferred_free[idx] {
                 continue;
             }
             let Some(pfn) = slab.page_pfn(idx) else {
@@ -370,19 +386,21 @@ impl PhysicalSlabPool {
             let Some((base_pfn, idx)) = self.locate_pfn(pfn) else {
                 continue;
             };
-            let Some(slab) = self.slabs.get_mut(&base_pfn) else {
-                continue;
+            let unmapped = {
+                let Some(slab) = self.slabs.get_mut(&base_pfn) else {
+                    continue;
+                };
+                slab.allocated[idx] = false;
+                slab.allocated_count = slab.allocated_count.saturating_sub(1);
+                self.allocated_bytes = self.allocated_bytes.saturating_sub(slab.granule.bytes());
+                slab.map_refs[idx] == 0
             };
-            slab.allocated[idx] = false;
-            slab.allocated_count = slab.allocated_count.saturating_sub(1);
-            self.allocated_bytes = self.allocated_bytes.saturating_sub(slab.granule.bytes());
-            if slab.map_refs[idx] == 0
-                && let Some(offset) = slab.page_offset(idx)
-                && let Err(err) = punch_hole(slab.fd.as_raw_fd(), offset, slab.granule.bytes())
-            {
-                eprintln!("uvr-hle-xmem: punch_hole failed on slab 0x{base_pfn:x}: {err}");
-            }
-            if slab.is_reclaimable() && !reclaim_candidates.insert(base_pfn) {
+            let reclaimable = if unmapped {
+                self.retire_unmapped_page(base_pfn, idx, pfn)
+            } else {
+                false
+            };
+            if reclaimable && !reclaim_candidates.insert(base_pfn) {
                 eprintln!("uvr-hle-xmem: duplicate reclaim candidate 0x{base_pfn:x}");
             }
         }
@@ -443,7 +461,7 @@ impl PhysicalSlabPool {
         let Some((base_pfn, idx)) = self.locate_pfn(pfn) else {
             return;
         };
-        let reclaim = {
+        let needs_retire = {
             let Some(slab) = self.slabs.get_mut(&base_pfn) else {
                 return;
             };
@@ -452,18 +470,9 @@ impl PhysicalSlabPool {
             }
             slab.map_refs[idx] -= 1;
             slab.mapped_count = slab.mapped_count.saturating_sub(1);
-            if !slab.allocated[idx]
-                && slab.map_refs[idx] == 0
-                && let Some(offset) = slab.page_offset(idx)
-                && let Err(err) = punch_hole(slab.fd.as_raw_fd(), offset, slab.granule.bytes())
-            {
-                eprintln!(
-                    "uvr-hle-xmem: punch_hole failed on unmap for slab 0x{base_pfn:x}: {err}"
-                );
-            }
-            slab.is_reclaimable()
+            !slab.allocated[idx] && slab.map_refs[idx] == 0
         };
-        if reclaim {
+        if needs_retire && self.retire_unmapped_page(base_pfn, idx, pfn) {
             self.reclaim_slab(base_pfn);
         }
     }

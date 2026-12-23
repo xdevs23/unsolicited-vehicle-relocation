@@ -258,6 +258,7 @@ fn prepare_layouts_computes_once_and_inplace_pack_matches_linear_tight_tiled_and
     assert_eq!(calc.compute_layout_calls.load(Ordering::Acquire), 1);
     assert_eq!(&staged[..13], &[0xEEu8; 13]);
     assert_eq!(packed.digest_commits.len(), 3);
+    assert_eq!(packed.hashed_unchanged, 1);
     assert_eq!(packed.unreadable_commits.len(), 1);
     assert_eq!(packed.unreadable_commits[0].image, mk_img(14));
     assert_eq!(packed.uploads.len(), 4);

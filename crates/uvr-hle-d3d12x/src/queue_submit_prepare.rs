@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use uvr_gfx_core::{
     BufferHandle, GraphicsDevice, ImageHandle, QueueRole, RecordedGpuOp, SubmissionTicket,
@@ -30,6 +31,7 @@ use crate::resource_heap_sync::{retire_gpu_handle_from_resource_heaps, sync_boun
 use crate::sampler_heap_sync::sync_bound_sampler_heaps;
 use crate::state::{ObjectTables, RecordedCmdOp};
 use crate::state_services::D3D12XServices;
+use crate::submit_detail::SnapshotTiming;
 use crate::tables_msg::{SubmitSnapshotOutput, SubmitTranslateInput};
 use crate::uma_image_sync::{
     ImageDigestCommit, ImageUnreadableCommit, emit_uma_image_upload_prefix,
@@ -312,6 +314,7 @@ pub(crate) fn snapshot_submit_prep_on_tables(
     uncovered_heap_staging: UncoveredHeapStaging,
     map_version: Option<u64>,
 ) -> Result<SubmitSnapshotOutput, D3D12XError> {
+    let entered_actor_at = Instant::now();
     let mut desc_cache = DescriptorTableCache::new(tables, dev_handle);
     let UmaSubmitSnapshot {
         staging: uma_snapshot,
@@ -325,6 +328,7 @@ pub(crate) fn snapshot_submit_prep_on_tables(
         uncovered_heap_staging,
         &mut desc_cache,
     )?;
+    let staging_done_at = Instant::now();
     let flush_snapshot = snapshot_source_flushes(
         tables,
         dev_handle,
@@ -339,6 +343,11 @@ pub(crate) fn snapshot_submit_prep_on_tables(
         uma_snapshot,
         flush_snapshot,
         pooled_raw_uma,
+        timing: SnapshotTiming {
+            entered_actor_at,
+            staging: staging_done_at.saturating_duration_since(entered_actor_at),
+            flushes: staging_done_at.elapsed(),
+        },
     })
 }
 

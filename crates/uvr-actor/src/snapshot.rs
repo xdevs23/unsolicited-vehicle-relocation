@@ -5,7 +5,8 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::persistent_map::{MapIter, PersistentMap};
+use crate::persistent_map::PersistentMap;
+use crate::persistent_map_iter::MapIter;
 use crate::sync::{lock_unpoisoned, read_unpoisoned, write_unpoisoned};
 
 struct LatestInner<T> {

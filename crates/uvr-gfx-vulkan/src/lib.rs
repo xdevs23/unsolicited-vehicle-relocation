@@ -14,6 +14,7 @@ mod command_record;
 mod command_record_state;
 mod command_render;
 mod command_resource_heap;
+mod command_slot_ring;
 mod command_timestamps;
 mod command_transfer;
 #[forbid(unsafe_code)]
@@ -82,6 +83,7 @@ mod staging_alloc;
 mod staging_batch;
 mod staging_cursor;
 mod staging_upload;
+mod submission_timing;
 mod surface;
 mod swapchain;
 mod swapchain_clear;

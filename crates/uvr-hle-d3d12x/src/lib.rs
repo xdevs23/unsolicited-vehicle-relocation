@@ -162,6 +162,8 @@ mod state_ops;
 #[forbid(unsafe_code)]
 mod state_services;
 #[forbid(unsafe_code)]
+mod submit_detail;
+#[forbid(unsafe_code)]
 mod submit_profile;
 #[forbid(unsafe_code)]
 mod tables_actor;

@@ -3,10 +3,12 @@
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use crate::abi::memory_protect_to_linux_prot;
-use crate::arena::{PageState, XMemArena};
+use uvr_actor::{PersistentMap, SendError, WeakActorHandle};
+
+use crate::actor::{XMemCommand, XMemPhysicalCommand};
+use crate::arena::XMemArena;
 use crate::error::XmemError;
-use crate::sys::PROT_READ;
+use crate::slab::SlabPageIoTarget;
 
 pub(crate) enum VirtualReadChunk {
     Zero {
@@ -95,103 +97,249 @@ fn push_memfd(
     });
 }
 
-pub(crate) fn plan_virtual_read(
-    arena: &XMemArena,
-    va: u64,
-    byte_len: usize,
-) -> Result<Option<Vec<VirtualReadChunk>>, XmemError> {
-    let total_u64 = u64::try_from(byte_len).map_err(|_| XmemError::InvalidArgument)?;
-    let end = va
-        .checked_add(total_u64)
-        .ok_or(XmemError::InvalidArgument)?;
-    let mut chunks = Vec::new();
-    let mut has_readable_candidate = false;
-    let mut cursor = va;
+#[derive(Clone)]
+struct FileBackedPage {
+    end: u64,
+    fd: Arc<OwnedFd>,
+    offset: u64,
+}
 
-    while cursor < end {
-        let dst_offset = usize::try_from(cursor - va).map_err(|_| XmemError::InvalidArgument)?;
-        if let Some(heap_base) = arena.heap_base_containing(cursor)
-            && let Some(alloc) = arena.heap_allocs.get(&heap_base)
-        {
-            let heap_end = heap_base
-                .checked_add(alloc.reservation.usable_size)
-                .ok_or(XmemError::InvalidArgument)?;
-            let seg_end = end.min(heap_end);
-            let len = usize::try_from(seg_end - cursor).map_err(|_| XmemError::InvalidArgument)?;
-            push_safe_memory(&mut chunks, dst_offset, cursor, len);
-            has_readable_candidate = true;
-            cursor = seg_end;
-            continue;
+#[derive(Clone, Default)]
+pub(crate) struct FileBackedPages {
+    by_va: PersistentMap<u64, FileBackedPage>,
+}
+
+impl FileBackedPages {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            by_va: PersistentMap::new(),
         }
-        if let Some(region_base) = arena.region_base_containing(cursor)
-            && let Some(region) = arena.regions.get(&region_base)
-        {
-            let seg_end = end.min(region.end());
-            let step = region.step_bytes;
-            if step == 0 {
-                return Err(XmemError::InvalidArgument);
-            }
-            while cursor < seg_end {
-                let idx = usize::try_from((cursor - region_base) / step)
-                    .map_err(|_| XmemError::InvalidArgument)?;
-                let page_state = *region.pages.get(idx).ok_or(XmemError::InvalidArgument)?;
-                let page_va = region.page_va(idx).ok_or(XmemError::InvalidArgument)?;
-                let page_end = page_va
-                    .checked_add(step)
-                    .ok_or(XmemError::InvalidArgument)?;
-                let slice_end = seg_end.min(page_end);
-                let in_page_off = cursor - page_va;
-                let span_u64 = slice_end - cursor;
-                let chunk_len =
-                    usize::try_from(span_u64).map_err(|_| XmemError::InvalidArgument)?;
-                let dst_off =
-                    usize::try_from(cursor - va).map_err(|_| XmemError::InvalidArgument)?;
-                match page_state {
-                    PageState::MappedPhysical { pfn, .. } => {
-                        if let Some(target) = arena.slabs.io_target_for_mapped(pfn)
-                            && in_page_off
-                                .checked_add(span_u64)
-                                .is_some_and(|e| e <= target.page_bytes)
-                            && let Some(fd_offset) = target.offset.checked_add(in_page_off)
-                        {
-                            push_memfd(&mut chunks, dst_off, target.fd, fd_offset, chunk_len);
-                            has_readable_candidate = true;
-                        } else {
-                            push_zero(&mut chunks, dst_off, chunk_len);
-                        }
-                    }
-                    PageState::Committed {
-                        protect,
-                        raw_protect,
-                        ..
-                    } => {
-                        if (memory_protect_to_linux_prot(protect, raw_protect) & PROT_READ) != 0 {
-                            push_safe_memory(&mut chunks, dst_off, cursor, chunk_len);
-                            has_readable_candidate = true;
-                        } else {
-                            push_zero(&mut chunks, dst_off, chunk_len);
-                        }
-                    }
-                    PageState::Reserved => {
-                        push_zero(&mut chunks, dst_off, chunk_len);
-                    }
-                }
-                cursor = slice_end;
-            }
-            continue;
-        }
-        let next_region = arena.regions.range(cursor..end).next().map(|(&b, _)| b);
-        let next_heap = arena.heap_allocs.range(cursor..end).next().map(|(&b, _)| b);
-        let next_tracked = match (next_region, next_heap) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let gap_end = next_tracked.unwrap_or(end);
-        let chunk_len =
-            usize::try_from(gap_end - cursor).map_err(|_| XmemError::InvalidArgument)?;
-        push_zero(&mut chunks, dst_offset, chunk_len);
-        cursor = gap_end;
     }
 
-    Ok(has_readable_candidate.then_some(chunks))
+    pub(crate) fn track(&mut self, page_va: u64, step: u64, target: SlabPageIoTarget) {
+        if let Some(end) = page_va.checked_add(step.min(target.page_bytes)) {
+            self.by_va.extend([(
+                page_va,
+                FileBackedPage {
+                    end,
+                    fd: target.fd,
+                    offset: target.offset,
+                },
+            )]);
+        }
+    }
+
+    pub(crate) fn untrack(&mut self, page_va: u64) {
+        drop(self.by_va.remove(&page_va));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.by_va.clear();
+    }
+}
+
+pub(crate) struct ReadSnapshotGuard {
+    actor: WeakActorHandle<XMemCommand>,
+    snapshot_id: u64,
+}
+
+impl ReadSnapshotGuard {
+    pub(crate) const fn new(actor: WeakActorHandle<XMemCommand>, snapshot_id: u64) -> Self {
+        Self { actor, snapshot_id }
+    }
+}
+
+impl Drop for ReadSnapshotGuard {
+    fn drop(&mut self) {
+        let cmd = XMemCommand::Physical(XMemPhysicalCommand::ReleaseReadSnapshot {
+            snapshot_id: self.snapshot_id,
+        });
+        match self.actor.tell(cmd) {
+            Ok(()) | Err(SendError::ActorStopped(_)) => {}
+            Err(err) => {
+                eprintln!("uvr-hle-xmem: releasing read snapshot failed: {err}");
+            }
+        }
+    }
+}
+
+pub(crate) struct RawReadPlanSnapshot {
+    pub(crate) file_pages: FileBackedPages,
+    pub(crate) readable: PersistentMap<u64, u64>,
+    pub(crate) snapshot_id: u64,
+    pub(crate) write_log_cursor: u64,
+}
+
+pub(crate) struct RawReadableSnapshot {
+    pub(crate) map_version: u64,
+    pub(crate) ranges: Arc<[(u64, u64)]>,
+    pub(crate) reserved: Arc<[(u64, u64)]>,
+    pub(crate) plan: RawReadPlanSnapshot,
+}
+
+pub(crate) struct VirtualReadPlan {
+    file_pages: FileBackedPages,
+    readable: PersistentMap<u64, u64>,
+    pin: ReadSnapshotGuard,
+}
+
+impl VirtualReadPlan {
+    pub(crate) const fn new(
+        file_pages: FileBackedPages,
+        readable: PersistentMap<u64, u64>,
+        pin: ReadSnapshotGuard,
+    ) -> Self {
+        Self {
+            file_pages,
+            readable,
+            pin,
+        }
+    }
+}
+
+struct ReadChunks {
+    va: u64,
+    chunks: Vec<VirtualReadChunk>,
+    has_readable_candidate: bool,
+}
+
+impl ReadChunks {
+    fn placement(&self, start: u64, end: u64) -> Result<(usize, usize), XmemError> {
+        let dst_offset =
+            usize::try_from(start - self.va).map_err(|_| XmemError::InvalidArgument)?;
+        let len = usize::try_from(end - start).map_err(|_| XmemError::InvalidArgument)?;
+        Ok((dst_offset, len))
+    }
+
+    fn push_unreadable(&mut self, start: u64, end: u64) -> Result<(), XmemError> {
+        if end > start {
+            let (dst_offset, len) = self.placement(start, end)?;
+            push_zero(&mut self.chunks, dst_offset, len);
+        }
+        Ok(())
+    }
+
+    fn push_process_memory(&mut self, start: u64, end: u64) -> Result<(), XmemError> {
+        let (dst_offset, len) = self.placement(start, end)?;
+        push_safe_memory(&mut self.chunks, dst_offset, start, len);
+        self.has_readable_candidate = true;
+        Ok(())
+    }
+
+    fn push_file(
+        &mut self,
+        start: u64,
+        end: u64,
+        page: &FileBackedPage,
+        in_page_offset: u64,
+    ) -> Result<(), XmemError> {
+        let (dst_offset, len) = self.placement(start, end)?;
+        let fd_offset = page
+            .offset
+            .checked_add(in_page_offset)
+            .ok_or(XmemError::InvalidArgument)?;
+        push_memfd(
+            &mut self.chunks,
+            dst_offset,
+            Arc::clone(&page.fd),
+            fd_offset,
+            len,
+        );
+        self.has_readable_candidate = true;
+        Ok(())
+    }
+
+    fn push_without_file_pages(
+        &mut self,
+        readable: &PersistentMap<u64, u64>,
+        start: u64,
+        end: u64,
+    ) -> Result<(), XmemError> {
+        let mut cursor = start;
+        for (&range_start, &range_end) in readable.range_from_floor(&start) {
+            if range_start >= end {
+                break;
+            }
+            if range_end <= cursor {
+                continue;
+            }
+            let from = range_start.max(cursor);
+            let to = range_end.min(end);
+            self.push_unreadable(cursor, from)?;
+            self.push_process_memory(from, to)?;
+            cursor = to;
+        }
+        self.push_unreadable(cursor, end)
+    }
+}
+
+impl VirtualReadPlan {
+    pub(crate) fn chunks(
+        &self,
+        va: u64,
+        byte_len: usize,
+    ) -> Result<Option<Vec<VirtualReadChunk>>, XmemError> {
+        debug_assert_ne!(self.pin.snapshot_id, 0);
+        let end = u64::try_from(byte_len)
+            .ok()
+            .and_then(|len| va.checked_add(len))
+            .ok_or(XmemError::InvalidArgument)?;
+        let mut out = ReadChunks {
+            va,
+            chunks: Vec::new(),
+            has_readable_candidate: false,
+        };
+        let mut cursor = va;
+        for (&page_va, page) in self.file_pages.by_va.range_from_floor(&va) {
+            if page_va >= end {
+                break;
+            }
+            if page.end <= cursor {
+                continue;
+            }
+            if page_va > cursor {
+                out.push_without_file_pages(&self.readable, cursor, page_va)?;
+                cursor = page_va;
+            }
+            let stop = page.end.min(end);
+            out.push_file(cursor, stop, page, cursor - page_va)?;
+            cursor = stop;
+        }
+        if cursor < end {
+            out.push_without_file_pages(&self.readable, cursor, end)?;
+        }
+        Ok(out.has_readable_candidate.then_some(out.chunks))
+    }
+}
+
+pub(crate) struct ReadableSnapshot {
+    pub(crate) map_version: u64,
+    pub(crate) ranges: Arc<[(u64, u64)]>,
+    pub(crate) reserved: Arc<[(u64, u64)]>,
+    pub(crate) plan: VirtualReadPlan,
+    pub(crate) write_log_cursor: u64,
+}
+
+impl XMemArena {
+    pub(crate) fn raw_read_plan_snapshot(&mut self) -> RawReadPlanSnapshot {
+        let snapshot_id = self.slabs.acquire_read_snapshot();
+        RawReadPlanSnapshot {
+            file_pages: self.file_pages.clone(),
+            readable: self.mapped_intervals.mapped_persistent(),
+            snapshot_id,
+            write_log_cursor: self.external_write_log.cursor(),
+        }
+    }
+
+    pub(crate) fn raw_readable_snapshot(&mut self) -> RawReadableSnapshot {
+        let plan = self.raw_read_plan_snapshot();
+        let (map_version, ranges, reserved) = self.mapped_intervals.snapshot();
+        RawReadableSnapshot {
+            map_version,
+            ranges,
+            reserved,
+            plan,
+        }
+    }
 }

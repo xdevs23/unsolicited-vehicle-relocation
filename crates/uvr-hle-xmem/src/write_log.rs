@@ -29,6 +29,7 @@ pub(crate) fn coalesce_va_ranges(ranges: &mut Vec<(u64, u64)>) {
 pub(crate) struct ExternalWriteLog {
     cursor: u64,
     min_retained_cursor: u64,
+    folded_up_to_cursor: u64,
     entries: VecDeque<(u64, u64, u64)>,
     open_batches: usize,
     batched_ranges: Vec<(u64, u64)>,
@@ -40,10 +41,16 @@ impl ExternalWriteLog {
         Self {
             cursor: 0,
             min_retained_cursor: 0,
+            folded_up_to_cursor: 0,
             entries: VecDeque::new(),
             open_batches: 0,
             batched_ranges: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub(crate) const fn cursor(&self) -> u64 {
+        self.cursor
     }
 
     pub(crate) const fn begin_batch(&mut self) {
@@ -76,6 +83,7 @@ impl ExternalWriteLog {
             self.entries.clear();
             self.cursor = 1;
             self.min_retained_cursor = 1;
+            self.folded_up_to_cursor = 1;
             return;
         }
         let previous_cursor = self.cursor;
@@ -97,6 +105,7 @@ impl ExternalWriteLog {
     }
 
     fn fold_entries_into_cursor(&mut self, cursor: u64) {
+        self.folded_up_to_cursor = self.folded_up_to_cursor.max(cursor);
         let mut folded: Vec<(u64, u64)> = self
             .entries
             .drain(..)
@@ -120,22 +129,37 @@ impl ExternalWriteLog {
 
     #[must_use]
     pub(crate) fn ranges_since(&self, since_cursor: u64) -> (u64, Option<Vec<(u64, u64)>>) {
-        if since_cursor == self.cursor {
-            return (self.cursor, Some(Vec::new()));
+        self.ranges_between(since_cursor, self.cursor)
+    }
+
+    #[must_use]
+    pub(crate) fn ranges_between(
+        &self,
+        since_cursor: u64,
+        up_to_cursor: u64,
+    ) -> (u64, Option<Vec<(u64, u64)>>) {
+        if up_to_cursor > self.cursor || since_cursor > self.cursor {
+            return (up_to_cursor.min(self.cursor), None);
         }
-        if since_cursor > self.cursor || since_cursor < self.min_retained_cursor {
-            return (self.cursor, None);
+        if since_cursor >= up_to_cursor {
+            return (up_to_cursor, Some(Vec::new()));
+        }
+        if since_cursor < self.min_retained_cursor || up_to_cursor < self.folded_up_to_cursor {
+            return (up_to_cursor, None);
         }
         let first_newer = self
             .entries
             .partition_point(|&(entry_cursor, _, _)| entry_cursor <= since_cursor);
+        let end_idx = self
+            .entries
+            .partition_point(|&(entry_cursor, _, _)| entry_cursor <= up_to_cursor);
         let mut ranges: Vec<(u64, u64)> = self
             .entries
-            .range(first_newer..)
+            .range(first_newer..end_idx)
             .map(|&(_, start, end)| (start, end))
             .collect();
         coalesce_va_ranges(&mut ranges);
-        (self.cursor, Some(ranges))
+        (up_to_cursor, Some(ranges))
     }
 }
 
@@ -298,12 +322,16 @@ impl XMemArena {
         if let Some(aliased) = self.mapped_pfn_index.add(pfn, page_va, step) {
             self.external_write_log.record_ranges(&aliased);
         }
+        if let Some(target) = self.slabs.io_target_for_mapped(pfn) {
+            self.file_pages.track(page_va, step, target);
+        }
     }
 
     pub(crate) fn untrack_mapped_pfn(&mut self, pfn: u64, page_va: u64) {
         if let Some(remaining) = self.mapped_pfn_index.remove(pfn, page_va) {
             self.external_write_log.record_ranges(&remaining);
         }
+        self.file_pages.untrack(page_va);
     }
 
     pub(crate) fn update_mapped_pfn_index(
@@ -381,6 +409,16 @@ impl XMemArena {
         cursor: u64,
     ) -> (u64, Option<Vec<(u64, u64)>>) {
         self.external_write_log.ranges_since(cursor)
+    }
+
+    #[must_use]
+    pub(crate) fn written_virtual_ranges_between(
+        &self,
+        since_cursor: u64,
+        up_to_cursor: u64,
+    ) -> (u64, Option<Vec<(u64, u64)>>) {
+        self.external_write_log
+            .ranges_between(since_cursor, up_to_cursor)
     }
 
     #[must_use]

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use uvr_actor::{ActorHandle, Intake, OnceInit, ReplySender, SendError, spawn};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{BufferHandle, ImageHandle, ImageUsageFlags};
-use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome};
+use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome, PhysicalPageStore};
 
 use crate::abi::{D3D12Box, D3D12Range};
 use crate::error::D3D12XError;
@@ -316,12 +316,14 @@ impl D3D12TablesHandle {
         dev_handle: u64,
         recorded_ops: Arc<[RecordedCmdOp]>,
         live_guest_mem: bool,
+        page_store: Option<Arc<dyn PhysicalPageStore>>,
     ) -> Result<UnmaterializedOps, D3D12XError> {
         self.ask(|reply| {
             TablesMsg::Materialize(MaterializeTablesMsg::CollectUnmaterializedOps {
                 dev_handle,
                 recorded_ops,
                 live_guest_mem,
+                page_store,
                 reply,
             })
         })?

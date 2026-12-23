@@ -2,8 +2,8 @@
 
 use uvr_actor::ReplySender;
 use uvr_runtime_core::{
-    AliasedVirtualRangesVersioned, MappedVirtualRanges, MemoryProtect, MemoryRegionInfo,
-    PageMappingRange, WrittenVirtualRanges,
+    AliasedVirtualRangesVersioned, MemoryProtect, MemoryRegionInfo, PageMappingRange,
+    WrittenVirtualRanges,
 };
 
 use crate::abi::{MemoryBasicInformation, PageGranule, WorkingSetStatistics};
@@ -11,7 +11,7 @@ use crate::arena::{PageState, VirtualAllocParams};
 use crate::arena_heap::TakenRelease;
 use crate::arena_placeholder::ClaimedPlaceholderSplit;
 use crate::error::XmemError;
-use crate::phys_read_plan::VirtualReadChunk;
+use crate::phys_read_plan::{RawReadPlanSnapshot, RawReadableSnapshot};
 use crate::pressure::HostMemorySnapshot;
 use crate::slab::PageIoTarget;
 use crate::sys::VaReservation;
@@ -134,11 +134,18 @@ pub(crate) enum XMemPhysicalCommand {
         batches: Vec<OwnedPageMappingBatch>,
         reply: ReplySender<Result<Vec<(u64, u64)>, XmemError>>,
     },
-    RecordPhysicalPageWrites {
+    PinPageIoTargets {
+        pfns: Vec<u64>,
+        reply: ReplySender<Result<Vec<PageIoTarget>, XmemError>>,
+    },
+    FinishPinnedPageWrite {
         pfns: Vec<u64>,
         first_page_offset: usize,
         byte_len: usize,
         reply: ReplySender<()>,
+    },
+    ReleaseReadSnapshot {
+        snapshot_id: u64,
     },
 }
 
@@ -160,16 +167,19 @@ pub(crate) enum XMemQueryCommand {
         pfns: Vec<u64>,
         reply: ReplySender<Result<Vec<PageIoTarget>, XmemError>>,
     },
-    PlanVirtualRead {
-        va: u64,
-        len: usize,
-        reply: ReplySender<Result<Option<Vec<VirtualReadChunk>>, XmemError>>,
+    SnapshotReadPlan {
+        reply: ReplySender<RawReadPlanSnapshot>,
     },
-    SnapshotMappedVirtualRanges {
-        reply: ReplySender<Result<MappedVirtualRanges, XmemError>>,
+    SnapshotReadable {
+        reply: ReplySender<RawReadableSnapshot>,
     },
     WrittenVirtualRangesSince {
         cursor: u64,
+        reply: ReplySender<Result<WrittenVirtualRanges, XmemError>>,
+    },
+    WrittenVirtualRangesBetween {
+        since_cursor: u64,
+        up_to_cursor: u64,
         reply: ReplySender<Result<WrittenVirtualRanges, XmemError>>,
     },
     AliasedVirtualRanges {

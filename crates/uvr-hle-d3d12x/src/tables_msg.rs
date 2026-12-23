@@ -9,7 +9,7 @@ use uvr_gfx_core::{
     BufferHandle, GraphicsDevice, ImageHandle, ImageUsageFlags, PipelineResolver, QueueRole,
     SubmissionTicket, SurfaceHandleOwner, Swapchain,
 };
-use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome};
+use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome, PhysicalPageStore};
 
 use crate::abi::{D3D12Box, D3D12Range};
 use crate::buffer_dirty_track::UmaDirtyTracker;
@@ -39,6 +39,7 @@ use crate::state::{
     BlobState, DeserializerState, DeviceState, RecordedCmdOp, RecordedTouch,
     VersionedDeserializerState,
 };
+use crate::submit_detail::SnapshotTiming;
 use crate::uma_image_sync::{ImageDigestCommit, ImageUnreadableCommit};
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingSnapshot};
 use crate::uma_staging_pool::UmaChunkStagingSlot;
@@ -177,6 +178,7 @@ pub(crate) enum MaterializeTablesMsg {
         dev_handle: u64,
         recorded_ops: Arc<[RecordedCmdOp]>,
         live_guest_mem: bool,
+        page_store: Option<Arc<dyn PhysicalPageStore>>,
         reply: ReplySender<Result<UnmaterializedOps, D3D12XError>>,
     },
     Prepare {
@@ -246,6 +248,7 @@ pub(crate) struct SubmitSnapshotOutput {
     pub(crate) uma_snapshot: Option<UmaStagingSnapshot>,
     pub(crate) flush_snapshot: SourceFlushSnapshot,
     pub(crate) pooled_raw_uma: PooledRawUmaBindings,
+    pub(crate) timing: SnapshotTiming,
 }
 
 pub(crate) struct SubmitTranslateInput {
@@ -261,6 +264,7 @@ pub(crate) struct SubmitTranslateInput {
     pub(crate) new_uma_staging: Option<(BufferHandle, u64)>,
     pub(crate) resolved_flushes: ResolvedSourceFlushes,
     pub(crate) preupload: UmaImagePreuploadResult,
+    pub(crate) page_store: Option<Arc<dyn PhysicalPageStore>>,
 }
 
 pub(crate) struct SubmitCommitInput {

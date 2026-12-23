@@ -101,6 +101,7 @@ impl CountingLivePageStore {
                 map_version: cur.mapped_ranges.as_ref().map_or(1, |m| m.map_version + 1),
                 reserved_ranges: Arc::clone(&arc),
                 ranges: arc,
+                pinned_store: None,
             });
             (next, ())
         });

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
+
 use uvr_actor::OnceInit;
 use uvr_guest_mem::{GuestMemError, ReadableVmaMap, validate_range};
 use uvr_runtime_core::{PhysicalPageStore, SubmitStage};
 
+use crate::buffer_page_sync::subtract_page_ranges;
 use crate::error::D3D12XError;
 use crate::parallel_work::{run_indexed_parallel_with_workers, worker_count};
+use crate::state::D3D12XInner;
 use crate::submit_profile::SubmitProfile;
 use crate::uma_read::{
     LiveUmaSource, map_page_store_read_err, probe_live_uma_region, read_host_uma_bounded,
@@ -19,6 +23,7 @@ struct PageStoreSnapshot {
     map_version: u64,
     mapped: ReadableVmaMap,
     reserved: ReadableVmaMap,
+    pinned_store: Option<Arc<dyn PhysicalPageStore>>,
 }
 
 pub(crate) struct LiveUmaReadabilityMap<'a> {
@@ -47,6 +52,7 @@ impl<'a> LiveUmaReadabilityMap<'a> {
                 map_version: snapshot.map_version,
                 mapped: ReadableVmaMap::from_coalesced(snapshot.ranges),
                 reserved: ReadableVmaMap::from_coalesced(snapshot.reserved_ranges),
+                pinned_store: snapshot.pinned_store,
             }
         });
         Ok(Self {
@@ -58,8 +64,25 @@ impl<'a> LiveUmaReadabilityMap<'a> {
     }
 
     #[must_use]
-    pub(crate) const fn page_store(&self) -> Option<&'a dyn PhysicalPageStore> {
-        self.page_store
+    fn pinned_page_store(&self) -> Option<&Arc<dyn PhysicalPageStore>> {
+        self.page_store_snapshot.as_ref()?.pinned_store.as_ref()
+    }
+
+    #[must_use]
+    pub(crate) fn shared_page_store(
+        &self,
+        inner: &D3D12XInner,
+    ) -> Option<Arc<dyn PhysicalPageStore>> {
+        self.pinned_page_store()
+            .map(Arc::clone)
+            .or_else(|| inner.physical_page_store())
+    }
+
+    #[must_use]
+    pub(crate) fn page_store(&self) -> Option<&dyn PhysicalPageStore> {
+        self.pinned_page_store()
+            .map(AsRef::as_ref)
+            .or(self.page_store)
     }
 
     #[must_use]
@@ -101,7 +124,37 @@ impl<'a> LiveUmaReadabilityMap<'a> {
             .as_ref()
     }
 
+    pub(crate) fn host_candidate_subranges(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<(u64, u64)>, D3D12XError> {
+        let Some(snapshot) = &self.page_store_snapshot else {
+            return Ok(vec![(start, end)]);
+        };
+        let len = end.saturating_sub(start);
+        let mapped = snapshot.mapped.readable_subranges(start, len);
+        let reserved = snapshot.reserved.readable_subranges(start, len);
+        let holes = subtract_page_ranges(&reserved, &mapped);
+        let mut unreadable_holes = Vec::new();
+        for (hole_start, hole_end) in holes {
+            if self.is_first_byte_unreadable(hole_start)? {
+                unreadable_holes.push((hole_start, hole_end));
+            }
+        }
+        let mut candidates = subtract_page_ranges(&[(start, end)], &unreadable_holes);
+        candidates.retain(|&(s, e)| !snapshot.mapped.contains_range(s, e - s));
+        Ok(candidates)
+    }
+
+    fn is_first_byte_unreadable(&self, start: u64) -> Result<bool, D3D12XError> {
+        Ok(self.host_vma_map.get().is_none() && probe_live_uma_region(start, 1, None)?.is_none())
+    }
+
     fn is_host_readable(&self, start: u64, end: u64) -> Result<bool, D3D12XError> {
+        if self.is_first_byte_unreadable(start)? {
+            return Ok(false);
+        }
         if let Some(map) = self.host_vma_map() {
             return Ok(map.contains_range(start, end - start));
         }
@@ -156,31 +209,21 @@ impl<'a> LiveUmaReadabilityMap<'a> {
             return Ok(None);
         }
         let max_len_u64 = u64::try_from(max_len).map_err(|_| D3D12XError::OutOfMemory)?;
-        let prefix_len = |map: &ReadableVmaMap| {
-            map.readable_subranges(addr, max_len_u64)
-                .first()
-                .filter(|&&(s, e)| s == addr && e > addr)
-                .and_then(|&(s, e)| usize::try_from(e - s).ok())
-                .unwrap_or(0)
-                .min(max_len)
-        };
         if mapped.contains_range(addr, 1) {
             let Some(store) = self.page_store() else {
                 return Ok(None);
             };
-            let len = prefix_len(mapped);
+            let len = mapped
+                .readable_subranges(addr, max_len_u64)
+                .first()
+                .filter(|&&(s, e)| s == addr && e > addr)
+                .and_then(|&(s, e)| usize::try_from(e - s).ok())
+                .unwrap_or(0)
+                .min(max_len);
             return if len == 0 {
                 Ok(None)
             } else {
                 read_live_uma_bounded_from_page_store(store, addr, len)
-            };
-        }
-        if let Some(host_map) = self.host_vma_map() {
-            let len = prefix_len(host_map);
-            return if len == 0 {
-                Ok(None)
-            } else {
-                read_host_uma_bounded(addr, len)
             };
         }
         read_host_uma_bounded(addr, max_len)

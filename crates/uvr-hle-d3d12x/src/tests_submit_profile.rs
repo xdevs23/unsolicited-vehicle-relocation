@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MIT
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use uvr_gfx_core::QueueRole;
-use uvr_runtime_core::{DxMetricKind, PhysicalPageStoreConsumer, SubmitStage, UmaSyncCounter};
+use uvr_runtime_core::{
+    DxMetricKind, PhysicalPageStoreConsumer, SubmitDetail, SubmitStage, SubmitSubStage,
+    UmaSyncCounter,
+};
 
 use super::SubmitProfile;
 use crate::pso_resolve::PendingAsyncPipelines;
 use crate::queue_submit_stages::{SubmitRequest, prepare_execution_submission};
+use crate::submit_detail::SnapshotTiming;
 use crate::tests_live_uma_fixture::{RecordedProfile, UniformPageStore};
 use crate::tests_uma_image_sync_state::{release_all, setup_sync_harness};
 
@@ -110,4 +114,63 @@ fn preparing_a_submission_times_every_stage_it_passes() {
         Duration::ZERO
     );
     release_all(&hx.module, hx.owned);
+}
+
+#[test]
+fn sub_stage_times_are_recorded_separately_and_actor_wait_ends_when_the_actor_starts() {
+    let profile = SubmitProfile::default();
+    let requested_at = Instant::now();
+    profile.detail().add_snapshot_timing(
+        requested_at,
+        &SnapshotTiming {
+            entered_actor_at: requested_at + Duration::from_micros(250),
+            staging: Duration::from_micros(30),
+            flushes: Duration::from_nanos(4_900),
+        },
+    );
+    profile.detail().add_elapsed(
+        SubmitSubStage::MaterializeScanOps,
+        Duration::from_micros(700),
+    );
+    profile.detail().count_images_hashed_unchanged(3);
+    let recorded = RecordedProfile::of(&profile);
+    let detail = |detail| recorded.metric(DxMetricKind::SubmitDetail(detail));
+    let expected = [250, 30, 4, 0, 0, 700, 0, 0];
+    for (sub_stage, micros) in SubmitSubStage::ALL.into_iter().zip(expected) {
+        assert_eq!(
+            detail(SubmitDetail::SubStageMicros(sub_stage)),
+            micros,
+            "{sub_stage:?}"
+        );
+    }
+    assert_eq!(detail(SubmitDetail::ImagesHashedUnchanged), 3);
+}
+
+#[test]
+fn materialize_probe_plan_sub_stage_excludes_probe_and_readability_snapshot() {
+    let profile = SubmitProfile::default();
+    let nested = Duration::from_hours(1);
+    let outcome = profile.time_excluding(
+        SubmitStage::Materialize,
+        &[SubmitStage::ReadabilitySnapshot, SubmitStage::Probe],
+        || {
+            profile.time_sub_stage_excluding(
+                SubmitSubStage::MaterializeProbePlan,
+                &[SubmitStage::ReadabilitySnapshot, SubmitStage::Probe],
+                || {
+                    profile.add_elapsed(SubmitStage::Probe, nested);
+                    profile.add_elapsed(SubmitStage::ReadabilitySnapshot, nested);
+                    99
+                },
+            )
+        },
+    );
+    assert_eq!(outcome, 99);
+    let recorded = RecordedProfile::of(&profile);
+    let materialize_us = recorded.metric(DxMetricKind::SubmitStageMicros(SubmitStage::Materialize));
+    let probe_plan_us = recorded.metric(DxMetricKind::SubmitDetail(SubmitDetail::SubStageMicros(
+        SubmitSubStage::MaterializeProbePlan,
+    )));
+    assert_eq!(probe_plan_us, 0);
+    assert!(probe_plan_us <= materialize_us);
 }

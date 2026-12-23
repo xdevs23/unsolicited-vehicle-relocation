@@ -106,6 +106,10 @@ fn pack_remaining_staging(
         page_store,
         &mut bytes,
     )?;
+    readability
+        .profile()
+        .detail()
+        .count_images_hashed_unchanged(images.hashed_unchanged);
     let root_view_bytes = root_views_end - root_views_start;
     let section_bytes = |len: usize| u64::try_from(len).map_err(|_| D3D12XError::OutOfMemory);
     let source_bytes = SubmitStagingBytes {

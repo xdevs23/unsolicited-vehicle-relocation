@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use uvr_registry_core::Capability;
 
+use crate::submit_detail::SubmitDetail;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UmaUploadSource {
     RawStaging,
@@ -57,6 +59,7 @@ pub enum DxMetricKind {
     UmaUploadBytes,
     UmaSourceBytes(UmaUploadSource),
     SubmitStageMicros(SubmitStage),
+    SubmitDetail(SubmitDetail),
     UmaSync(UmaSyncCounter),
     DirtyLogOverflow,
     PageDirtyTrackerActive,

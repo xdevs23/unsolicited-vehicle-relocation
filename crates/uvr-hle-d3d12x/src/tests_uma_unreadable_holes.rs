@@ -95,8 +95,10 @@ fn span_with_mapped_head(base: u64) -> (RawSpanFixture, UniformPageStore) {
     )
 }
 
-fn proc_maps_parses(submit: &SpanSubmit) -> u64 {
-    submit.profile.counter(UmaSyncCounter::ProcMapsSnapshots)
+fn probed_holes(submit: &SpanSubmit) -> usize {
+    let parses = submit.profile.counter(UmaSyncCounter::ProcMapsSnapshots);
+    assert_eq!(parses, 0, "a reserved hole never needs the process map");
+    submit.newly_unreadable
 }
 
 #[test]
@@ -106,12 +108,12 @@ fn unreadable_hole_is_not_probed_again_until_the_map_version_advances() {
 
     let first = span.submit(Some(&store));
     assert_eq!(first.flushes, [(0, vec![0x5A; 4 * BUFFER_SYNC_PAGE_LEN])]);
-    assert_eq!(proc_maps_parses(&first), 1);
+    assert_eq!(probed_holes(&first), 1);
 
     for _ in 0..3 {
         let repeat = span.submit(Some(&store));
         assert_eq!(repeat.flushes, []);
-        assert_eq!(proc_maps_parses(&repeat), 0);
+        assert_eq!(probed_holes(&repeat), 0);
     }
 
     store.publish(&[(base, base + 6 * BUFFER_SYNC_PAGE_SIZE)]);
@@ -121,20 +123,20 @@ fn unreadable_hole_is_not_probed_again_until_the_map_version_advances() {
         grown.flushes,
         [(mapped_at, vec![0x5A; 2 * BUFFER_SYNC_PAGE_LEN])]
     );
-    assert_eq!(proc_maps_parses(&grown), 1);
-    assert_eq!(proc_maps_parses(&span.submit(Some(&store))), 0);
+    assert_eq!(probed_holes(&grown), 1);
+    assert_eq!(probed_holes(&span.submit(Some(&store))), 0);
 }
 
 #[test]
 fn remapping_a_known_hole_probes_it_again_at_the_same_map_version() {
     let base = 0x0000_2C80_0000_0000u64;
     let (mut span, store) = span_with_mapped_head(base);
-    assert_eq!(proc_maps_parses(&span.submit(Some(&store))), 1);
-    assert_eq!(proc_maps_parses(&span.submit(Some(&store))), 0);
+    assert_eq!(probed_holes(&span.submit(Some(&store))), 1);
+    assert_eq!(probed_holes(&span.submit(Some(&store))), 0);
     let hole = 5 * BUFFER_SYNC_PAGE_SIZE;
     span.remap(&[(base + hole, base + hole + BUFFER_SYNC_PAGE_SIZE)], &[]);
-    assert_eq!(proc_maps_parses(&span.submit(Some(&store))), 1);
-    assert_eq!(proc_maps_parses(&span.submit(Some(&store))), 0);
+    assert_eq!(probed_holes(&span.submit(Some(&store))), 1);
+    assert_eq!(probed_holes(&span.submit(Some(&store))), 0);
 }
 
 #[test]

@@ -32,6 +32,7 @@ use crate::uma_staging_pool::{
     release_reserved_uma_staging, return_uma_chunk_staging_slots, select_uma_staging_alloc_size,
     take_uma_chunk_staging_slots,
 };
+use crate::uma_upload_metrics::record_raw_span_activity;
 
 impl D3D12TablesActor {
     fn handle_queue_signal(
@@ -66,6 +67,19 @@ impl D3D12TablesActor {
                 u64::try_from(now.saturating_duration_since(prev).as_nanos()).unwrap_or(u64::MAX);
             std::num::NonZeroU64::new(elapsed_ns)
         })
+    }
+
+    fn handle_invalidate_remapped_uma(
+        &mut self,
+        dev_handle: u64,
+        spans: &crate::queue_page_mappings::RemappedVaSpans,
+    ) -> Option<crate::queue_page_mappings::EvictedRawUmaBuffers> {
+        let evicted =
+            invalidate_remapped_uma_resources_on_tables(&mut self.tables, dev_handle, spans);
+        if evicted.is_some() {
+            record_raw_span_activity(&self.services, &mut self.tables, dev_handle);
+        }
+        evicted
     }
 
     pub(crate) fn handle_queue(&mut self, msg: QueueTablesMsg) {
@@ -130,13 +144,7 @@ impl D3D12TablesActor {
                 dev_handle,
                 spans,
                 reply,
-            } => {
-                reply.send(invalidate_remapped_uma_resources_on_tables(
-                    &mut self.tables,
-                    dev_handle,
-                    &spans,
-                ));
-            }
+            } => reply.send(self.handle_invalidate_remapped_uma(dev_handle, &spans)),
             QueueTablesMsg::PreparePresent {
                 handle,
                 present_res_handle,
@@ -174,6 +182,7 @@ impl D3D12TablesActor {
         match msg {
             SubmitTablesMsg::CommitSubmittedState { input, reply } => {
                 commit_submitted_state_on_tables(&mut self.tables, &input);
+                record_raw_span_activity(&self.services, &mut self.tables, input.dev_handle);
                 reply.send(());
             }
             SubmitTablesMsg::TakeUmaChunkStagingSlots { dev_handle, reply } => {
@@ -294,7 +303,7 @@ impl D3D12TablesActor {
             }
             SubmitTablesMsg::TranslateSubmitExecution { input, reply } => {
                 let completed_write_seq = self.services.fence_sync.completed_write_seq();
-                let page_store = self.services.physical_page_store();
+                let page_store = input.page_store.clone();
                 reply.send(translate_submit_execution_on_tables(
                     &self.services,
                     &mut self.tables,
@@ -430,5 +439,23 @@ impl D3D12TablesActor {
                 reply.send(());
             }
         }
+    }
+
+    pub(super) fn handle_release_com(
+        &mut self,
+        iface_id: u32,
+        handle: u64,
+    ) -> crate::release::ReleaseOutcome {
+        let outcome = crate::release::remove_com_object(&mut self.tables, iface_id, handle);
+        if outcome.removed_fence {
+            self.wake_fence_waiters(Some(handle));
+        }
+        if matches!(
+            outcome.cleanup,
+            Some(crate::release::ReleaseCleanup::Device { .. })
+        ) {
+            crate::uma_upload_metrics::record_raw_span_resident_bytes(&self.services, &self.tables);
+        }
+        outcome
     }
 }

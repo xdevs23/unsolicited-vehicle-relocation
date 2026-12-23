@@ -24,7 +24,7 @@ use crate::buffer_page_sync::{
 use crate::error::HRESULT_S_OK;
 use crate::fast_views::FastTableViews;
 use crate::queue_page_mappings::{
-    D3D12PageMappingBatchRaw, D3D12PageMappingRangeRaw, RemappedVaSpans,
+    D3D12PageMappingBatchRaw, D3D12PageMappingRangeRaw, PageMappingEvent, RemappedVaSpans,
     invalidate_remapped_uma_resources_on_tables,
 };
 use crate::state::{DeviceState, ObjectTables};
@@ -374,8 +374,10 @@ fn concurrent_digest_and_armed_commit_skips_remapped_pages_and_preserves_untouch
         &mut tables,
         dev_handle,
         &RemappedVaSpans {
-            mapped: vec![(base_va + TILE_64K_U64, base_va + 2 * TILE_64K_U64)],
-            unmapped: vec![(base_va + 2 * TILE_64K_U64, base_va + 3 * TILE_64K_U64)],
+            events: vec![
+                PageMappingEvent::Unmapped(base_va + 2 * TILE_64K_U64, base_va + 3 * TILE_64K_U64),
+                PageMappingEvent::Mapped(base_va + TILE_64K_U64, base_va + 2 * TILE_64K_U64),
+            ],
         },
     );
     assert!(evicted.is_none());

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod actor;
+mod fork_join;
 mod mailbox;
 mod persistent_map;
 mod pool;

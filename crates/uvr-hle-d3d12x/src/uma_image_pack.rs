@@ -23,7 +23,7 @@ use crate::uma_read::read_live_uma_bytes;
 
 enum Phase1Outcome<'a> {
     Ready(ReadyImage<'a>),
-    Unchanged(ImageDigestCommit),
+    Unchanged(Option<ImageDigestCommit>),
     Unreadable(ImageUnreadableCommit),
     Skip,
 }
@@ -100,18 +100,16 @@ fn prepare_candidate_source<'a>(
     };
     let digest = *blake3::hash(src_bytes.as_ref()).as_bytes();
     if cand.last_digest == Some(digest) {
-        return Ok(if cand.cpu_image_dirty {
-            Phase1Outcome::Unchanged(ImageDigestCommit {
+        return Ok(Phase1Outcome::Unchanged(cand.cpu_image_dirty.then_some(
+            ImageDigestCommit {
                 resource_handle: cand.resource_handle,
                 image: cand.gpu_image,
                 dirty_generation: cand.dirty_generation,
                 digest,
                 subresource_digests: None,
                 uploaded: false,
-            })
-        } else {
-            Phase1Outcome::Skip
-        });
+            },
+        )));
     }
     if layout.staging_align.is_none() {
         return Ok(skip_or_unreadable_p1(cand));
@@ -279,6 +277,7 @@ struct CollectedWriteJobs<'a> {
     write_jobs: Vec<WriteJob<'a>>,
     unchanged_commits: Vec<ImageDigestCommit>,
     unreadable_commits: Vec<ImageUnreadableCommit>,
+    hashed_unchanged: u64,
     end_offset: usize,
 }
 
@@ -291,6 +290,7 @@ fn collect_write_jobs<'a>(
     let mut write_jobs = Vec::new();
     let mut unchanged_commits = Vec::new();
     let mut unreadable_commits = Vec::new();
+    let mut hashed_unchanged = 0u64;
     for outcome in phase1 {
         match outcome {
             Phase1Outcome::Ready(ready) => {
@@ -312,7 +312,10 @@ fn collect_write_jobs<'a>(
                     end_offset,
                 });
             }
-            Phase1Outcome::Unchanged(commit) => unchanged_commits.push(commit),
+            Phase1Outcome::Unchanged(commit) => {
+                hashed_unchanged += 1;
+                unchanged_commits.extend(commit);
+            }
             Phase1Outcome::Unreadable(commit) => unreadable_commits.push(commit),
             Phase1Outcome::Skip => {}
         }
@@ -321,6 +324,7 @@ fn collect_write_jobs<'a>(
         write_jobs,
         unchanged_commits,
         unreadable_commits,
+        hashed_unchanged,
         end_offset: cursor,
     })
 }
@@ -384,11 +388,7 @@ pub(crate) fn pack_uma_image_candidates_prepared(
     bytes: &mut Vec<u8>,
 ) -> Result<PackedUmaImages, D3D12XError> {
     if candidates.is_empty() {
-        return Ok(PackedUmaImages {
-            uploads: Vec::new(),
-            digest_commits: Vec::new(),
-            unreadable_commits: Vec::new(),
-        });
+        return Ok(PackedUmaImages::default());
     }
     let indexed: Vec<usize> = (0..candidates.len()).collect();
     let has_calc = layout_calc.is_some();
@@ -400,13 +400,15 @@ pub(crate) fn pack_uma_image_candidates_prepared(
         write_jobs,
         unchanged_commits: mut digest_commits,
         mut unreadable_commits,
+        hashed_unchanged,
         end_offset: final_len,
     } = collect_write_jobs(phase1, layouts, initial_len)?;
     let Some(job_count) = NonZeroUsize::new(write_jobs.len()) else {
         return Ok(PackedUmaImages {
-            uploads: Vec::new(),
             digest_commits,
             unreadable_commits,
+            hashed_unchanged,
+            ..PackedUmaImages::default()
         });
     };
 
@@ -470,6 +472,7 @@ pub(crate) fn pack_uma_image_candidates_prepared(
         uploads,
         digest_commits,
         unreadable_commits,
+        hashed_unchanged,
     })
 }
 
@@ -480,11 +483,7 @@ pub(crate) fn pack_uma_image_candidates(
     bytes: &mut Vec<u8>,
 ) -> Result<PackedUmaImages, D3D12XError> {
     if candidates.is_empty() {
-        return Ok(PackedUmaImages {
-            uploads: Vec::new(),
-            digest_commits: Vec::new(),
-            unreadable_commits: Vec::new(),
-        });
+        return Ok(PackedUmaImages::default());
     }
     let layouts = prepare_image_layouts(candidates, layout_calc)?;
     pack_uma_image_candidates_prepared(candidates, &layouts, layout_calc, page_store, bytes)

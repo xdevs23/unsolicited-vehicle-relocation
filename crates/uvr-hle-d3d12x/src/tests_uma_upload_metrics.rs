@@ -7,7 +7,8 @@ use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{BufferHandle, DeviceOpenRequest, GraphicsBackend};
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{
-    ComDispatcher, DxMetricKind, SubmitStage, TelemetryConsumer, UmaSyncCounter, UmaUploadSource,
+    ComDispatcher, DxMetricKind, SubmitDetail, SubmitStage, SubmitSubStage, TelemetryConsumer,
+    UmaSyncCounter, UmaUploadSource,
 };
 
 use super::{FlushAttribution, HeapSpanUploadBytes};
@@ -98,9 +99,30 @@ fn submit_reports_bytes_per_source_that_add_up_to_the_total() {
         let recorded = sink.count_metric(DxMetricKind::SubmitStageMicros(stage));
         assert!(recorded > 0, "{stage:?}");
     }
+    let detail = |detail| sink.count_metric(DxMetricKind::SubmitDetail(detail));
+    for sub_stage in [
+        SubmitSubStage::MaterializeScanOps,
+        SubmitSubStage::MaterializeProbePlan,
+        SubmitSubStage::MaterializeAllocBuffers,
+    ] {
+        let recorded = detail(SubmitDetail::SubStageMicros(sub_stage));
+        assert!(recorded > 0, "{sub_stage:?}");
+    }
+    assert_eq!(detail(SubmitDetail::RawSpansCreated), 1);
+    assert!(detail(SubmitDetail::RawSpansResidentBytes) >= 4096);
+    assert_eq!(detail(SubmitDetail::UploadedPages), 1);
 
     h.module.release_com(heap.iface_id, heap.handle);
     h.release();
+    let last_resident = sink
+        .dx_metrics()
+        .into_iter()
+        .rev()
+        .find_map(|(kind, value)| {
+            (kind == DxMetricKind::SubmitDetail(SubmitDetail::RawSpansResidentBytes))
+                .then_some(value)
+        });
+    assert_eq!(last_resident, Some(0));
 }
 
 #[test]

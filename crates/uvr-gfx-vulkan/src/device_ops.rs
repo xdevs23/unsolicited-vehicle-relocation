@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use uvr_gfx_core::{
     BufferDesc, BufferHandle, BufferUploadSlice, CompiledShaderStage, CreatedPipeline,
@@ -10,7 +11,7 @@ use uvr_gfx_core::{
     PipelineLibraryHandle, PipelineLibraryPart, PipelineLinkMode, PipelineStateDescriptor,
     PipelineTimestampSample, PressureCause, QueueRole, ReclaimOutcome, RecordedGpuOp,
     ResourceHeapSetHandle, ResourceHeapUpdate, SamplerHeapSetHandle, SamplerHeapUpdate,
-    StagingUploadResult, SubmissionTicket, Swapchain, SwapchainConfig,
+    StagingUploadResult, SubmissionTicket, SubmissionTiming, Swapchain, SwapchainConfig,
 };
 
 use crate::device::VulkanDevice;
@@ -316,10 +317,12 @@ impl GraphicsDevice for VulkanDevice {
                     ops,
                     wait_tickets,
                 } => {
+                    let wait_started = Instant::now();
+                    let waited = self.inner.completion().wait_ticket(ticket);
                     self.inner
-                        .completion()
-                        .wait_ticket(ticket)
-                        .map_err(GfxError::from)?;
+                        .submission_timing()
+                        .add_command_slot_wait(wait_started.elapsed());
+                    waited.map_err(GfxError::from)?;
                     owned_ops = ops;
                     owned_waits = wait_tickets;
                 }
@@ -450,5 +453,9 @@ impl GraphicsDevice for VulkanDevice {
 
     fn drain_pipeline_timestamps(&self) -> Result<Vec<PipelineTimestampSample>, GfxError> {
         self.inner.memory_actor().drain_pipeline_timestamps()
+    }
+
+    fn take_submission_timing(&self) -> SubmissionTiming {
+        self.inner.submission_timing().take()
     }
 }

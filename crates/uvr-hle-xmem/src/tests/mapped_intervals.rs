@@ -75,35 +75,30 @@ struct VersionedArena {
 impl VersionedArena {
     fn new() -> Self {
         let mut arena = XMemArena::new();
-        let version = arena.mapped_virtual_ranges().map_version;
+        let (version, _, _) = arena.mapped_intervals.snapshot();
         Self { arena, version }
     }
 
     fn assert_step(&mut self, step: &str, expect_change: bool) {
         let before = self.version;
-        let snapshot = self.arena.mapped_virtual_ranges();
+        let (map_version, readable, reserved) = self.arena.mapped_intervals.snapshot();
         assert_eq!(
-            snapshot.ranges.as_ref(),
+            readable.as_ref(),
             walk_whole_page_table(&self.arena).as_slice(),
             "{step}"
         );
         assert_eq!(
-            snapshot.reserved_ranges.as_ref(),
+            reserved.as_ref(),
             walk_reserved_ranges(&self.arena).as_slice(),
             "{step}"
         );
-        assert_eq!(snapshot.map_version > before, expect_change, "{step}");
-        let again = self.arena.mapped_virtual_ranges();
-        assert_eq!(again.map_version, snapshot.map_version, "{step}");
-        assert!(
-            std::sync::Arc::ptr_eq(&again.ranges, &snapshot.ranges),
-            "{step}"
-        );
-        assert!(
-            std::sync::Arc::ptr_eq(&again.reserved_ranges, &snapshot.reserved_ranges),
-            "{step}"
-        );
-        self.version = snapshot.map_version;
+        assert_eq!(map_version > before, expect_change, "{step}");
+        let (again_version, again_readable, again_reserved) =
+            self.arena.mapped_intervals.snapshot();
+        assert_eq!(again_version, map_version, "{step}");
+        assert!(std::sync::Arc::ptr_eq(&again_readable, &readable), "{step}");
+        assert!(std::sync::Arc::ptr_eq(&again_reserved, &reserved), "{step}");
+        self.version = map_version;
     }
 
     fn reserve(&mut self, tiles: u64, is_physical: bool) -> u64 {

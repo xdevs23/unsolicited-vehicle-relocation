@@ -80,11 +80,12 @@ pub struct PageMappingBatch<'a> {
     pub ranges: &'a [PageMappingRange],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct MappedVirtualRanges {
     pub map_version: u64,
     pub ranges: Arc<[(u64, u64)]>,
     pub reserved_ranges: Arc<[(u64, u64)]>,
+    pub pinned_store: Option<Arc<dyn PhysicalPageStore>>,
 }
 
 pub type WrittenVirtualRanges = (u64, Option<Vec<(u64, u64)>>);
@@ -137,6 +138,10 @@ pub trait PhysicalPageStore: Send + Sync {
     }
 
     fn take_same_pfn_skipped_pages(&self) -> u64 {
+        0
+    }
+
+    fn take_read_actor_calls(&self) -> u64 {
         0
     }
 

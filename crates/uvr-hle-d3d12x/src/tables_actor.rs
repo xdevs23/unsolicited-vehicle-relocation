@@ -23,7 +23,6 @@ use crate::pso_resolve::apply_resolved_pipelines_on_tables;
 use crate::raw_uma_heap_buffers::{
     commit_raw_uma_heap_spans_on_tables, prepare_raw_uma_heap_spans_on_tables,
 };
-use crate::release::remove_com_object;
 use crate::resource_com::{
     check_unmap_materialize_on_tables, commit_unmap_on_tables, invoke_resource_pure_on_tables,
     read_subresource_on_tables, write_subresource_on_tables,
@@ -364,9 +363,9 @@ impl D3D12TablesActor {
                 dev_handle,
                 recorded_ops,
                 live_guest_mem,
+                page_store,
                 reply,
             } => {
-                let page_store = self.services.physical_page_store();
                 reply.send(collect_unmaterialized_ops_resources(
                     &mut self.tables,
                     dev_handle,
@@ -481,13 +480,7 @@ impl Actor for D3D12TablesActor {
                 iface_id,
                 handle,
                 reply,
-            } => {
-                let outcome = remove_com_object(&mut self.tables, iface_id, handle);
-                if outcome.removed_fence {
-                    self.wake_fence_waiters(Some(handle));
-                }
-                reply.send(outcome);
-            }
+            } => reply.send(self.handle_release_com(iface_id, handle)),
         }
         Flow::Continue
     }

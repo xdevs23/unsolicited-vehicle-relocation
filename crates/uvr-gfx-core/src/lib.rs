@@ -23,6 +23,7 @@ pub mod pixel_format;
 pub mod presentation;
 pub mod root_layout;
 pub mod sampler;
+pub mod submission_timing;
 pub mod sync;
 #[cfg(test)]
 mod tests;
@@ -123,6 +124,7 @@ pub use root_layout::{
     sampler_heap_stage_mask,
 };
 pub use sampler::{SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter};
+pub use submission_timing::SubmissionTiming;
 pub use sync::{SubmissionTicket, TimelinePoint};
 pub use timestamp::{ceil_timestamp_period_ns, scale_timestamp_ticks_ns};
 use uvr_registry_core::Capability;
@@ -286,6 +288,9 @@ pub trait GraphicsDevice: Send + Sync {
     }
     fn set_pipeline_timestamps_enabled(&self, enabled: bool) -> Result<(), GfxError>;
     fn drain_pipeline_timestamps(&self) -> Result<Vec<PipelineTimestampSample>, GfxError>;
+    fn take_submission_timing(&self) -> SubmissionTiming {
+        SubmissionTiming::default()
+    }
 }
 
 pub trait Swapchain: Send {
