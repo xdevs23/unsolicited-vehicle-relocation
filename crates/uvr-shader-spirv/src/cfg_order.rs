@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::ir_cfg::block_successors;
 use uvr_shader_core::{
-    AtomicOp, BlockId, IrBlock, IrModule, IrOp, IrType, ScalarType, SubgroupOp, ValueId,
+    AtomicOp, BlockId, IrBlock, IrModule, IrOp, IrType, ResourceRef, ScalarType, SubgroupOp,
+    ValueId,
 };
 
 pub fn collect_const_scalars(ordered_blocks: &[&IrBlock]) -> BTreeMap<ValueId, (ScalarType, u64)> {
@@ -55,6 +56,10 @@ pub fn block_splits_inline(block: &IrBlock, plan: &LoweringPlan) -> bool {
         IrOp::SharedLoad { .. } => has_padded_tail,
         IrOp::BufferMaskedStore { .. }
         | IrOp::BufferFormatStore { .. }
+        | IrOp::BufferFormatLoad {
+            buffer: ResourceRef::Heap { .. },
+            ..
+        }
         | IrOp::GlobalLoad { .. }
         | IrOp::GlobalStore { .. }
         | IrOp::GlobalAtomic { .. }

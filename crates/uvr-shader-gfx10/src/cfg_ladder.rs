@@ -7,12 +7,14 @@ use crate::cfg_graph::{
     BranchCondKind, CfgBlock, CfgRouteWrite, CfgTerminator, block_id_from_usize,
 };
 use crate::cfg_ladder_scope::{LoopForest, ScopeTree};
+use crate::cfg_ladder_selector::LadderSelectorCodes;
 use crate::cfg_route::{allocate_route_slot, redirect_block_routed_edges};
 
 struct LadderEmitter<'a> {
     blocks: &'a mut Vec<CfgBlock>,
     next_route_slot: &'a mut u32,
     ladder_slot: Option<u32>,
+    selector_codes: &'a LadderSelectorCodes,
     changed: bool,
 }
 
@@ -57,7 +59,7 @@ impl LadderEmitter<'_> {
         let term = CfgTerminator::CondBranch {
             cond: BranchCondKind::CfgRouteEq {
                 slot,
-                value: target.0,
+                value: self.selector_codes.code_of(target)?,
             },
             true_target: target,
             false_target,
@@ -91,15 +93,13 @@ impl LadderEmitter<'_> {
                 return Ok(Some(fallthrough));
             }
             let slot = self.slot(exit_id)?;
+            let value = self.selector_codes.code_of(exit_id)?;
             return self
                 .push_synthetic(
                     CfgTerminator::Branch {
                         target: fallthrough,
                     },
-                    vec![CfgRouteWrite::Always {
-                        slot,
-                        value: exit_id.0,
-                    }],
+                    vec![CfgRouteWrite::Always { slot, value }],
                 )
                 .map(Some);
         }
@@ -160,6 +160,7 @@ pub(crate) fn structurize_with_guard_ladders(
     let scope_tree = ScopeTree::build(orig_len, preds_idx, idom, &dom_tree, &loop_forest);
     let guard_plan = scope_tree.compute_needed_guards(succs_idx, &dom_tree, &loop_forest);
 
+    let selector_codes = LadderSelectorCodes::assign(orig_len, &scope_tree)?;
     let scope_count = scope_tree.scope_joins.len();
     let mut parent_fallthrough: Vec<Option<BlockId>> = vec![None; scope_count];
     let mut scope_seg0_exit: Vec<Option<BlockId>> = vec![None; scope_count];
@@ -167,6 +168,7 @@ pub(crate) fn structurize_with_guard_ladders(
         blocks,
         next_route_slot,
         ladder_slot: None,
+        selector_codes: &selector_codes,
         changed: false,
     };
 
@@ -222,6 +224,7 @@ pub(crate) fn structurize_with_guard_ladders(
         blocks,
         next_route_slot,
         mut ladder_slot,
+        selector_codes,
         mut changed,
     } = emitter;
     for u in 0..orig_len {
@@ -238,7 +241,7 @@ pub(crate) fn structurize_with_guard_ladders(
                 return Ok(None);
             };
             let slot = ensure_ladder_slot(next_route_slot, &mut ladder_slot, target)?;
-            Ok(Some((dest, slot, target.0)))
+            Ok(Some((dest, slot, selector_codes.code_of(target)?)))
         })?;
     }
     Ok(changed)

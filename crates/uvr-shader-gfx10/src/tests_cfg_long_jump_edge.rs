@@ -367,7 +367,7 @@ fn prevents_execz_fold_across_setpc_interior_target() {
                 0,
                 0,
                 CfgTerminator::CondBranch {
-                    cond: BranchCondKind::CfgRouteEq { slot: 0, value: 4 },
+                    cond: BranchCondKind::CfgRouteEq { slot: 0, value: 1 },
                     true_target: BlockId(5),
                     false_target: BlockId(6),
                     merge_block: Some(BlockId(6)),

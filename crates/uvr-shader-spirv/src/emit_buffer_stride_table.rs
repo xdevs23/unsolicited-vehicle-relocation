@@ -34,17 +34,24 @@ pub fn emit_table_lookup_helpers(
     maybe_emit_resolve_global_va_fn(builder, types, stage, resources.global_va_table_var)
 }
 
-fn collect_table_element_bindings(module: &IrModule) -> BTreeMap<u32, BTreeSet<u32>> {
-    let mut fallbacks_by_binding: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+#[derive(Default)]
+struct TableElementUses {
+    fallback_strides: BTreeSet<u32>,
+    has_typed_access: bool,
+}
+
+fn collect_table_element_uses(module: &IrModule) -> BTreeMap<u32, TableElementUses> {
+    let mut uses_by_binding: BTreeMap<u32, TableElementUses> = BTreeMap::new();
     for inst in module.blocks.iter().flat_map(|b| &b.instructions) {
         match inst.op {
             IrOp::BufferStride {
                 buffer: ResourceRef::Binding(binding_index),
                 fallback_stride,
             } => {
-                fallbacks_by_binding
+                uses_by_binding
                     .entry(binding_index)
                     .or_default()
+                    .fallback_strides
                     .extend([fallback_stride]);
             }
             IrOp::BufferFormatLoad {
@@ -54,13 +61,16 @@ fn collect_table_element_bindings(module: &IrModule) -> BTreeMap<u32, BTreeSet<u
             | IrOp::BufferFormatStore {
                 buffer: ResourceRef::Binding(binding_index),
                 ..
-            } if !fallbacks_by_binding.contains_key(&binding_index) => {
-                fallbacks_by_binding.extend([(binding_index, BTreeSet::new())]);
+            } => {
+                uses_by_binding
+                    .entry(binding_index)
+                    .or_default()
+                    .has_typed_access = true;
             }
             _ => {}
         }
     }
-    fallbacks_by_binding
+    uses_by_binding
 }
 
 impl Emitter<'_> {
@@ -68,8 +78,8 @@ impl Emitter<'_> {
         let Some(table_var) = self.resources.buffer_stride_table_var else {
             return Ok(());
         };
-        let fallbacks_by_binding = collect_table_element_bindings(self.module);
-        if fallbacks_by_binding.is_empty() {
+        let uses_by_binding = collect_table_element_uses(self.module);
+        if uses_by_binding.is_empty() {
             return Ok(());
         }
 
@@ -84,7 +94,7 @@ impl Emitter<'_> {
         let lane_count =
             self.load_u32_element(StorageClass::StorageBuffer, table_var, &[c_lane_count_idx])?;
 
-        for (binding_index, fallback_strides) in fallbacks_by_binding {
+        for (binding_index, uses) in uses_by_binding {
             let lane = binding_index % DESCRIPTOR_BINDING_PARAM_STRIDE;
             let group = binding_index / DESCRIPTOR_BINDING_PARAM_STRIDE;
             let dir_off =
@@ -155,17 +165,31 @@ impl Emitter<'_> {
                 .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
             let element =
                 self.load_u32_element(StorageClass::StorageBuffer, table_var, &[safe_idx])?;
-            self.hoisted_buffer_elements
-                .extend([(binding_index, element)]);
-            for fallback_stride in fallback_strides {
-                self.hoist_effective_stride(
-                    TableStrideKey {
-                        binding_index,
-                        fallback_stride,
-                    },
-                    element,
-                )?;
-            }
+            self.hoist_element_uses(binding_index, uses, element)?;
+        }
+        Ok(())
+    }
+
+    fn hoist_element_uses(
+        &mut self,
+        binding_index: u32,
+        uses: TableElementUses,
+        element: Word,
+    ) -> Result<(), ShaderError> {
+        if uses.has_typed_access {
+            let descriptor = self.resolve_typed_descriptor(element)?;
+            self.typed_descriptors
+                .bound
+                .extend([(binding_index, descriptor)]);
+        }
+        for fallback_stride in uses.fallback_strides {
+            self.hoist_effective_stride(
+                TableStrideKey {
+                    binding_index,
+                    fallback_stride,
+                },
+                element,
+            )?;
         }
         Ok(())
     }
@@ -230,12 +254,5 @@ impl Emitter<'_> {
             return Err(self.err(EmissionErrorKind::UnsupportedOperation));
         };
         Ok(EmittedValue::Single(hoisted.stride_bytes))
-    }
-
-    pub(crate) fn bound_buffer_element(&self, binding_index: u32) -> Result<Word, ShaderError> {
-        self.hoisted_buffer_elements
-            .get(&binding_index)
-            .copied()
-            .ok_or_else(|| self.err(EmissionErrorKind::UnsupportedOperation))
     }
 }

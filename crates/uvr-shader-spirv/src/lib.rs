@@ -14,6 +14,7 @@ mod emit_atomic_float;
 mod emit_buffer_format;
 mod emit_buffer_format_decode;
 mod emit_buffer_format_encode;
+mod emit_buffer_format_resolve;
 mod emit_buffer_load;
 mod emit_buffer_stride_table;
 mod emit_cast;
@@ -53,6 +54,7 @@ mod policy_scan_image_ops;
 mod policy_wave;
 pub mod rectlist_gs;
 mod rectlist_gs_decl;
+mod resolved_buffer_format;
 mod resources;
 mod resources_caps;
 mod resources_images;
@@ -76,6 +78,10 @@ mod tests_buffer_format;
 mod tests_buffer_format_edge;
 #[cfg(test)]
 mod tests_buffer_format_heap;
+#[cfg(test)]
+mod tests_buffer_format_hoist;
+#[cfg(test)]
+mod tests_buffer_format_reference;
 #[cfg(test)]
 mod tests_buffer_stride;
 #[cfg(test)]

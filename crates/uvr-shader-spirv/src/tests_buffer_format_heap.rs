@@ -18,7 +18,7 @@ const HEAP_META: (u32, u32) = (GLOBAL_VA_TABLE_DESCRIPTOR_SET, RESOURCE_HEAP_STR
 const HEAP_SLOT: u64 = 1;
 const DESCRIPTOR_OFFSET_SHIFT: u32 = 4;
 
-fn heap_module(instructions: Vec<IrInst>) -> IrModule {
+pub(crate) fn heap_module(instructions: Vec<IrInst>) -> IrModule {
     IrModule {
         stage: ShaderStage::Compute,
         hw_stage: ShaderStage::Compute,

@@ -90,7 +90,6 @@ pub(crate) fn scan_buffer_op(
             usage.buffer_format_fns.extend([
                 BufferFormatFn::Encode(access),
                 BufferFormatFn::WordMasks(access),
-                BufferFormatFn::SubDwordMask,
             ]);
         }
         IrOp::BufferStore { buffer, .. }

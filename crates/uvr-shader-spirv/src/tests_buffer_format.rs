@@ -14,7 +14,7 @@ use crate::tests_spirv_interp::{BufferMemory, run_single_invocation};
 
 const U32_T: IrType = IrType::Scalar(ScalarType::U32);
 pub(crate) const VIEW: u32 = 0;
-const OUTPUT: u32 = 1;
+pub(crate) const OUTPUT: u32 = 1;
 const ONE_F32: u32 = 0x3F80_0000;
 const MINUS_ONE_F32: u32 = 0xBF80_0000;
 const RAW: BufferFormat = BufferFormat::RAW;
@@ -61,7 +61,7 @@ pub(crate) fn compute_module(instructions: Vec<IrInst>) -> IrModule {
     }
 }
 
-fn load_module(access: BufferFormatAccess, byte_offset: u32) -> IrModule {
+pub(crate) fn load_module(access: BufferFormatAccess, byte_offset: u32) -> IrModule {
     let mut insts = vec![
         val(
             0,
@@ -154,7 +154,7 @@ pub(crate) fn store_module(
     compute_module(insts)
 }
 
-fn stride_table(stride: u32, format: BufferFormat) -> Vec<u32> {
+pub(crate) fn stride_table(stride: u32, format: BufferFormat) -> Vec<u32> {
     let Some(element) = BufferElement::new(stride, format) else {
         panic!("stride {stride} must be representable");
     };

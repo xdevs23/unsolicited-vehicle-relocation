@@ -10,6 +10,7 @@ mod cfg_flow_solve;
 mod cfg_graph;
 mod cfg_ladder;
 mod cfg_ladder_scope;
+mod cfg_ladder_selector;
 mod cfg_long_jump;
 mod cfg_merge;
 mod cfg_merge_exit;
@@ -110,6 +111,8 @@ mod tests_cfg_execz_fold;
 mod tests_cfg_irreducible;
 #[cfg(test)]
 mod tests_cfg_ladder;
+#[cfg(test)]
+mod tests_cfg_ladder_selector;
 #[cfg(test)]
 mod tests_cfg_long_jump;
 #[cfg(test)]

@@ -11,6 +11,7 @@ use uvr_shader_core::{
 
 use crate::buffer_dword_offsets::{StridedLoadOffsets, TableStrideKey};
 use crate::emit_buffer_format::BufferFormatFn;
+use crate::emit_buffer_format_resolve::TypedDescriptorCache;
 use crate::emit_buffer_load::ScaledBufferIndex;
 use crate::emit_buffer_stride_table::HoistedBufferStride;
 use crate::emit_global_va_table::ResolveGlobalVaFn;
@@ -54,7 +55,7 @@ pub struct Emitter<'a> {
     pub padded_active_mask: Option<EmittedValue>,
     pub resolve_global_va_fn: Option<ResolveGlobalVaFn>,
     pub block_resolved_va: BTreeMap<(ValueId, bool), (u64, Word, Word)>,
-    pub hoisted_buffer_elements: BTreeMap<u32, Word>,
+    pub typed_descriptors: TypedDescriptorCache,
     pub buffer_format_fns: BTreeMap<BufferFormatFn, Word>,
     pub hoisted_buffer_strides: BTreeMap<TableStrideKey, HoistedBufferStride>,
     pub hoisted_stride_offsets: BTreeMap<(TableStrideKey, u32), Word>,

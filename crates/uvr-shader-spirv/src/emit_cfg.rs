@@ -17,6 +17,7 @@ use crate::cfg_order::{
 };
 use crate::dual_analysis::compute_dual_values;
 use crate::emit_buffer_format::emit_buffer_format_fns;
+use crate::emit_buffer_format_resolve::TypedDescriptorCache;
 use crate::emit_buffer_stride_table::emit_table_lookup_helpers;
 use crate::emit_global::collect_u64_add_const;
 use crate::emit_ops::Emitter;
@@ -188,6 +189,7 @@ impl Emitter<'_> {
     fn emit_block(&mut self, block: &IrBlock) -> Result<(), ShaderError> {
         self.current_block = block.id;
         self.block_resolved_va.clear();
+        self.typed_descriptors.block_heap.clear();
         let entry = self.entry_label(block.id)?;
         self.begin_labeled_block(entry)?;
 
@@ -335,7 +337,7 @@ pub fn emit_module_with_profile(
         padded_active_mask: None,
         resolve_global_va_fn,
         block_resolved_va: BTreeMap::new(),
-        hoisted_buffer_elements: BTreeMap::new(),
+        typed_descriptors: TypedDescriptorCache::default(),
         buffer_format_fns,
         hoisted_buffer_strides: BTreeMap::new(),
         hoisted_stride_offsets: BTreeMap::new(),

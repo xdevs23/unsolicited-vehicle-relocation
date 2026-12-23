@@ -10,11 +10,11 @@ use uvr_shader_core::{
 };
 
 use crate::emit_buffer_format_decode::emit_format_decode_fn;
-use crate::emit_buffer_format_encode::{
-    emit_format_encode_fn, emit_sub_dword_mask_fn, emit_word_write_masks_fn,
-};
+use crate::emit_buffer_format_encode::{emit_format_encode_fn, emit_word_write_masks_fn};
+use crate::emit_buffer_format_resolve::TypedBufferDescriptor;
 use crate::emit_fn_builder::FnBuilder;
 use crate::emit_ops::Emitter;
+use crate::resolved_buffer_format::ResolvedFormat;
 use crate::types::{EmittedValue, TypeCache};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -22,7 +22,6 @@ pub enum BufferFormatFn {
     Decode(BufferFormatAccess),
     Encode(BufferFormatAccess),
     WordMasks(BufferFormatAccess),
-    SubDwordMask,
 }
 
 pub(crate) fn emit_buffer_format_fns(
@@ -43,7 +42,6 @@ pub(crate) fn emit_buffer_format_fns(
                 BufferFormatFn::Decode(access) => emit_format_decode_fn(&mut fb, access)?,
                 BufferFormatFn::Encode(access) => emit_format_encode_fn(&mut fb, access)?,
                 BufferFormatFn::WordMasks(access) => emit_word_write_masks_fn(&mut fb, access)?,
-                BufferFormatFn::SubDwordMask => emit_sub_dword_mask_fn(&mut fb)?,
             };
             Ok((helper, fn_id))
         })
@@ -66,13 +64,21 @@ enum FormatStoreTarget {
 
 struct FormatStoreLane {
     target: FormatStoreTarget,
-    element: Word,
+    descriptor: TypedBufferDescriptor,
     byte_offset: Word,
     value: Word,
     access: BufferFormatAccess,
 }
 
 impl Emitter<'_> {
+    pub(crate) const fn fn_builder(&mut self) -> FnBuilder<'_> {
+        FnBuilder {
+            builder: &mut self.builder,
+            types: &mut self.types,
+            stage: self.stage,
+        }
+    }
+
     fn u32_op(
         &mut self,
         build: impl FnOnce(&mut Builder, Word) -> Result<Word, rspirv::dr::Error>,
@@ -114,15 +120,14 @@ impl Emitter<'_> {
     fn call_format_fn(
         &mut self,
         helper: BufferFormatFn,
-        result_ty: IrType,
+        result_ty: Word,
         args: &[Word],
     ) -> Result<Word, ShaderError> {
         let Some(&fn_id) = self.buffer_format_fns.get(&helper) else {
             return Err(self.err(EmissionErrorKind::UnsupportedOperation));
         };
-        let ty = self.types.ir_type(&mut self.builder, result_ty)?;
         self.builder
-            .function_call(ty, None, fn_id, args.iter().copied())
+            .function_call(result_ty, None, fn_id, args.iter().copied())
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
     }
 
@@ -145,7 +150,7 @@ impl Emitter<'_> {
 
     fn decode_format_load(
         &mut self,
-        element: Word,
+        descriptor: TypedBufferDescriptor,
         byte_offset: Word,
         access: BufferFormatAccess,
         mut load_word: impl FnMut(&mut Self, Word) -> Result<Word, ShaderError>,
@@ -166,11 +171,11 @@ impl Emitter<'_> {
                     .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?
             }
         };
-        let format = self.element_format(element)?;
+        let value_ty = self.types.ir_type(&mut self.builder, access.value_type())?;
         self.call_format_fn(
             BufferFormatFn::Decode(access),
-            access.value_type(),
-            &[format, byte_offset, words],
+            value_ty,
+            &[descriptor.resolved, byte_offset, words],
         )
     }
 
@@ -194,9 +199,9 @@ impl Emitter<'_> {
                 let Some(&var) = self.resources.read_buffers.get(&binding_index) else {
                     return Err(self.err(EmissionErrorKind::InvalidBindingIndex { binding_index }));
                 };
-                let element = self.bound_buffer_element(binding_index)?;
+                let descriptor = self.bound_typed_descriptor(binding_index)?;
                 self.emit_lane_1(offset, |this, offset| {
-                    this.decode_format_load(element, offset, access, |s, address| {
+                    this.decode_format_load(descriptor, offset, access, |s, address| {
                         s.load_buffer_u32_word(var, address)
                     })
                 })
@@ -205,9 +210,9 @@ impl Emitter<'_> {
                 let var = self.resource_heap_var()?;
                 let (idx_ty, idx) = self.lookup(index)?;
                 self.emit_lane_2(idx, offset, |this, raw_idx, offset| {
-                    let element = this.load_resource_heap_element(idx_ty, raw_idx)?;
+                    let descriptor = this.heap_typed_descriptor(idx_ty, raw_idx)?;
                     let offset = this.add_resource_heap_offset_shift(idx_ty, raw_idx, offset)?;
-                    this.decode_format_load(element, offset, access, |s, address| {
+                    this.decode_format_load(descriptor, offset, access, |s, address| {
                         s.load_resource_heap_buffer_u32(var, idx_ty, raw_idx, uniformity, address)
                     })
                 })
@@ -270,24 +275,30 @@ impl Emitter<'_> {
     fn raw_byte_limit(&mut self, lane: &FormatStoreLane) -> Result<Word, ShaderError> {
         let raw_bytes = u32::from(lane.access.register_dwords()) * 4;
         let raw_limit = self.types.const_u32(&mut self.builder, raw_bytes);
-        let stride = self.element_stride_or(lane.element, raw_bytes)?;
+        let stride = self.element_stride_or(lane.descriptor.element, raw_bytes)?;
         let fits = self.bool_op(|b, ty| b.u_less_than(ty, None, stride, raw_limit))?;
         self.u32_op(|b, ty| b.select(ty, None, fits, stride, raw_limit))
     }
 
     fn store_format_lane(&mut self, lane: &FormatStoreLane) -> Result<(), ShaderError> {
         let access = lane.access;
-        let u32_t = IrType::Scalar(ScalarType::U32);
-        let words_ty = BufferFormatAccess::dwords(access.components).value_type();
-        let format = self.element_format(lane.element)?;
+        let resolved = lane.descriptor.resolved;
+        let words_ty = self.types.ir_type(
+            &mut self.builder,
+            BufferFormatAccess::dwords(access.components).value_type(),
+        )?;
         let encoded = self.call_format_fn(
             BufferFormatFn::Encode(access),
             words_ty,
-            &[format, lane.value],
+            &[resolved, lane.value],
         )?;
         let typed_masks =
-            self.call_format_fn(BufferFormatFn::WordMasks(access), words_ty, &[format])?;
-        let sub_dword_mask = self.call_format_fn(BufferFormatFn::SubDwordMask, u32_t, &[format])?;
+            self.call_format_fn(BufferFormatFn::WordMasks(access), words_ty, &[resolved])?;
+        let ResolvedFormat {
+            format,
+            sub_dword_byte_mask,
+            ..
+        } = ResolvedFormat::unpack(&mut self.fn_builder(), resolved, 0)?;
         let words = self.split_u32_lanes(encoded, access.components)?;
         let masks = self.split_u32_lanes(typed_masks, access.components)?;
 
@@ -298,7 +309,7 @@ impl Emitter<'_> {
 
         let first_mask = self.u32_op(|b, ty| b.select(ty, None, is_raw, full, masks[0]))?;
         let byte =
-            self.u32_op(|b, ty| b.bitwise_and(ty, None, lane.byte_offset, sub_dword_mask))?;
+            self.u32_op(|b, ty| b.bitwise_and(ty, None, lane.byte_offset, sub_dword_byte_mask))?;
         let shift = self.u32_op(|b, ty| b.shift_left_logical(ty, None, byte, three))?;
         let shifted_mask =
             self.u32_op(|b, ty| b.shift_left_logical(ty, None, first_mask, shift))?;
@@ -415,42 +426,41 @@ impl Emitter<'_> {
             &[EmittedValue::lo]
         };
         for half in halves {
-            self.emit_predicated(predicate.map(half), |this| {
-                let (target, element, byte_offset) = match (buffer, heap) {
-                    (ResourceRef::Binding(binding_index), _) => {
-                        let Some(&var) = this.resources.write_buffers.get(&binding_index) else {
-                            return Err(
-                                this.err(EmissionErrorKind::InvalidBindingIndex { binding_index })
-                            );
-                        };
-                        let element = this.bound_buffer_element(binding_index)?;
-                        (FormatStoreTarget::Storage(var), element, half(offset))
-                    }
-                    (ResourceRef::Heap { .. }, Some((var, idx_ty, idx, uniformity))) => {
-                        let raw_idx = half(idx);
-                        let element = this.load_resource_heap_element(idx_ty, raw_idx)?;
-                        let shifted =
-                            this.add_resource_heap_offset_shift(idx_ty, raw_idx, half(offset))?;
-                        let heap = HeapBuffer {
-                            var,
-                            idx_ty,
-                            raw_idx,
-                            uniformity,
-                        };
-                        (FormatStoreTarget::Heap(heap), element, shifted)
-                    }
-                    (ResourceRef::Heap { .. }, None) => {
-                        return Err(this.err(EmissionErrorKind::UnsupportedOperation));
-                    }
-                };
-                this.store_format_lane(&FormatStoreLane {
-                    target,
-                    element,
-                    byte_offset,
-                    value: half(value),
-                    access,
-                })
-            })?;
+            let (target, descriptor, byte_offset) = match (buffer, heap) {
+                (ResourceRef::Binding(binding_index), _) => {
+                    let Some(&var) = self.resources.write_buffers.get(&binding_index) else {
+                        return Err(
+                            self.err(EmissionErrorKind::InvalidBindingIndex { binding_index })
+                        );
+                    };
+                    let descriptor = self.bound_typed_descriptor(binding_index)?;
+                    (FormatStoreTarget::Storage(var), descriptor, half(offset))
+                }
+                (ResourceRef::Heap { .. }, Some((var, idx_ty, idx, uniformity))) => {
+                    let raw_idx = half(idx);
+                    let descriptor = self.heap_typed_descriptor(idx_ty, raw_idx)?;
+                    let shifted =
+                        self.add_resource_heap_offset_shift(idx_ty, raw_idx, half(offset))?;
+                    let heap = HeapBuffer {
+                        var,
+                        idx_ty,
+                        raw_idx,
+                        uniformity,
+                    };
+                    (FormatStoreTarget::Heap(heap), descriptor, shifted)
+                }
+                (ResourceRef::Heap { .. }, None) => {
+                    return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+                }
+            };
+            let lane = FormatStoreLane {
+                target,
+                descriptor,
+                byte_offset,
+                value: half(value),
+                access,
+            };
+            self.emit_predicated(predicate.map(half), |this| this.store_format_lane(&lane))?;
         }
         Ok(())
     }

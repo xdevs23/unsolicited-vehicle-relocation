@@ -4,23 +4,23 @@ const HALF_ONE_EXPONENT: i32 = 15;
 const SMALLEST_NORMAL_HALF: f32 = 1.0 / 16_384.0;
 
 pub(crate) fn u32_to_float(value: u32) -> u32 {
-    let Ok(narrow) = u16::try_from(value) else {
-        panic!("unsigned {value} is outside the exactly tested range");
-    };
-    f32::from(narrow).to_bits()
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    let low = f32::from(u16::from_le_bytes([b0, b1]));
+    let high = f32::from(u16::from_le_bytes([b2, b3]));
+    (high * 65_536.0 + low).to_bits()
 }
 
 pub(crate) fn i32_to_float(value: i32) -> u32 {
-    if value == 1 << 15 {
-        return 32_768.0_f32.to_bits();
-    }
-    let Ok(narrow) = i16::try_from(value) else {
-        panic!("signed {value} is outside the exactly tested range");
-    };
-    f32::from(narrow).to_bits()
+    let magnitude = u32_to_float(value.unsigned_abs());
+    magnitude | (u32::from(value < 0) << 31)
 }
 
 pub(crate) fn float_to_u32(bits: u32) -> u32 {
+    let value = f32::from_bits(bits);
+    assert!(
+        value.is_finite() && (0.0..4_294_967_296.0).contains(&value),
+        "ConvertFToU operand out of range: {value} (0x{bits:08x})"
+    );
     let exponent = ((bits >> 23) & 0xFF).cast_signed() - 127;
     if bits >> 31 != 0 || exponent < 0 {
         return 0;
@@ -30,11 +30,18 @@ pub(crate) fn float_to_u32(bits: u32) -> u32 {
 }
 
 pub(crate) fn float_to_i32(bits: u32) -> i32 {
-    let magnitude = i32::try_from(float_to_u32(bits & 0x7FFF_FFFF)).unwrap_or(i32::MAX);
+    let value = f32::from_bits(bits);
+    assert!(
+        value.is_finite() && (-2_147_483_648.0..2_147_483_648.0).contains(&value),
+        "ConvertFToS operand out of range: {value} (0x{bits:08x})"
+    );
+    let magnitude = float_to_u32(bits & 0x7FFF_FFFF);
     if bits >> 31 == 0 {
-        magnitude
+        i32::try_from(magnitude).unwrap_or(i32::MAX)
+    } else if magnitude == 0x8000_0000 {
+        i32::MIN
     } else {
-        -magnitude
+        -i32::try_from(magnitude).unwrap_or(i32::MAX)
     }
 }
 

@@ -195,3 +195,29 @@ fn extended_dxgi_and_swizzled_buffer_formats_decode_and_encode() {
         ]
     );
 }
+
+#[test]
+fn branchless_format_stores_keep_float_to_int_conversions_in_range() {
+    use BufferFormatLayout::{Rgba8, Rgba16, Rgba32};
+    use BufferNumericFormat::{Float, Snorm, Sscaled, Uint};
+
+    let minus_one = (-1.0_f32).to_bits();
+    let huge = 1.0e10_f32.to_bits();
+
+    assert_eq!(
+        store(4, 0, typed(Rgba8, Snorm), &[minus_one; 4])[0],
+        0x8181_8181
+    );
+    assert_eq!(
+        store(4, 0, typed(Rgba16, Sscaled), &[minus_one; 4])[..2],
+        [0xFFFF_FFFF, 0xFFFF_FFFF]
+    );
+    assert_eq!(
+        store(4, 0, typed(Rgba32, Float), &[huge; 4]),
+        vec![huge, huge, huge, huge]
+    );
+    assert_eq!(
+        store(4, 0, typed(Rgba32, Uint), &[huge; 4]),
+        vec![huge, huge, huge, huge]
+    );
+}

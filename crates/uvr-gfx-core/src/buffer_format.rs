@@ -48,6 +48,11 @@ impl BufferNumericFormat {
     }
 
     #[must_use]
+    pub const fn is_normalized(self) -> bool {
+        matches!(self, Self::Unorm | Self::Snorm | Self::Srgb)
+    }
+
+    #[must_use]
     pub const fn one_bits(self) -> u32 {
         if self.is_integer() {
             1

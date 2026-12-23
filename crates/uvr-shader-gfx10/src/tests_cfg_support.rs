@@ -151,13 +151,11 @@ fn follow_routed_edge(
     panic!("routed edge from {start:?} did not resolve within {max_steps} steps");
 }
 
-pub(super) fn assert_route_in_blocks(
+pub(super) fn routed_destination(
     blocks: &[CfgBlock],
     src_block: &CfgBlock,
     side: EdgeSide,
-    expected_dst: BlockId,
-    expect_dispatch: bool,
-) {
+) -> (BlockId, bool) {
     let next = match (src_block.terminator, side) {
         (CfgTerminator::Branch { target }, EdgeSide::Unconditional) => target,
         (CfgTerminator::CondBranch { true_target, .. }, EdgeSide::True) => true_target,
@@ -167,8 +165,17 @@ pub(super) fn assert_route_in_blocks(
             src_block.id, src_block.terminator
         ),
     };
-    let (reached, saw_dispatch) =
-        follow_routed_edge(blocks, next, &src_block.cfg_route_writes, side);
+    follow_routed_edge(blocks, next, &src_block.cfg_route_writes, side)
+}
+
+pub(super) fn assert_route_in_blocks(
+    blocks: &[CfgBlock],
+    src_block: &CfgBlock,
+    side: EdgeSide,
+    expected_dst: BlockId,
+    expect_dispatch: bool,
+) {
+    let (reached, saw_dispatch) = routed_destination(blocks, src_block, side);
     assert_eq!(reached, expected_dst);
     assert_eq!(saw_dispatch, expect_dispatch);
 }
