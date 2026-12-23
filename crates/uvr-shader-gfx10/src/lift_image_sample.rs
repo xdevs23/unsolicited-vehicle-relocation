@@ -8,10 +8,11 @@ use uvr_shader_core::{
 use crate::lift::LiftContext;
 use crate::lift_bindings::ResourceChoices;
 use crate::lift_dispatch::{dispatch_bindings, dispatch_resource};
-use crate::lift_image::{
-    MimgArgs, build_coord_vector, read_vaddr_scalar, unpack_dmask_to_vgprs, vaddr_reg_at,
+use crate::lift_image::MimgArgs;
+use crate::lift_mimg_operands::{
+    read_address_operand, read_address_vector, write_image_channels, write_image_vector,
 };
-use crate::ssa::RegKey;
+use crate::mimg_operands::MimgAddressLayout;
 
 pub enum SamplerChoices {
     Fixed(SamplerRef),
@@ -58,9 +59,8 @@ fn sign_extend_6(raw: u32) -> i32 {
 }
 
 fn const_sample_offset(
-    ctx: &mut LiftContext<'_>,
-    block: BlockId,
-    vaddrs: &[u8],
+    ctx: &LiftContext<'_>,
+    packed: ValueId,
     dim: ImageDim,
 ) -> Option<ImageConstOffset> {
     if matches!(
@@ -69,9 +69,7 @@ fn const_sample_offset(
     ) {
         return None;
     }
-    let reg = vaddr_reg_at(vaddrs, 0);
-    let val = ctx.ssa.read_reg(RegKey::Vgpr(reg), block);
-    let bits = ctx.ssa.const_bits(val)?;
+    let bits = ctx.ssa.const_bits(packed)?;
     let [b0, b1, b2, b3, ..] = bits.to_le_bytes();
     let raw = u32::from_le_bytes([b0, b1, b2, b3]);
     let ox = sign_extend_6(raw);
@@ -122,8 +120,12 @@ fn sign_extend_6_ir(
     )
 }
 
-fn lift_dynamic_gather_offset(ctx: &mut LiftContext<'_>, block: BlockId, vaddrs: &[u8]) -> ValueId {
-    let raw_i32 = read_vaddr_scalar(ctx, block, vaddrs, 0, ScalarType::I32);
+fn lift_dynamic_gather_offset(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    packed: ValueId,
+) -> ValueId {
+    let raw_i32 = ctx.ensure_scalar(block, packed, ScalarType::I32);
     let c26 = ctx.ssa.emit_const(ScalarType::I32, 26);
     let ox = sign_extend_6_ir(ctx, block, raw_i32, 26, c26);
     let oy = sign_extend_6_ir(ctx, block, raw_i32, 18, c26);
@@ -139,68 +141,33 @@ fn lift_dynamic_gather_offset(ctx: &mut LiftContext<'_>, block: BlockId, vaddrs:
     )
 }
 
-struct SampleLayout {
-    sub: u8,
-    has_offset: bool,
-    deriv_start: u8,
-    grad_dims: u8,
-    coord_end: u8,
-}
-
 fn resolve_sample_lod(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     args: &MimgArgs<'_>,
-    layout: &SampleLayout,
+    layout: &MimgAddressLayout,
     pc: usize,
 ) -> Result<ImageSampleLod, ShaderError> {
-    match layout.sub {
-        4 => Ok(ImageSampleLod::Explicit(read_vaddr_scalar(
-            ctx,
-            block,
-            args.vaddrs,
-            layout.coord_end,
-            ScalarType::F32,
-        ))),
-        5 | 6 => {
-            if ctx.container.stage != ShaderStage::Fragment {
-                return Err(ShaderError::UnsupportedInstruction {
-                    opcode: u32::from(args.op),
-                    offset: pc,
-                });
-            }
-            Ok(ImageSampleLod::Bias(read_vaddr_scalar(
-                ctx,
-                block,
-                args.vaddrs,
-                u8::from(layout.has_offset),
-                ScalarType::F32,
-            )))
+    let scalar = ScalarType::F32;
+    if let Some(bias) = layout.bias {
+        if ctx.container.stage != ShaderStage::Fragment {
+            return Err(args.unsupported(pc));
         }
-        2 | 3 => {
-            let dx = build_coord_vector(
-                ctx,
-                block,
-                args.vaddrs,
-                layout.deriv_start,
-                layout.grad_dims,
-                ScalarType::F32,
-            );
-            let dy = build_coord_vector(
-                ctx,
-                block,
-                args.vaddrs,
-                layout.deriv_start.wrapping_add(layout.grad_dims),
-                layout.grad_dims,
-                ScalarType::F32,
-            );
-            Ok(ImageSampleLod::Grad { dx, dy })
-        }
-        7 => Ok(ImageSampleLod::Explicit(
-            ctx.ssa.emit_const(ScalarType::F32, 0),
-        )),
-        _ => Ok(ImageSampleLod::Implicit),
+        let bias = read_address_operand(ctx, block, args.vaddrs, bias, scalar);
+        return Ok(ImageSampleLod::Bias(bias));
     }
+    if let Some(gradients) = layout.gradients {
+        let [dx, dy] =
+            gradients.map(|run| read_address_vector(ctx, block, args.vaddrs, run, scalar));
+        return Ok(ImageSampleLod::Grad { dx, dy });
+    }
+    Ok(match (args.op & 0x07, layout.level) {
+        (4, Some(level)) => {
+            ImageSampleLod::Explicit(read_address_operand(ctx, block, args.vaddrs, level, scalar))
+        }
+        (7, _) => ImageSampleLod::Explicit(ctx.ssa.emit_const(scalar, 0)),
+        _ => ImageSampleLod::Implicit,
+    })
 }
 
 fn emit_sample_result(
@@ -212,20 +179,14 @@ fn emit_sample_result(
 ) {
     if dref_present {
         let sampled = ctx.ssa.emit(block, IrType::Scalar(ScalarType::F32), op);
-        let mut dst_idx = 0u8;
-        for comp in 0..4u32 {
-            if ((args.dmask >> comp) & 1) != 0 {
-                ctx.write_vgpr(block, args.vdata.wrapping_add(dst_idx), sampled);
-                dst_idx += 1;
-            }
-        }
+        write_image_channels(ctx, block, args, |_, _| sampled);
     } else {
         let vec4_f32 = IrType::Vector {
             lanes: 4,
             scalar: ScalarType::F32,
         };
         let sampled = ctx.ssa.emit(block, vec4_f32, op);
-        unpack_dmask_to_vgprs(ctx, block, sampled, args.dmask, args.vdata, ScalarType::F32);
+        write_image_vector(ctx, block, args, sampled, ScalarType::F32);
     }
 }
 
@@ -233,35 +194,23 @@ fn resolve_sample_offsets(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     args: &MimgArgs<'_>,
+    layout: &MimgAddressLayout,
     dim: ImageDim,
     is_gather: bool,
-    has_offset: bool,
     pc: usize,
 ) -> Result<(Option<ImageConstOffset>, ImageOffset), ShaderError> {
-    if !has_offset {
+    let Some(offset) = layout.offset else {
         return Ok((None, ImageOffset::None));
-    }
-    if is_gather {
-        if let Some(ImageConstOffset::D2(off)) = const_sample_offset(ctx, block, args.vaddrs, dim) {
-            Ok((None, ImageOffset::Const(off)))
-        } else if matches!(dim, ImageDim::D2 | ImageDim::D2Array) {
-            Ok((
-                None,
-                ImageOffset::Dynamic(lift_dynamic_gather_offset(ctx, block, args.vaddrs)),
-            ))
-        } else {
-            Err(ShaderError::UnsupportedInstruction {
-                opcode: u32::from(args.op),
-                offset: pc,
-            })
+    };
+    let packed = read_address_operand(ctx, block, args.vaddrs, offset, ScalarType::U32);
+    match const_sample_offset(ctx, packed, dim) {
+        Some(ImageConstOffset::D2(off)) if is_gather => Ok((None, ImageOffset::Const(off))),
+        _ if is_gather && matches!(dim, ImageDim::D2 | ImageDim::D2Array) => {
+            let dynamic = lift_dynamic_gather_offset(ctx, block, packed);
+            Ok((None, ImageOffset::Dynamic(dynamic)))
         }
-    } else if let Some(off) = const_sample_offset(ctx, block, args.vaddrs, dim) {
-        Ok((Some(off), ImageOffset::None))
-    } else {
-        Err(ShaderError::UnsupportedInstruction {
-            opcode: u32::from(args.op),
-            offset: pc,
-        })
+        Some(off) if !is_gather => Ok((Some(off), ImageOffset::None)),
+        _ => Err(args.unsupported(pc)),
     }
 }
 
@@ -310,7 +259,7 @@ fn emit_mimg_gather(
                     offset: gather.offset,
                 },
             );
-            unpack_dmask_to_vgprs(ctx, blk, gathered, 0xF, args.vdata, ScalarType::F32);
+            write_image_vector(ctx, blk, args, gathered, ScalarType::F32);
             Ok(())
         },
     )
@@ -328,39 +277,16 @@ pub fn lift_mimg_sample_or_gather(
     let is_gather = args.op >= 0x40;
     let sub = args.op & 0x07;
     let gather_dim_ok = matches!(dim, ImageDim::D2 | ImageDim::D2Array | ImageDim::Cube);
-    if dim.is_msaa() || (is_gather && (matches!(sub, 1 | 2 | 3 | 5 | 6) || !gather_dim_ok)) {
-        return Err(ShaderError::UnsupportedInstruction {
-            opcode: u32::from(args.op),
-            offset: pc,
-        });
+    if dim.is_msaa() || (is_gather && (matches!(sub, 1 | 5 | 6) || !gather_dim_ok)) {
+        return Err(args.unsupported(pc));
     }
-    let coord_lanes = dim.coord_lanes();
-    let has_offset = (args.op & 0x10) != 0;
-    let has_compare = (args.op & 0x08) != 0;
-    let has_bias = matches!(sub, 5 | 6);
-    let has_derivs = !is_gather && matches!(sub, 2 | 3);
+    let layout = args.address_layout(dim, pc)?;
     let (sample_offset, gather_offset) =
-        resolve_sample_offsets(ctx, *cur_block, args, dim, is_gather, has_offset, pc)?;
-    let dref = has_compare.then(|| {
-        read_vaddr_scalar(
-            ctx,
-            *cur_block,
-            args.vaddrs,
-            u8::from(has_offset) + u8::from(has_bias),
-            ScalarType::F32,
-        )
+        resolve_sample_offsets(ctx, *cur_block, args, &layout, dim, is_gather, pc)?;
+    let dref = layout.compare.map(|compare| {
+        read_address_operand(ctx, *cur_block, args.vaddrs, compare, ScalarType::F32)
     });
-    let grad_dims = dim.grad_lanes();
-    let deriv_start = u8::from(has_offset) + u8::from(has_bias) + u8::from(has_compare);
-    let coord_start = deriv_start + if has_derivs { 2 * grad_dims } else { 0 };
-    let coords = build_coord_vector(
-        ctx,
-        *cur_block,
-        args.vaddrs,
-        coord_start,
-        coord_lanes,
-        ScalarType::F32,
-    );
+    let coords = read_address_vector(ctx, *cur_block, args.vaddrs, layout.coords, ScalarType::F32);
     if is_gather {
         return emit_mimg_gather(
             ctx,
@@ -376,23 +302,11 @@ pub fn lift_mimg_sample_or_gather(
             },
         );
     }
-    let layout = SampleLayout {
-        sub,
-        has_offset,
-        deriv_start,
-        grad_dims,
-        coord_end: coord_start.wrapping_add(coord_lanes),
-    };
     let lod = resolve_sample_lod(ctx, *cur_block, args, &layout, pc)?;
-    let min_lod = matches!(sub, 1 | 3 | 6).then(|| {
-        read_vaddr_scalar(
-            ctx,
-            *cur_block,
-            args.vaddrs,
-            layout.coord_end,
-            ScalarType::F32,
-        )
-    });
+    let min_lod = layout
+        .level
+        .filter(|_| sub != 4)
+        .map(|clamp| read_address_operand(ctx, *cur_block, args.vaddrs, clamp, ScalarType::F32));
     let dref_present = dref.is_some();
     dispatch_texture_and_sampler(
         ctx,
@@ -432,19 +346,13 @@ pub fn lift_mimg_get_lod(
     pc: usize,
 ) -> Result<(), ShaderError> {
     if dim.is_msaa() || ctx.container.stage != ShaderStage::Fragment {
-        return Err(ShaderError::UnsupportedInstruction {
-            opcode: u32::from(args.op),
-            offset: pc,
-        });
+        return Err(args.unsupported(pc));
     }
-    let coords = build_coord_vector(
-        ctx,
-        *cur_block,
-        args.vaddrs,
-        0,
-        dim.grad_lanes(),
-        ScalarType::F32,
-    );
+    let run = args
+        .address_layout(dim, pc)?
+        .coords
+        .leading(dim.grad_lanes());
+    let coords = read_address_vector(ctx, *cur_block, args.vaddrs, run, ScalarType::F32);
     let f32_ty = IrType::Scalar(ScalarType::F32);
     let vec_f32 = |lanes| IrType::Vector {
         lanes,
@@ -491,7 +399,7 @@ pub fn lift_mimg_get_lod(
                     elements: vec![lod_x, lod_y, zero, zero],
                 },
             );
-            unpack_dmask_to_vgprs(ctx, blk, vec4, args.dmask, args.vdata, ScalarType::F32);
+            write_image_vector(ctx, blk, args, vec4, ScalarType::F32);
             Ok(())
         },
     )

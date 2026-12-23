@@ -42,6 +42,8 @@ pub mod target;
 pub mod user_data;
 
 #[cfg(test)]
+mod tests_image_load_lod;
+#[cfg(test)]
 mod tests_ir_equiv;
 #[cfg(test)]
 mod tests_ir_interp;

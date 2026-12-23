@@ -315,6 +315,7 @@ pub enum IrOp {
         dim: ImageDim,
         coords: ValueId,
         sample: Option<ValueId>,
+        lod: Option<ValueId>,
     },
     ImageStore {
         texture: ResourceRef,

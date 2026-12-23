@@ -10,10 +10,11 @@ use crate::lift_bindings::ResourceChoices;
 use crate::lift_dispatch::dispatch_resource;
 use crate::lift_ds::{DsArgs, lift_ds};
 use crate::lift_global::{FlatArgs, lift_flat};
-use crate::lift_image::{MimgArgs, build_coord_and_sample};
+use crate::lift_image::MimgArgs;
 use crate::lift_mem::{
     BufferArgs, add_byte_stride, compute_buffer_offset, compute_non_indexed_buffer_offset,
 };
+use crate::lift_mimg_operands::{TexelAddress, read_texel_address};
 use crate::opcodes::{DS_MAX_F32, DS_MAX_RTN_F32, DS_MIN_F32, DS_MIN_RTN_F32};
 use crate::ssa::RegKey;
 
@@ -240,7 +241,7 @@ pub fn lift_mimg_atomic(
         });
     };
     let predicate = ctx.active_lane_predicate(*cur_block);
-    let (coords, sample) = build_coord_and_sample(ctx, *cur_block, args.vaddrs, dim);
+    let TexelAddress { coords, sample, .. } = read_texel_address(ctx, *cur_block, args, dim, pc)?;
     let (result_ty, value, comparator) = if is_64bit {
         let value = ctx.read_pair_u64(
             *cur_block,

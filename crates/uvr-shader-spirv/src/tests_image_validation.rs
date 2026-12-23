@@ -150,6 +150,7 @@ fn rejects_illegal_image_dim_combinations_in_spirv_emitter() {
             dim: ImageDim::Cube,
             coords: ValueId(6),
             sample: None,
+            lod: None,
         },
     ];
 
@@ -180,12 +181,14 @@ fn rejects_invalid_image_ir_coords_and_sample() {
             dim: ImageDim::D2Msaa,
             coords: ValueId(5),
             sample: None,
+            lod: None,
         },
         IrOp::ImageLoad {
             texture: ResourceRef::Binding(0),
             dim: ImageDim::D2,
             coords: ValueId(5),
             sample: Some(ValueId(1)),
+            lod: None,
         },
     ];
     for op in bad_single_ops {
@@ -232,6 +235,7 @@ fn rejects_conflicting_image_dims_on_same_binding() {
                 dim: ImageDim::D2Array,
                 coords: ValueId(6),
                 sample: None,
+                lod: None,
             },
         ),
         (
@@ -346,6 +350,7 @@ fn dual_binding_zero_instructions() -> Vec<uvr_shader_core::IrInst> {
                 dim: ImageDim::D2Array,
                 coords: ValueId(4),
                 sample: None,
+                lod: None,
             },
         ),
         val(
@@ -356,6 +361,7 @@ fn dual_binding_zero_instructions() -> Vec<uvr_shader_core::IrInst> {
                 dim: ImageDim::D2,
                 coords: ValueId(3),
                 sample: None,
+                lod: None,
             },
         ),
         val(
@@ -452,6 +458,7 @@ fn rejects_ambiguous_image_load_and_query_when_sampled_and_storage_share_binding
                 dim: ImageDim::D2,
                 coords: ValueId(3),
                 sample: None,
+                lod: None,
             },
         ),
         val(

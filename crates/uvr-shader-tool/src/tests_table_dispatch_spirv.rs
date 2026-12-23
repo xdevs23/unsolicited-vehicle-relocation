@@ -353,6 +353,7 @@ fn wave64_heap_uav_insts() -> Vec<uvr_shader_core::IrInst> {
                 dim: ImageDim::D2,
                 coords: ValueId(6),
                 sample: None,
+                lod: None,
             },
         ),
         mk(

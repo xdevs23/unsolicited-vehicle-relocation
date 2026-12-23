@@ -64,6 +64,7 @@ mod lift_image_sample;
 mod lift_lane_spill;
 mod lift_lanes;
 mod lift_mem;
+mod lift_mimg_operands;
 mod lift_scalar;
 mod lift_scalar_bit;
 mod lift_sdwa;
@@ -79,6 +80,7 @@ mod lift_vop3_pack_sad;
 mod lift_vop3p;
 mod lift_vop3p_dot;
 mod lift_vop_ext;
+mod mimg_operands;
 mod opcodes;
 mod opcodes_scalar;
 mod operand;
@@ -177,6 +179,8 @@ mod tests_lane_spill;
 mod tests_lift_bindings;
 #[cfg(test)]
 mod tests_mesh;
+#[cfg(test)]
+mod tests_mimg_operands;
 #[cfg(test)]
 mod tests_mtbuf_format;
 #[cfg(test)]

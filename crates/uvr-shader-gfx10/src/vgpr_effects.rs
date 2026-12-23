@@ -7,13 +7,14 @@ use crate::buffer_format_op::{
     mubuf_load_width, mubuf_store_width,
 };
 use crate::decoder_inst::{FlatSegment, Gfx10InstKind, VintrpF16Op};
-use crate::decoder_six::expected_mimg_addr_count;
 use crate::descriptor_track::{
     DS_OP_BPERMUTE_B32, DS_OP_SWIZZLE_B32, GFX10_SGPR_COUNT, mubuf_is_cache_op, ranges_overlap,
 };
 use crate::lift_ds_sub_dword::{
     FLAT_OP_LOAD_SHORT_D16_HI, FLAT_OP_LOAD_UBYTE, FLAT_OP_LOAD_UBYTE_D16,
 };
+use crate::lift_image::MimgArgs;
+use crate::mimg_operands::{expected_mimg_addr_count, mimg_data_access};
 use crate::opcodes::{
     MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, VOP_ADD_CO_CI_U32,
     VOP_CNDMASK_B32, VOP_CVT_F32_F64, VOP_CVT_F64_F32, VOP_FMAC_F16, VOP_FMAC_F32,
@@ -160,6 +161,16 @@ pub(crate) fn inst_is_partial_vgpr_write(kind: &Gfx10InstKind) -> bool {
         Gfx10InstKind::Mtbuf { op, .. } => {
             mtbuf_format_op(op).is_some_and(BufferFormatOp::preserves_half_register)
         }
+        Gfx10InstKind::Mimg {
+            op,
+            dmask,
+            glc,
+            d16,
+            ..
+        } => {
+            mimg_written_vgpr_width(op, dmask, glc, d16) > 0
+                && mimg_data_access(op, dmask, d16).leaves_half_register()
+        }
         Gfx10InstKind::Ds { op, .. } => matches!(op, 0xA2..=0xA7),
         _ => false,
     }
@@ -192,28 +203,28 @@ fn vop_reads_vgpr(
         || src2.is_some_and(|s| src_reads_vgpr(s, w2, vreg))
 }
 
-fn mimg_reads_vgpr(
-    op: u8,
-    dmask: u8,
-    dim: u8,
-    vdata: u8,
-    vaddrs: &[u8],
-    a16: bool,
-    vreg: u8,
-) -> bool {
+fn mimg_reads_vgpr(args: &MimgArgs<'_>, vreg: u8) -> bool {
+    let &MimgArgs {
+        op,
+        dmask,
+        dim,
+        vdata,
+        vaddrs,
+        a16,
+        data,
+        ..
+    } = args;
     let v_end = vreg.saturating_add(1);
     let reads_addr = if vaddrs.len() > 1 {
         vaddrs.contains(&vreg)
     } else {
-        let count = expected_mimg_addr_count(op, dim, a16)
-            .and_then(|n| u8::try_from(n).ok())
-            .unwrap_or(12);
+        let count = expected_mimg_addr_count(op, dim, a16).unwrap_or(12);
         vaddrs
             .first()
             .is_some_and(|&base| ranges_overlap(base, base.saturating_add(count), vreg, v_end))
     };
     let data_w = match op {
-        0x08 | 0x09 => 4,
+        0x08..=0x0B => data.register_dwords(),
         0x10 => {
             if dmask == 0xF {
                 4
@@ -265,15 +276,9 @@ fn mem_inst_reads_vgpr(kind: &Gfx10InstKind, vreg: u8) -> bool {
             (addr_w > 0 && ranges_overlap(*vaddr, vaddr.saturating_add(addr_w), vreg, v_end))
                 || (data_w > 0 && ranges_overlap(*vdata, vdata.saturating_add(data_w), vreg, v_end))
         }
-        Gfx10InstKind::Mimg {
-            op,
-            dmask,
-            dim,
-            vdata,
-            vaddrs,
-            a16,
-            ..
-        } => mimg_reads_vgpr(*op, *dmask, *dim, *vdata, vaddrs, *a16, vreg),
+        Gfx10InstKind::Mimg { .. } => {
+            MimgArgs::from_inst(kind).is_some_and(|args| mimg_reads_vgpr(&args, vreg))
+        }
         Gfx10InstKind::Ds {
             op,
             addr,
@@ -393,7 +398,7 @@ const fn flat_load_width(op: u8, glc: bool) -> u8 {
 
 fn mimg_written_vgpr_width(op: u8, dmask: u8, glc: bool, d16: bool) -> u8 {
     match op {
-        0x08 | 0x09 => 0,
+        0x08..=0x0B => 0,
         0x0F..=0x1C => {
             if !glc {
                 0
@@ -404,11 +409,7 @@ fn mimg_written_vgpr_width(op: u8, dmask: u8, glc: bool, d16: bool) -> u8 {
             }
         }
         MIMG_OP_IMAGE_BVH_INTERSECT_RAY | MIMG_OP_IMAGE_BVH64_INTERSECT_RAY => 4,
-        0x40..=0x5F => 4 / (1 + u8::from(d16)),
-        _ => {
-            let channels = u8::try_from(dmask.count_ones()).unwrap_or(4);
-            channels / (1 + u8::from(d16))
-        }
+        _ => mimg_data_access(op, dmask, d16).register_dwords(),
     }
 }
 

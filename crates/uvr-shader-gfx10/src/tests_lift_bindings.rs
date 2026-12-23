@@ -134,6 +134,7 @@ fn synthesizes_four_set_layout_for_colliding_and_missing_sgpr_bindings() {
                     dim: ImageDim::D2,
                     coords: ValueId(0),
                     sample: None,
+                    lod: None,
                 },
             ),
             inst(

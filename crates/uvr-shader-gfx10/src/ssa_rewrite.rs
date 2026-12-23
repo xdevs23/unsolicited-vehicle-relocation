@@ -132,11 +132,13 @@ fn map_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
             texture,
             coords,
             sample,
+            lod,
             ..
         } => {
             map_resource_ref(texture, map);
             map(coords);
             map_opt_val(sample, map);
+            map_opt_val(lod, map);
         }
         IrOp::ImageStore {
             texture,

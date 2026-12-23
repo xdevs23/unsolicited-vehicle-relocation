@@ -25,6 +25,7 @@ mod emit_fn_builder;
 mod emit_global;
 mod emit_global_va_table;
 mod emit_image;
+mod emit_image_load;
 mod emit_image_query;
 mod emit_image_rw;
 mod emit_image_sample;
@@ -96,6 +97,8 @@ mod tests_global_va;
 mod tests_hardening;
 #[cfg(test)]
 mod tests_image_dim;
+#[cfg(test)]
+mod tests_image_load_mip;
 #[cfg(test)]
 mod tests_image_msaa;
 #[cfg(test)]

@@ -106,7 +106,7 @@ fn emit_bound_view_load(
     }
 }
 
-fn read_store_registers(
+pub(crate) fn read_format_registers(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     vdata: u8,
@@ -151,6 +151,17 @@ fn emit_bound_view_store(
     );
 }
 
+pub(crate) fn merge_half_registers(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    low: ValueId,
+    high: ValueId,
+) -> ValueId {
+    let shift = ctx.ssa.emit_const(ScalarType::U32, 16);
+    let high = emit_bin(ctx, block, ScalarType::U32, BinaryOp::Shl, high, shift);
+    emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitOr, low, high)
+}
+
 pub(crate) fn split_half_registers(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
@@ -186,7 +197,7 @@ pub(crate) fn lift_buffer_format(
     let resource = ctx.resolve_resource(*cur_block, pc, args.srsrc, 4)?;
     let store = (op.direction == BufferFormatDirection::Store).then(|| {
         (
-            read_store_registers(ctx, *cur_block, args.vdata, access),
+            read_format_registers(ctx, *cur_block, args.vdata, access),
             ctx.active_lane_predicate(*cur_block),
         )
     });

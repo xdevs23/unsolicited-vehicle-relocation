@@ -73,6 +73,7 @@ fn build_storage_load_store_and_atomic_module() -> IrModule {
                         dim: ImageDim::D2,
                         coords: ValueId(2),
                         sample: None,
+                        lod: None,
                     },
                 ),
                 void_op(IrOp::ImageStore {
@@ -209,6 +210,7 @@ fn emits_formatless_unknown_for_read_only_storage_image() {
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
+                    lod: None,
                 },
             ),
             void_op(IrOp::Return),
@@ -350,6 +352,7 @@ fn has_extension(spv: &rspirv::dr::Module, name: &str) -> bool {
 #[test]
 fn emits_r64ui_with_int64_image_ext_and_rejects_without_target_feature() {
     let u64_t = IrType::Scalar(ScalarType::U64);
+    let u64_const = |id, bits| val(id, u64_t, IrOp::Const { bits });
     let atomic64_mod = storage_compute_module(
         WaveSize::Wave32,
         32,
@@ -363,20 +366,8 @@ fn emits_r64ui_with_int64_image_ext_and_rejects_without_target_feature() {
                     elements: vec![ValueId(0), ValueId(0)],
                 },
             ),
-            val(
-                2,
-                u64_t,
-                IrOp::Const {
-                    bits: 0x0102_0304_0506_0708,
-                },
-            ),
-            val(
-                3,
-                u64_t,
-                IrOp::Const {
-                    bits: 0x1112_1314_1516_1718,
-                },
-            ),
+            u64_const(2, 0x0102_0304_0506_0708),
+            u64_const(3, 0x1112_1314_1516_1718),
             val(
                 4,
                 u64_t,
@@ -411,6 +402,7 @@ fn emits_r64ui_with_int64_image_ext_and_rejects_without_target_feature() {
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
+                    lod: None,
                 },
             ),
             void_op(IrOp::ImageStore {

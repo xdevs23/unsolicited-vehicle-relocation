@@ -93,10 +93,12 @@ fn image_op_produces_dual(op: &IrOp, dual: &BTreeSet<ValueId>) -> bool {
             dim,
             coords,
             sample,
+            lod,
         } => {
+            let texel_selector = if dim.is_msaa() { *sample } else { *lod };
             resource_is_dual(*texture, dual)
                 || dual.contains(coords)
-                || (dim.is_msaa() && opt_is_dual(*sample, dual))
+                || opt_is_dual(texel_selector, dual)
         }
         IrOp::ImageSample {
             texture,

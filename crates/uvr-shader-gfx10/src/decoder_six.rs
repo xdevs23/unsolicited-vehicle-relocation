@@ -3,10 +3,10 @@
 use uvr_shader_core::ShaderError;
 
 use crate::decoder::{FlatSegment, Gfx10InstKind, VintrpF16Args, VintrpF16Op, WordCursor};
+use crate::mimg_operands::expected_mimg_addr_count;
 use crate::opcodes::{
-    MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY, VOP_READFIRSTLANE_B32,
-    VOP_SWAP_B32, VOP2_BASE, VOP3_INTERP_P1LL_F16, VOP3_INTERP_P1LV_F16, VOP3_INTERP_P2_F16,
-    VOP3_READLANE_B32, is_vop3b_opcode, vopc_writes_exec,
+    VOP_READFIRSTLANE_B32, VOP_SWAP_B32, VOP2_BASE, VOP3_INTERP_P1LL_F16, VOP3_INTERP_P1LV_F16,
+    VOP3_INTERP_P2_F16, VOP3_READLANE_B32, is_vop3b_opcode, vopc_writes_exec,
 };
 use crate::operand::{
     OutputModifier, SRC_LITERAL, ScalarDst, SrcModifiers, SrcOperand, Vop3Modifiers, decode_sdst,
@@ -24,63 +24,6 @@ fn signed_12(raw: u32) -> i16 {
     let masked = (raw & 0x0FFF).to_le_bytes();
     let val = u16::from_le_bytes([masked[0], masked[1]]);
     i16::from_le_bytes((val << 4).to_le_bytes()) >> 4
-}
-
-pub(crate) const fn expected_mimg_addr_count(op: u8, dim: u8, a16: bool) -> Option<usize> {
-    if op == 0x0E {
-        return Some(1);
-    }
-    if op == MIMG_OP_IMAGE_BVH_INTERSECT_RAY {
-        return Some(if a16 { 8 } else { 11 });
-    }
-    if op == MIMG_OP_IMAGE_BVH64_INTERSECT_RAY {
-        return Some(if a16 { 9 } else { 12 });
-    }
-    let base: usize = match dim {
-        0 => 1,
-        1 | 4 => 2,
-        2 | 3 | 5 | 6 => 3,
-        7 => 4,
-        _ => return None,
-    };
-    let grad_dims: usize = match dim {
-        0 | 4 => 1,
-        2 => 3,
-        _ => 2,
-    };
-    if op == 0x60 {
-        let lod_dims: usize = match dim {
-            0 | 4 => 1,
-            2 | 3 => 3,
-            _ => 2,
-        };
-        return Some(if a16 { lod_dims.div_ceil(2) } else { lod_dims });
-    }
-    let extra: usize = match op {
-        0x00 | 0x08 | 0x0F..=0x1C | 0x80 => 0,
-        0x01 | 0x09 => 1,
-        0x20..=0x5F => {
-            let is_gather = op >= 0x40;
-            let sub = op & 0x07;
-            if is_gather && matches!(sub, 2 | 3) {
-                return None;
-            }
-            let has_o = if (op & 0x10) != 0 { 1 } else { 0 };
-            let has_c = if (op & 0x08) != 0 { 1 } else { 0 };
-            let sub_extra = match sub {
-                0 | 7 => 0,
-                1 | 4 | 5 => 1,
-                6 => 2,
-                2 => 2 * grad_dims,
-                3 => 2 * grad_dims + 1,
-                _ => return None,
-            };
-            has_o + has_c + sub_extra
-        }
-        _ => return None,
-    };
-    let total = base + extra;
-    Some(if a16 { total.div_ceil(2) } else { total })
 }
 
 fn decode_vop3_vintrp_f16(
@@ -266,7 +209,7 @@ fn decode_mimg(cursor: &mut WordCursor<'_>, w0: u32) -> Result<Gfx10InstKind, Sh
     if nsa_dwords > 0
         && let Some(exact_len) = expected_mimg_addr_count(op, dim, a16)
     {
-        vaddrs.truncate(exact_len);
+        vaddrs.truncate(usize::from(exact_len));
     }
     Ok(Gfx10InstKind::Mimg {
         op,

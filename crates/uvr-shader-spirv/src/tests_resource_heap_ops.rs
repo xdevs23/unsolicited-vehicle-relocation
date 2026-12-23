@@ -248,6 +248,7 @@ fn uav_read_and_query_module() -> IrModule {
                 dim: ImageDim::D2,
                 coords: ValueId(3),
                 sample: None,
+                lod: None,
             },
         ),
         inst(
@@ -279,6 +280,7 @@ fn uav_read_and_query_module() -> IrModule {
                 dim: ImageDim::D2,
                 coords: ValueId(3),
                 sample: None,
+                lod: None,
             },
         ),
         inst(

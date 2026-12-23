@@ -213,9 +213,20 @@ pub(crate) fn verify_image_types(
             dim,
             coords,
             sample,
+            lod,
         } => {
             require_resource_ref(defs, block, idx, *texture)?;
-            verify_image_rw_coords(defs, block, idx, *dim, *coords, *sample)
+            verify_image_rw_coords(defs, block, idx, *dim, *coords, *sample)?;
+            if let Some(lod) = lod {
+                if matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray) {
+                    return Err(IrVerifyError::InvalidOperandCount {
+                        block,
+                        inst_index: idx,
+                    });
+                }
+                require_scalar_int(defs, block, idx, *lod)?;
+            }
+            Ok(())
         }
         IrOp::ImageStore {
             texture,

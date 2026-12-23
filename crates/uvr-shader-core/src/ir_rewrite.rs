@@ -104,11 +104,13 @@ fn remap_image_rw_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) 
             texture,
             coords,
             sample,
+            lod,
             ..
         } => {
             remap_resource(texture, map);
             *coords = map(*coords);
             remap_opt(sample, map);
+            remap_opt(lod, map);
         }
         IrOp::ImageStore {
             texture,

@@ -139,6 +139,7 @@ fn image_load_blocks_dead_store_elimination_and_fragment_blocks_store_forwarding
                         dim: ImageDim::D2,
                         coords: ValueId(3),
                         sample: None,
+                        lod: None,
                     },
                 ),
                 void_op(IrOp::BufferStore {

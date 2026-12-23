@@ -8,12 +8,12 @@ use uvr_shader_core::{
     IsaLifterSlot, RegisterContract, ScalarType, ShaderError, ShaderStage, ValueId, WaveSize,
 };
 
-use crate::decoder_six::expected_mimg_addr_count;
 use crate::lift_ds_sub_dword::{
     FLAT_OP_LOAD_SBYTE, FLAT_OP_LOAD_SBYTE_D16, FLAT_OP_LOAD_SBYTE_D16_HI, FLAT_OP_LOAD_SHORT_D16,
     FLAT_OP_LOAD_SHORT_D16_HI, FLAT_OP_LOAD_SSHORT, FLAT_OP_LOAD_UBYTE, FLAT_OP_LOAD_UBYTE_D16,
     FLAT_OP_LOAD_UBYTE_D16_HI, FLAT_OP_LOAD_USHORT,
 };
+use crate::mimg_operands::expected_mimg_addr_count;
 use crate::opcodes::{SOPP_OP_ENDPGM, VopcKind, decode_vopc_op, vopc_writes_exec};
 use crate::register;
 use crate::tests_exec_waterfall::mubuf_store_dword;

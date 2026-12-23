@@ -28,7 +28,7 @@ pub(crate) fn sample_image_operands(sample: Option<Word>) -> (Option<ImageOperan
 }
 
 impl Emitter<'_> {
-    fn lookup_msaa_sample(
+    pub(crate) fn lookup_msaa_sample(
         &self,
         dim: ImageDim,
         sample: Option<ValueId>,
@@ -73,82 +73,6 @@ impl Emitter<'_> {
                 block: self.current_block,
                 reason: IrErrorKind::TypeMismatch,
             }),
-        }
-    }
-
-    pub fn emit_image_load(
-        &mut self,
-        texture: ResourceRef,
-        op_dim: ImageDim,
-        coords: ValueId,
-        sample: Option<ValueId>,
-        result_type: IrType,
-    ) -> Result<EmittedValue, ShaderError> {
-        let (_, coord_v) = self.lookup(coords)?;
-        let sample_v = self.lookup_msaa_sample(op_dim, sample)?;
-        let texture_binding = match texture {
-            ResourceRef::Binding(texture_binding) => texture_binding,
-            ResourceRef::Heap { index, uniformity } => {
-                return self.emit_resource_heap_image_load(
-                    index,
-                    uniformity,
-                    op_dim,
-                    coord_v,
-                    sample_v,
-                    result_type,
-                );
-            }
-        };
-        let target = self.resolve_texture_for_dim(texture_binding, op_dim)?;
-        let sampled_scalar = match target {
-            TextureTarget::Sampled(s) => {
-                if s.dim == ImageDim::Cube {
-                    return Err(self.err(EmissionErrorKind::UnsupportedOperation));
-                }
-                s.sampled_scalar
-            }
-            TextureTarget::Storage(st) => st.sampled_scalar,
-        };
-        let vec4_ty = self.types.vector_ty(&mut self.builder, 4, sampled_scalar)?;
-        let load_one = |this: &mut Self, c: Word, s: Option<Word>| -> Result<Word, ShaderError> {
-            match target {
-                TextureTarget::Sampled(SampledTextureVar { var, image_ty, .. }) => {
-                    let img = this
-                        .builder
-                        .load(image_ty, None, var, None, [])
-                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-                    let (opt_mask, ops) = if s.is_some() {
-                        sample_image_operands(s)
-                    } else {
-                        (
-                            Some(ImageOperands::LOD),
-                            vec![Operand::IdRef(this.types.const_u32(&mut this.builder, 0))],
-                        )
-                    };
-                    let raw = this
-                        .builder
-                        .image_fetch(vec4_ty, None, img, c, opt_mask, ops)
-                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-                    this.adapt_image_result(sampled_scalar, result_type, raw)
-                }
-                TextureTarget::Storage(StorageTextureVar { var, image_ty, .. }) => {
-                    let img = this
-                        .builder
-                        .load(image_ty, None, var, None, [])
-                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-                    let (opt_mask, ops) = sample_image_operands(s);
-                    let raw = this
-                        .builder
-                        .image_read(vec4_ty, None, img, c, opt_mask, ops)
-                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-                    this.adapt_storage_image_read(sampled_scalar, result_type, raw)
-                }
-            }
-        };
-        if let Some(sv) = sample_v {
-            self.emit_lane_2(coord_v, sv, |this, c, s| load_one(this, c, Some(s)))
-        } else {
-            self.emit_lane_1(coord_v, |this, c| load_one(this, c, None))
         }
     }
 

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use rspirv::dr::Operand;
 use spirv::{Decoration, ImageOperands, StorageClass, Word};
 use uvr_shader_core::{
     EmissionErrorKind, ImageDim, IndexUniformity, IrType, RESOURCE_HEAP_BINDING, ScalarType,
     ShaderError, ValueId,
 };
 
+use crate::emit_image_load::TexelSelector;
 use crate::emit_image_rw::sample_image_operands;
 use crate::emit_ops::Emitter;
 use crate::emit_resource_heap::{HeapImageTexelTarget, HeapIndexRef};
@@ -125,7 +125,7 @@ impl Emitter<'_> {
         uniformity: IndexUniformity,
         op_dim: ImageDim,
         coord_v: EmittedValue,
-        sample_v: Option<EmittedValue>,
+        selector: Option<TexelSelector>,
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
         let sampled_scalar = sampled_scalar_from_type(self.stage, result_type)?;
@@ -166,7 +166,7 @@ impl Emitter<'_> {
                     .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
                 this.adapt_storage_image_read(img_scalar, result_type, raw)
             };
-            return if let Some(sv) = sample_v {
+            return if let Some(sv) = selector.and_then(TexelSelector::sample) {
                 self.emit_lane_3(idx_v, coord_v, sv, |this, idx_w, c, s| {
                     load_uav(this, idx_w, c, Some(s))
                 })
@@ -193,27 +193,16 @@ impl Emitter<'_> {
             }));
         };
         let vec4_ty = self.types.vector_ty(&mut self.builder, 4, sampled_scalar)?;
-        let load_srv =
-            |this: &mut Self, idx_w: Word, c: Word, s: Option<Word>| -> Result<Word, ShaderError> {
-                let (img, _) =
-                    this.load_resource_heap_image(var, image_ty, idx_ty, idx_w, uniformity)?;
-                let (opt_mask, ops) = if s.is_some() {
-                    sample_image_operands(s)
-                } else {
-                    (
-                        Some(ImageOperands::LOD),
-                        vec![Operand::IdRef(this.types.const_u32(&mut this.builder, 0))],
-                    )
-                };
-                let raw = this
-                    .builder
-                    .image_fetch(vec4_ty, None, img, c, opt_mask, ops)
-                    .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-                this.adapt_image_result(sampled_scalar, result_type, raw)
-            };
-        if let Some(sv) = sample_v {
-            self.emit_lane_3(idx_v, coord_v, sv, |this, idx_w, c, s| {
-                load_srv(this, idx_w, c, Some(s))
+        let load_srv = |this: &mut Self, idx_w: Word, c: Word, s: Option<(ImageOperands, Word)>| {
+            let (img, _) =
+                this.load_resource_heap_image(var, image_ty, idx_ty, idx_w, uniformity)?;
+            let raw = this.emit_texel_fetch(vec4_ty, img, c, s)?;
+            this.adapt_image_result(sampled_scalar, result_type, raw)
+        };
+        if let Some(selector) = selector {
+            let operand = selector.image_operand();
+            self.emit_lane_3(idx_v, coord_v, selector.value(), |this, idx_w, c, s| {
+                load_srv(this, idx_w, c, Some((operand, s)))
             })
         } else {
             self.emit_lane_2(idx_v, coord_v, |this, idx_w, c| {

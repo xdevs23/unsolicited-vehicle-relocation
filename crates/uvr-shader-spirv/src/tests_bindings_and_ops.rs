@@ -102,6 +102,7 @@ fn build_binding_zero_compute_module() -> IrModule {
                     dim: ImageDim::D2,
                     coords: ValueId(4),
                     sample: None,
+                    lod: None,
                 },
             ),
             val(
@@ -183,6 +184,7 @@ fn emits_storage_only_image_load_and_store_on_same_binding_zero() {
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
+                    lod: None,
                 },
             ),
             void_op(IrOp::ImageStore {

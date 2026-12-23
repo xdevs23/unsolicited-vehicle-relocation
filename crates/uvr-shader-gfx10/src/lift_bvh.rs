@@ -9,7 +9,8 @@ use crate::lift::LiftContext;
 use crate::lift_bindings::ResourceChoices;
 use crate::lift_bvh_intersect::{BvhEmit, INVALID_NODE_ID, RayInputs, Vec3};
 use crate::lift_dispatch::{dispatch_resource, ensure_loop_header_pre_split};
-use crate::lift_image::{MimgArgs, read_vaddr_scalar};
+use crate::lift_image::MimgArgs;
+use crate::lift_mimg_operands::read_vaddr_scalar;
 use crate::lift_vop_ext::{emit_cmp, emit_sel};
 use crate::opcodes::MIMG_OP_IMAGE_BVH64_INTERSECT_RAY;
 

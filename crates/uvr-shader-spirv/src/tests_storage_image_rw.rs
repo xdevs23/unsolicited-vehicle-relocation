@@ -181,6 +181,7 @@ fn bitcasts_f32_image_load_on_atomic_r32ui_storage_image() {
                         dim: ImageDim::D2,
                         coords: ValueId(1),
                         sample: None,
+                        lod: None,
                     },
                 ),
                 void_op(IrOp::Return),
@@ -244,6 +245,7 @@ fn bitcasts_then_narrows_f16_image_load_on_atomic_r32ui_storage_image() {
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
+                    lod: None,
                 },
             ),
             void_op(IrOp::Return),
@@ -354,6 +356,7 @@ fn bitcasts_u32_load_and_store_on_f32_storage_image() {
                     dim: ImageDim::D2,
                     coords: ValueId(1),
                     sample: None,
+                    lod: None,
                 },
             ),
             void_op(IrOp::ImageStore {

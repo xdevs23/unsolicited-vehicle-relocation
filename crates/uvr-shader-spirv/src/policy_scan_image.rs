@@ -102,6 +102,21 @@ pub(crate) fn validate_coord_and_sample(
     Ok(())
 }
 
+fn validate_fetch_lod(
+    ctx: &ScanCtx<'_>,
+    dim: ImageDim,
+    lod: Option<ValueId>,
+) -> Result<(), ShaderError> {
+    let Some(lod) = lod else {
+        return Ok(());
+    };
+    let lod_ty = require_val_type(ctx.val_types, ctx.block_id, lod)?;
+    if dim.is_msaa() || !is_int32_scalar(lod_ty) {
+        return Err(mismatch(ctx.block_id));
+    }
+    Ok(())
+}
+
 pub(crate) fn record_texture_usage(
     ctx: &ScanCtx<'_>,
     map: &mut BTreeMap<u32, TextureUsage>,
@@ -271,9 +286,11 @@ pub(crate) fn scan_image_op(
             dim,
             coords,
             sample,
+            lod,
         } => {
             let sampled_scalar = sampled_scalar_from_type(ctx.stage, result_type)?;
             validate_coord_and_sample(ctx, dim, coords, SampleCheck::MatchDim(sample))?;
+            validate_fetch_lod(ctx, dim, lod)?;
             match texture {
                 ResourceRef::Binding(texture_binding) => {
                     let entries = scratch.loaded_textures.entry(texture_binding).or_default();

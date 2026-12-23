@@ -48,6 +48,7 @@ fn emits_valid_msaa_sampled_only_without_storage_msaa_capabilities() {
                     dim: ImageDim::D2Msaa,
                     coords: ValueId(1),
                     sample: Some(ValueId(0)),
+                    lod: None,
                 },
             ),
             val(
@@ -58,6 +59,7 @@ fn emits_valid_msaa_sampled_only_without_storage_msaa_capabilities() {
                     dim: ImageDim::D2MsaaArray,
                     coords: ValueId(2),
                     sample: Some(ValueId(0)),
+                    lod: None,
                 },
             ),
             void_op(IrOp::Return),
@@ -83,6 +85,19 @@ fn emits_valid_msaa_sampled_only_without_storage_msaa_capabilities() {
 fn build_msaa_wave64_instructions() -> Vec<uvr_shader_core::IrInst> {
     let u32_t = IrType::Scalar(ScalarType::U32);
     let vec4_t = vec_ty(4, ScalarType::F32);
+    let msaa_load = |id, binding, dim, coords, sample| {
+        val(
+            id,
+            vec4_t,
+            IrOp::ImageLoad {
+                texture: ResourceRef::Binding(binding),
+                dim,
+                coords,
+                sample: Some(sample),
+                lod: None,
+            },
+        )
+    };
     vec![
         val(
             0,
@@ -107,36 +122,9 @@ fn build_msaa_wave64_instructions() -> Vec<uvr_shader_core::IrInst> {
                 elements: vec![ValueId(0), ValueId(1), ValueId(1)],
             },
         ),
-        val(
-            4,
-            vec4_t,
-            IrOp::ImageLoad {
-                texture: ResourceRef::Binding(0),
-                dim: ImageDim::D2Msaa,
-                coords: ValueId(2),
-                sample: Some(ValueId(0)),
-            },
-        ),
-        val(
-            5,
-            vec4_t,
-            IrOp::ImageLoad {
-                texture: ResourceRef::Binding(1),
-                dim: ImageDim::D2MsaaArray,
-                coords: ValueId(3),
-                sample: Some(ValueId(1)),
-            },
-        ),
-        val(
-            6,
-            vec4_t,
-            IrOp::ImageLoad {
-                texture: ResourceRef::Binding(2),
-                dim: ImageDim::D2Msaa,
-                coords: ValueId(2),
-                sample: Some(ValueId(0)),
-            },
-        ),
+        msaa_load(4, 0, ImageDim::D2Msaa, ValueId(2), ValueId(0)),
+        msaa_load(5, 1, ImageDim::D2MsaaArray, ValueId(3), ValueId(1)),
+        msaa_load(6, 2, ImageDim::D2Msaa, ValueId(2), ValueId(0)),
         void_op(IrOp::ImageStore {
             texture: ResourceRef::Binding(2),
             dim: ImageDim::D2Msaa,
@@ -332,6 +320,7 @@ fn rejects_storage_msaa_when_target_feature_is_absent() {
                     dim: ImageDim::D2Msaa,
                     coords: ValueId(1),
                     sample: Some(ValueId(0)),
+                    lod: None,
                 },
             ),
         ),

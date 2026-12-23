@@ -326,6 +326,7 @@ fn aliased_sampled_image_insts(
                 dim: ImageDim::D2,
                 coords: ValueId(4),
                 sample: None,
+                lod: None,
             },
         ),
     ]

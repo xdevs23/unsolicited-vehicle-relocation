@@ -128,11 +128,13 @@ fn visit_image_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
             texture,
             coords,
             sample,
+            lod,
             ..
         } => {
             visit_resource_ref(*texture, visit);
             visit(*coords);
             visit_opt(*sample, visit);
+            visit_opt(*lod, visit);
         }
         IrOp::ImageStore {
             texture,

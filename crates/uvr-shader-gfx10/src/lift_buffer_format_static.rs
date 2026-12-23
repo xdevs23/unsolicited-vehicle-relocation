@@ -7,7 +7,9 @@ use uvr_shader_core::{
 };
 
 use crate::lift::LiftContext;
-use crate::lift_buffer_format::{split_half_registers, write_format_register};
+use crate::lift_buffer_format::{
+    merge_half_registers, split_half_registers, write_format_register,
+};
 use crate::lift_mem::add_byte_stride;
 use crate::lift_vop_ext::emit_bin;
 
@@ -214,9 +216,7 @@ impl Emit<'_, '_> {
                     return low;
                 };
                 let high = self.half_register_bits(high, numeric);
-                let shift = self.const_u32(16);
-                let high = self.bin(ScalarType::U32, BinaryOp::Shl, high, shift);
-                self.bin(ScalarType::U32, BinaryOp::BitOr, low, high)
+                merge_half_registers(self.ctx, self.block, low, high)
             })
             .collect()
     }

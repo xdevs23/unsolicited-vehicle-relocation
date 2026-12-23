@@ -41,7 +41,7 @@ fn v_mov_b32_lit(vdst: u8, lit: u32) -> [u32; 2] {
     [w0, lit]
 }
 
-fn mimg(op: u8, dmask: u8, dim: u8, vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8) -> [u32; 2] {
+pub fn mimg(op: u8, dmask: u8, dim: u8, vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8) -> [u32; 2] {
     let w0 = (0x3Cu32 << 26)
         | (u32::from(op & 0x7F) << 18)
         | (u32::from(dmask & 0xF) << 8)
@@ -84,7 +84,7 @@ fn try_lift_words(stage: ShaderStage, words: &[u32]) -> Result<IrModule, ShaderE
     lifter.lift(&container, None)
 }
 
-fn lift_words(stage: ShaderStage, words: &[u32]) -> IrModule {
+pub fn lift_words(stage: ShaderStage, words: &[u32]) -> IrModule {
     match try_lift_words(stage, words) {
         Ok(module) => module,
         Err(err) => panic!("expected shader to lift cleanly, got {err}"),
