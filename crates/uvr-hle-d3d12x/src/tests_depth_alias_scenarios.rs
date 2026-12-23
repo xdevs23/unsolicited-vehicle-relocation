@@ -19,7 +19,7 @@ use crate::tests_depth_alias_fixture::{
     AliasScene, D16_UNORM_S8, NO_EXPORTS, R16_UNORM, SHARED_VA, bound_images, exports,
 };
 use crate::tests_image_aliasing_and_upgrade::placed_tex;
-use crate::tests_resource_heap_sync::{DualResourceHeapResolverFactory, HEAP_MARKER};
+use crate::tests_resource_heap_sync::{DualResourceHeapResolverFactory, HEAP_SAMPLED_MARKER};
 
 const UAV: u32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 const DSV: u32 = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
@@ -28,8 +28,11 @@ fn table_scene() -> AliasScene {
     AliasScene::new(Arc::new(StaticPipelineResolverFactory), b"classify_cs")
 }
 
-fn bindless_scene() -> AliasScene {
-    AliasScene::new(Arc::new(DualResourceHeapResolverFactory), HEAP_MARKER)
+fn bindless_sampled_scene() -> AliasScene {
+    AliasScene::new(
+        Arc::new(DualResourceHeapResolverFactory),
+        HEAP_SAMPLED_MARKER,
+    )
 }
 
 fn position(ops: &[RecordedGpuOp], wanted: impl Fn(&RecordedGpuOp) -> bool) -> usize {
@@ -251,14 +254,16 @@ fn failed_submit_keeps_the_depth_sibling_stale_until_an_export_really_ran() {
 
 #[test]
 fn bindless_storage_slots_resolve_to_companion_without_speculative_depth_round_trip() {
-    let s = bindless_scene();
+    let s = bindless_sampled_scene();
     let depth = s.placed(D16_UNORM_S8, DSV | UAV);
     s.create_uav(depth, R16_UNORM);
     s.create_dsv(depth);
     s.record_depth_clear();
     s.record_storage_dispatch();
-    assert_eq!(exports(&s.submit()), NO_EXPORTS);
+    let ops = s.submit();
     let companion = s.image_with_format(PixelFormat::R16Unorm);
+    let depth_image = s.image_with_format(PixelFormat::D16UnormS8Uint);
+    assert_eq!(exports(&ops), vec![(depth_image, companion)]);
     let heap_slots: Vec<ResourceHeapSlot> = s
         .mock
         .snapshot()
@@ -279,7 +284,7 @@ fn bindless_storage_slots_resolve_to_companion_without_speculative_depth_round_t
 
 #[test]
 fn bindless_heap_with_r16_uav_never_triggers_lossy_color_to_depth_round_trip() {
-    let s = bindless_scene();
+    let s = bindless_sampled_scene();
     let classes = s.placed(R16_UNORM, UAV);
     let depth = s.placed(D16_UNORM_S8, DSV);
     s.create_uav(classes, R16_UNORM);
@@ -292,15 +297,15 @@ fn bindless_heap_with_r16_uav_never_triggers_lossy_color_to_depth_round_trip() {
     let depth_image = s.image_with_format(PixelFormat::D16UnormS8Uint);
     assert!(
         !exports(&ops).contains(&(color_image, depth_image)),
-        "bindless UAV slot must not trigger color->depth export after depth clear"
+        "sampled-only bindless shader must not trigger color->depth export after depth clear"
     );
-    assert_eq!(exports(&ops), NO_EXPORTS);
+    assert_eq!(exports(&ops), vec![(depth_image, color_image)]);
     s.release(&[classes, depth]);
 }
 
 #[test]
 fn two_hundred_bindless_dispatches_after_depth_clear_emit_at_most_one_export() {
-    let s = bindless_scene();
+    let s = bindless_sampled_scene();
     let classes = s.placed(R16_UNORM, UAV);
     let depth = s.placed(D16_UNORM_S8, DSV);
     s.create_uav(classes, R16_UNORM);
@@ -311,6 +316,12 @@ fn two_hundred_bindless_dispatches_after_depth_clear_emit_at_most_one_export() {
         s.record_storage_dispatch();
     }
     let ops = s.submit();
+    let color_image = s.image_with_format(PixelFormat::R16Unorm);
+    let depth_image = s.image_with_format(PixelFormat::D16UnormS8Uint);
+    assert!(
+        !exports(&ops).contains(&(color_image, depth_image)),
+        "sampled-only bindless dispatches must not emit color->depth exports"
+    );
     assert!(
         exports(&ops).len() <= 1,
         "expected at most 1 export across 200 bindless dispatches, got {}",
@@ -361,7 +372,7 @@ fn read_only_depth_equal_draw_preserves_pending_write_to_subresource_on_r16_sibl
 
 #[test]
 fn bindless_sampled_slots_receive_newer_depth_contents() {
-    let s = bindless_scene();
+    let s = bindless_sampled_scene();
     let depth = s.placed(D16_UNORM_S8, DSV);
     let sampled = s.placed(R16_UNORM, 0);
     s.create_dsv(depth);

@@ -106,12 +106,16 @@ pub(crate) fn commit_submitted_state_on_tables(
     for (buf, page_ranges) in &input.gpu_written_buffer_pages {
         record_gpu_written_buffer_pages(tables, input.dev_handle, *buf, page_ranges);
     }
-    if !input.gpu_written_images.is_empty() || !input.alias_written_images.is_empty() {
+    if !input.gpu_written_images.is_empty()
+        || !input.alias_written_images.is_empty()
+        || !input.alias_refreshed_images.is_empty()
+    {
         commit_gpu_written_images(
             tables,
             input.dev_handle,
             &input.gpu_written_images,
             &input.alias_written_images,
+            &input.alias_refreshed_images,
         );
     }
     if let Some(reservation) = &input.global_va_table_reservation
@@ -147,6 +151,7 @@ fn commit_submitted_state(
         buffer_sync_commits: std::mem::take(&mut prepared.buffer_sync_commits),
         gpu_written_images: std::mem::take(&mut prepared.gpu_written_images),
         alias_written_images: std::mem::take(&mut prepared.alias_written_images),
+        alias_refreshed_images: std::mem::take(&mut prepared.alias_refreshed_images),
         gpu_written_buffer_pages: std::mem::take(&mut prepared.gpu_written_buffer_pages),
         global_va_table_reservation: prepared.global_va_table_reservation.take(),
         buffer_stride_table_reservation: prepared.buffer_stride_table_reservation.take(),

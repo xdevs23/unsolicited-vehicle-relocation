@@ -90,6 +90,8 @@ impl ResolvedPipelineUsage {
     const GLOBAL_VA_TABLE: u8 = 1 << 2;
     const BUFFER_STRIDE_TABLE: u8 = 1 << 3;
     const DEPTH_WRITE: u8 = 1 << 4;
+    const RESOURCE_HEAP_SAMPLED_IMAGES: u8 = 1 << 5;
+    const RESOURCE_HEAP_STORAGE_IMAGES: u8 = 1 << 6;
 
     #[must_use]
     pub(crate) fn from_resolver(resolver: &dyn PipelineResolver, handle: PipelineHandle) -> Self {
@@ -99,6 +101,12 @@ impl ResolvedPipelineUsage {
         }
         if resolver.pipeline_uses_resource_heap(handle) {
             bits |= Self::RESOURCE_HEAP;
+        }
+        if resolver.pipeline_uses_resource_heap_sampled_images(handle) {
+            bits |= Self::RESOURCE_HEAP_SAMPLED_IMAGES;
+        }
+        if resolver.pipeline_uses_resource_heap_storage_images(handle) {
+            bits |= Self::RESOURCE_HEAP_STORAGE_IMAGES;
         }
         if resolver.pipeline_uses_global_va_table(handle) {
             bits |= Self::GLOBAL_VA_TABLE;
@@ -187,6 +195,18 @@ pub(crate) fn apply_resolved_pipelines_on_tables(
         )]);
         dev.pipeline_uses_resource_heap
             .extend([(entry.handle, uses_resource_heap)]);
+        dev.pipeline_uses_resource_heap_sampled_images.extend([(
+            entry.handle,
+            entry
+                .usage
+                .has(ResolvedPipelineUsage::RESOURCE_HEAP_SAMPLED_IMAGES),
+        )]);
+        dev.pipeline_uses_resource_heap_storage_images.extend([(
+            entry.handle,
+            entry
+                .usage
+                .has(ResolvedPipelineUsage::RESOURCE_HEAP_STORAGE_IMAGES),
+        )]);
         dev.pipeline_uses_global_va_table.extend([(
             entry.handle,
             entry.usage.has(ResolvedPipelineUsage::GLOBAL_VA_TABLE),

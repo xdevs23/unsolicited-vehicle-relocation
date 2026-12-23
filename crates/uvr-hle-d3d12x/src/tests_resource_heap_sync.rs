@@ -17,8 +17,8 @@ use uvr_gfx_core::{
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
 pub(crate) use self::fixture::{
-    DualResourceHeapResolverFactory, HEAP_MARKER, bind_heap_on_cmd, create_comp_pso,
-    create_live_resource_heap, submit_list_live, write_cbv_live,
+    DualResourceHeapResolverFactory, HEAP_MARKER, HEAP_SAMPLED_MARKER, HEAP_STORAGE_MARKER,
+    bind_heap_on_cmd, create_comp_pso, create_live_resource_heap, submit_list_live, write_cbv_live,
 };
 use self::fixture::{
     PLAIN_MARKER, buf_resource_desc, create_cmd_sig, create_gfx_pso, create_mesh_pso,

@@ -165,12 +165,22 @@ pub(crate) fn commit_gpu_written_images(
     dev_handle: u64,
     images: &[ImageHandle],
     alias_written_images: &[ImageHandle],
+    refreshed_images: &[ImageHandle],
 ) {
     let Some(dev) = tables.devices.get_mut(&dev_handle) else {
         return;
     };
     for &img in images {
         mark_image_gpu_written(dev, img);
+    }
+    for &img in refreshed_images {
+        if !dev
+            .image_sync
+            .get(&img)
+            .is_some_and(|sync| sync.cpu_image_dirty)
+        {
+            mark_image_gpu_written(dev, img);
+        }
     }
     for &img in alias_written_images {
         dev.depth_aliases.record_committed_write(img);

@@ -192,8 +192,8 @@ impl AliasScene {
         ok_slot(&self.module, self.cmd, 25, &[ptr_u64(&raw const proxy)]);
     }
 
-    fn record_dispatch(&self, heap: CreatedComObject, table: u64) {
-        self.set_pipeline(self.compute_pso);
+    fn record_dispatch_pso(&self, pso: CreatedComObject, heap: CreatedComObject, table: u64) {
+        self.set_pipeline(pso);
         let proxy = make_proxy(ComInterfaceId::D3D12DescriptorHeap, heap.handle);
         let heaps = [ptr_u64(&raw const proxy)];
         ok_slot(&self.module, self.cmd, 32, &[1, ptr_u64(heaps.as_ptr())]);
@@ -201,12 +201,22 @@ impl AliasScene {
         ok_slot(&self.module, self.cmd, 14, &[8, 4, 1]);
     }
 
+    pub(crate) fn add_compute_pso(&mut self, marker: &[u8]) -> CreatedComObject {
+        let pso = create_comp_pso(&self.module, self.dev, marker);
+        self.owned.push(pso);
+        pso
+    }
+
+    pub(crate) fn record_sampling_dispatch_with(&self, pso: CreatedComObject) {
+        self.record_dispatch_pso(pso, self.srv_heap, self.srv_table);
+    }
+
     pub(crate) fn record_storage_dispatch(&self) {
-        self.record_dispatch(self.uav_heap, self.uav_table);
+        self.record_dispatch_pso(self.compute_pso, self.uav_heap, self.uav_table);
     }
 
     pub(crate) fn record_sampling_dispatch(&self) {
-        self.record_dispatch(self.srv_heap, self.srv_table);
+        self.record_dispatch_pso(self.compute_pso, self.srv_heap, self.srv_table);
     }
 
     pub(crate) fn record_depth_equal_draw(&self) {

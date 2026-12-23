@@ -29,6 +29,7 @@ pub(crate) struct ImageUpgradePlan {
     pub device_handle: u64,
     pub gpu_device: Arc<dyn GraphicsDevice>,
     pub old_image: ImageHandle,
+    pub old_content_version: u64,
     pub desc: D3D12ResourceDesc,
     pub hints: ImageUsageHints,
     pub required_usage: ImageUsageFlags,
@@ -116,6 +117,7 @@ pub(crate) struct ImageUpgradeCommit {
     pub resource_handle: u64,
     pub device_handle: u64,
     pub old_image: ImageHandle,
+    pub old_content_version: u64,
     pub required_usage: ImageUsageFlags,
     pub copied_gpu_contents: bool,
 }
@@ -194,6 +196,8 @@ fn handle_missing_old_holders(
     {
         dev.depth_aliases
             .inherit_contents(commit.old_image, new_img);
+        dev.depth_aliases
+            .set_content_version(new_img, commit.old_content_version);
         dev.image_sync.entry(new_img).or_default().gpu_written = true;
     }
     attach_resource_to_image(
@@ -283,6 +287,8 @@ fn apply_image_upgrade(
         if preserved_gpu_contents {
             dev.depth_aliases
                 .inherit_contents(commit.old_image, new_img);
+            dev.depth_aliases
+                .set_content_version(new_img, commit.old_content_version);
         }
         for _ in 0..old_holder_count {
             if release_image_ref(dev, commit.old_image) {
@@ -433,6 +439,7 @@ pub(crate) fn execute_image_upgrade(
         resource_handle,
         device_handle: plan.device_handle,
         old_image: plan.old_image,
+        old_content_version: plan.old_content_version,
         required_usage: plan.required_usage,
         copied_gpu_contents: copy_ticket.is_some(),
     };

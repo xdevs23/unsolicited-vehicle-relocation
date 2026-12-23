@@ -150,15 +150,23 @@ fn build_upgrade_plan(
     let Some(target) = image_desc_from_d3d12(&snap.desc, hints) else {
         return MaterializePlan::AlreadyReady;
     };
-    let copy_old_contents = tables
-        .devices
-        .get(&snap.device_handle)
-        .and_then(|dev| dev.image_sync.get(&old_image))
-        .is_some_and(|s| s.gpu_written);
+    let (copy_old_contents, old_content_version) =
+        tables
+            .devices
+            .get(&snap.device_handle)
+            .map_or((false, 0), |dev| {
+                let gpu_written = dev
+                    .image_sync
+                    .get(&old_image)
+                    .is_some_and(|s| s.gpu_written);
+                let version = dev.depth_aliases.content_version(old_image).unwrap_or(0);
+                (gpu_written, version)
+            });
     MaterializePlan::UpgradeImage(ImageUpgradePlan {
         device_handle: snap.device_handle,
         gpu_device: snap.gpu_device,
         old_image,
+        old_content_version,
         desc: snap.desc,
         hints,
         required_usage: target.usage,

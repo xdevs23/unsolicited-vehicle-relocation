@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "queue_alias_heap.rs"]
+mod heap;
+
 use std::collections::{HashMap, HashSet};
 
 use uvr_gfx_core::{
@@ -7,9 +10,11 @@ use uvr_gfx_core::{
     PipelineHandle, RecordedGpuOp, ResourceHeapSetHandle,
 };
 
+use self::heap::{HeapPairedImages, HeapScopeAccess, collect_heap_images};
+
 use crate::depth_color_alias::{AliasGroupKey, AliasGroupUndo, DepthColorAliasTracker};
 use crate::queue_ops_descriptors::STORAGE_IMAGE_SET;
-use crate::state::{CbvSrvUavDescriptor, ObjectTables};
+use crate::state::{DeviceState, ObjectTables};
 
 const WHOLE_IMAGE: ImageSubresourceRange = ImageSubresourceRange {
     base_mip: 0,
@@ -33,12 +38,14 @@ enum AliasAccess {
 #[derive(Default)]
 struct AliasScope {
     accesses: Vec<(ImageHandle, AliasAccess)>,
-    heaps: Vec<ResourceHeapSetHandle>,
+    heaps: Vec<HeapScopeAccess>,
 }
 
+#[derive(Default)]
 pub(crate) struct AliasSyncPlan {
     pub(crate) has_exports: bool,
     pub(crate) written_images: Vec<ImageHandle>,
+    pub(crate) refreshed_images: Vec<ImageHandle>,
     pub(crate) undo: Vec<AliasGroupUndo>,
 }
 
@@ -71,21 +78,43 @@ fn is_draw(op: &RecordedGpuOp) -> bool {
     )
 }
 
+#[derive(Default)]
+struct UniqueImages {
+    seen: HashSet<ImageHandle>,
+    ordered: Vec<ImageHandle>,
+}
+
+impl UniqueImages {
+    fn push(&mut self, image: ImageHandle) {
+        if self.seen.insert(image) {
+            self.ordered.push(image);
+        }
+    }
+}
+
 struct AliasSyncPlanner<'a> {
     tables: &'a ObjectTables,
     dev_handle: u64,
+    uma_prefix_op_count: usize,
     tracker: &'a mut DepthColorAliasTracker,
-    heap_sampled: HashMap<ResourceHeapSetHandle, Vec<ImageHandle>>,
+    heap_images: HashMap<ResourceHeapSetHandle, HeapPairedImages>,
     exports: Vec<(usize, ExportImageOp)>,
-    seen_written: HashSet<ImageHandle>,
-    written_images: Vec<ImageHandle>,
+    written: UniqueImages,
+    refreshed: UniqueImages,
 }
 
 impl AliasSyncPlanner<'_> {
-    fn record_written(&mut self, image: ImageHandle) {
-        if self.seen_written.insert(image) {
-            self.written_images.push(image);
-        }
+    fn pipeline_flag(
+        &self,
+        pipeline: PipelineHandle,
+        map: fn(&DeviceState) -> &HashMap<PipelineHandle, bool>,
+        default: bool,
+    ) -> bool {
+        self.tables
+            .devices
+            .get(&self.dev_handle)
+            .and_then(|dev| map(dev).get(&pipeline).copied())
+            .unwrap_or(default)
     }
 
     fn push_write(
@@ -123,19 +152,30 @@ impl AliasSyncPlanner<'_> {
                 self.push_read(scope, image);
             }
         }
-        if let Some(heap) = bind.resource_heap
-            && !scope.heaps.contains(&heap)
-        {
-            scope.heaps.push(heap);
+        if let Some(set) = bind.resource_heap {
+            let reads_sampled = self.pipeline_flag(
+                bind.pipeline,
+                |d| &d.pipeline_uses_resource_heap_sampled_images,
+                false,
+            );
+            let writes_storage = self.pipeline_flag(
+                bind.pipeline,
+                |d| &d.pipeline_uses_resource_heap_storage_images,
+                false,
+            );
+            if reads_sampled || writes_storage {
+                if let Some(existing) = scope.heaps.iter_mut().find(|h| h.set == set) {
+                    existing.reads_sampled |= reads_sampled;
+                    existing.writes_storage |= writes_storage;
+                } else {
+                    scope.heaps.push(HeapScopeAccess {
+                        set,
+                        reads_sampled,
+                        writes_storage,
+                    });
+                }
+            }
         }
-    }
-
-    fn pipeline_writes_depth(&self, pipeline: PipelineHandle) -> bool {
-        self.tables
-            .devices
-            .get(&self.dev_handle)
-            .and_then(|dev| dev.pipeline_writes_depth.get(&pipeline).copied())
-            .unwrap_or(true)
     }
 
     fn pass_scope(
@@ -154,7 +194,7 @@ impl AliasSyncPlanner<'_> {
         if let Some(image) = depth {
             let writes_depth = body.iter().any(|op| {
                 matches!(op, RecordedGpuOp::BindGraphicsPipeline(pipeline)
-                    if self.pipeline_writes_depth(*pipeline))
+                    if self.pipeline_flag(*pipeline, |d| &d.pipeline_writes_depth, true))
             });
             if writes_depth {
                 self.push_write(&mut scope, image, |_| false);
@@ -216,27 +256,6 @@ impl AliasSyncPlanner<'_> {
         scope
     }
 
-    fn collect_heap_sampled_images(&self, set: ResourceHeapSetHandle) -> Vec<ImageHandle> {
-        let Some(heap) = self.tables.descriptor_heaps.values().find(|heap| {
-            heap.device_handle == self.dev_handle && heap.gpu_resource_heap_set == Some(set)
-        }) else {
-            return Vec::new();
-        };
-        self.tracker
-            .paired_images()
-            .filter(|image| {
-                heap.image_to_synced_slots.get(image).is_some_and(|slots| {
-                    slots.iter().any(|slot| {
-                        matches!(
-                            heap.decoded_guest_slots.get(slot),
-                            Some(CbvSrvUavDescriptor::Image { is_uav: false, .. })
-                        )
-                    })
-                })
-            })
-            .collect()
-    }
-
     fn refresh(&mut self, at: usize, image: ImageHandle) {
         if let Some(src) = self.tracker.plan_refresh(image) {
             self.exports.push((
@@ -247,23 +266,45 @@ impl AliasSyncPlanner<'_> {
                     subresource: WHOLE_IMAGE,
                 },
             ));
-            self.record_written(image);
+            if at >= self.uma_prefix_op_count {
+                self.refreshed.push(image);
+            }
         }
     }
 
-    fn apply_heap(
+    fn record_write(&mut self, at: usize, image: ImageHandle) {
+        self.tracker.plan_write(image);
+        if at >= self.uma_prefix_op_count {
+            self.written.push(image);
+        }
+    }
+
+    fn apply_heap_refreshes(
         &mut self,
         at: usize,
-        sampled: &[ImageHandle],
-        explicit: &[(AliasGroupKey, AliasAccess)],
+        access: HeapScopeAccess,
+        images: &HeapPairedImages,
+        written_groups: &HashSet<AliasGroupKey>,
+        storage_writes: &mut Vec<ImageHandle>,
     ) {
-        for &image in sampled {
-            let key = self.tracker.group_key(image);
-            let written_in_scope = explicit
-                .iter()
-                .any(|&(group, access)| Some(group) == key && access != AliasAccess::Read);
-            if !written_in_scope {
-                self.refresh(at, image);
+        let is_free = |tracker: &DepthColorAliasTracker, img: ImageHandle| {
+            tracker
+                .group_key(img)
+                .is_none_or(|key| !written_groups.contains(&key))
+        };
+        if access.reads_sampled {
+            for &image in &images.sampled {
+                if is_free(self.tracker, image) {
+                    self.refresh(at, image);
+                }
+            }
+        }
+        if access.writes_storage {
+            for &image in &images.storage {
+                if is_free(self.tracker, image) {
+                    self.refresh(at, image);
+                    storage_writes.push(image);
+                }
             }
         }
     }
@@ -274,25 +315,34 @@ impl AliasSyncPlanner<'_> {
                 self.refresh(at, image);
             }
         }
+        let mut heap_storage_writes = Vec::new();
         if !scope.heaps.is_empty() {
-            let explicit: Vec<(AliasGroupKey, AliasAccess)> = scope
+            let written_groups: HashSet<AliasGroupKey> = scope
                 .accesses
                 .iter()
-                .filter_map(|&(image, access)| Some((self.tracker.group_key(image)?, access)))
+                .filter(|&&(_, access)| access != AliasAccess::Read)
+                .filter_map(|&(image, _)| self.tracker.group_key(image))
                 .collect();
-            for &heap in &scope.heaps {
-                let sampled = match self.heap_sampled.remove(&heap) {
-                    Some(images) => images,
-                    None => self.collect_heap_sampled_images(heap),
-                };
-                self.apply_heap(at, &sampled, &explicit);
-                self.heap_sampled.extend([(heap, sampled)]);
+            for &access in &scope.heaps {
+                let images = self.heap_images.remove(&access.set).unwrap_or_else(|| {
+                    collect_heap_images(self.tables, self.dev_handle, self.tracker, access.set)
+                });
+                self.apply_heap_refreshes(
+                    at,
+                    access,
+                    &images,
+                    &written_groups,
+                    &mut heap_storage_writes,
+                );
+                self.heap_images.extend([(access.set, images)]);
             }
+        }
+        for image in heap_storage_writes {
+            self.record_write(at, image);
         }
         for &(image, access) in &scope.accesses {
             if access != AliasAccess::Read {
-                self.tracker.plan_write(image);
-                self.record_written(image);
+                self.record_write(at, image);
             }
         }
     }
@@ -357,6 +407,7 @@ pub(crate) fn insert_alias_exports(
     tables: &mut ObjectTables,
     dev_handle: u64,
     preuploaded: &[ImageHandle],
+    uma_prefix_op_count: usize,
     ops: &mut Vec<RecordedGpuOp>,
 ) -> AliasSyncPlan {
     let Some(mut tracker) = tables
@@ -365,11 +416,7 @@ pub(crate) fn insert_alias_exports(
         .filter(|dev| dev.depth_aliases.has_paired_groups())
         .map(|dev| std::mem::take(&mut dev.depth_aliases))
     else {
-        return AliasSyncPlan {
-            has_exports: false,
-            written_images: Vec::new(),
-            undo: Vec::new(),
-        };
+        return AliasSyncPlan::default();
     };
     for &image in preuploaded {
         if tracker.is_in_paired_group(image) {
@@ -379,15 +426,17 @@ pub(crate) fn insert_alias_exports(
     let mut planner = AliasSyncPlanner {
         tables,
         dev_handle,
+        uma_prefix_op_count,
         tracker: &mut tracker,
-        heap_sampled: HashMap::new(),
+        heap_images: HashMap::new(),
         exports: Vec::new(),
-        seen_written: HashSet::new(),
-        written_images: Vec::new(),
+        written: UniqueImages::default(),
+        refreshed: UniqueImages::default(),
     };
     planner.plan(ops);
     let exports = planner.exports;
-    let written_images = planner.written_images;
+    let written_images = planner.written.ordered;
+    let refreshed_images = planner.refreshed.ordered;
     let undo = tracker.finish_plan();
     if let Some(dev) = tables.devices.get_mut(&dev_handle) {
         dev.depth_aliases = tracker;
@@ -399,6 +448,7 @@ pub(crate) fn insert_alias_exports(
     AliasSyncPlan {
         has_exports,
         written_images,
+        refreshed_images,
         undo,
     }
 }

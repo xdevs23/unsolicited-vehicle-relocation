@@ -30,6 +30,8 @@ use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_com_obj, make_proxy, ptr_u64};
 
 pub(crate) const HEAP_MARKER: &[u8] = b"use_res_heap";
+pub(crate) const HEAP_SAMPLED_MARKER: &[u8] = b"use_res_heap_srv";
+pub(crate) const HEAP_STORAGE_MARKER: &[u8] = b"use_res_heap_uav";
 pub(super) const PLAIN_MARKER: &[u8] = b"plain_pipe";
 
 const LIVE_CTX: ComInvokeContext = ComInvokeContext {
@@ -42,18 +44,27 @@ const LIVE_CTX: ComInvokeContext = ComInvokeContext {
 pub(super) struct DualResourceHeapResolver;
 
 impl DualResourceHeapResolver {
-    fn handle_for(uses_heap: bool) -> PipelineHandle {
-        let raw = if uses_heap { 2 } else { 1 };
+    fn handle_for(raw: u64) -> PipelineHandle {
         let Some(nz) = NonZeroU64::new(raw) else {
             panic!("constant handle must be non-zero");
         };
         PipelineHandle::new(nz)
     }
 
-    fn stage_uses_heap(bytes: &[u8]) -> bool {
-        bytes
-            .windows(HEAP_MARKER.len())
-            .any(|window| window == HEAP_MARKER)
+    fn has_marker(bytes: &[u8], marker: &[u8]) -> bool {
+        bytes.windows(marker.len()).any(|window| window == marker)
+    }
+
+    fn stage_handle(bytes: &[u8]) -> u64 {
+        if Self::has_marker(bytes, HEAP_SAMPLED_MARKER) {
+            4
+        } else if Self::has_marker(bytes, HEAP_STORAGE_MARKER) {
+            6
+        } else if Self::has_marker(bytes, HEAP_MARKER) {
+            2
+        } else {
+            1
+        }
     }
 }
 
@@ -64,9 +75,13 @@ impl PipelineResolver for DualResourceHeapResolver {
         _: &DrawVariantKey,
         stages: &[StageBytecodeRef<'_>],
     ) -> Result<ResolvedPipeline, GfxError> {
-        let uses_heap = stages.iter().any(|s| Self::stage_uses_heap(s.bytes));
+        let raw = stages
+            .iter()
+            .map(|s| Self::stage_handle(s.bytes))
+            .max()
+            .unwrap_or(1);
         Ok(ResolvedPipeline {
-            handle: Self::handle_for(uses_heap),
+            handle: Self::handle_for(raw),
             tier: PipelineTier::Tier1Monolithic,
             gpl_fast_linked: false,
             cache_hit: false,
@@ -80,7 +95,7 @@ impl PipelineResolver for DualResourceHeapResolver {
         stage: StageBytecodeRef<'_>,
     ) -> Result<ResolvedPipeline, GfxError> {
         Ok(ResolvedPipeline {
-            handle: Self::handle_for(Self::stage_uses_heap(stage.bytes)),
+            handle: Self::handle_for(Self::stage_handle(stage.bytes)),
             tier: PipelineTier::Tier1Monolithic,
             gpl_fast_linked: false,
             cache_hit: false,
@@ -126,6 +141,12 @@ impl PipelineResolver for DualResourceHeapResolver {
     }
     fn pipeline_uses_resource_heap(&self, handle: PipelineHandle) -> bool {
         handle.get().is_multiple_of(2)
+    }
+    fn pipeline_uses_resource_heap_sampled_images(&self, handle: PipelineHandle) -> bool {
+        matches!(handle.get(), 2 | 4)
+    }
+    fn pipeline_uses_resource_heap_storage_images(&self, handle: PipelineHandle) -> bool {
+        matches!(handle.get(), 2 | 6)
     }
     fn pipeline_uses_global_va_table(&self, _: PipelineHandle) -> bool {
         false

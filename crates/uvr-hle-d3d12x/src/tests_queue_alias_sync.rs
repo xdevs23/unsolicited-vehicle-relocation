@@ -82,7 +82,7 @@ impl AliasRig {
     fn submit(&mut self, mut ops: Vec<RecordedGpuOp>) -> Vec<RecordedGpuOp> {
         let dev = self.dev;
         let before = ops.len();
-        let plan = insert_alias_exports(self.tables(), dev, &[], &mut ops);
+        let plan = insert_alias_exports(self.tables(), dev, &[], 0, &mut ops);
         assert_eq!(plan.has_exports, ops.len() > before);
         ops
     }
@@ -320,9 +320,36 @@ fn uploads_and_readbacks_take_part_in_write_tracking() {
 #[test]
 fn images_uploaded_ahead_of_the_submit_count_as_written() {
     let mut rig = AliasRig::flat();
-    let (dev, color) = (rig.dev, rig.color);
+    let (dev, color, depth) = (rig.dev, rig.color, rig.depth);
     let mut ops = rig.pass(READ_ONLY_DEPTH, &[]);
-    let plan = insert_alias_exports(rig.tables(), dev, &[color], &mut ops);
+    let plan = insert_alias_exports(rig.tables(), dev, &[color], 0, &mut ops);
     assert!(plan.has_exports);
     assert_eq!(ops[0], rig.to_depth());
+    assert_eq!(plan.written_images, Vec::new());
+    assert_eq!(plan.refreshed_images, vec![depth]);
+}
+
+#[test]
+fn uma_prefix_uploads_advance_alias_version_without_marking_image_gpu_written() {
+    let mut rig = AliasRig::flat();
+    let (dev, color, depth) = (rig.dev, rig.color, rig.depth);
+    let copy = BufferImageCopyOp {
+        buffer: BufferHandle::new(NonZeroU64::MIN),
+        buffer_offset: 0,
+        row_length_texels: 0,
+        image_height_texels: 0,
+        image: color,
+        mip_level: 0,
+        array_layer: 0,
+        image_offset: [0; 3],
+        image_extent: [64, 32, 1],
+    };
+    let mut ops = vec![RecordedGpuOp::CopyBufferToImage(copy)];
+    let prefix_count = ops.len();
+    ops.extend(rig.pass(READ_ONLY_DEPTH, &[]));
+    let plan = insert_alias_exports(rig.tables(), dev, &[], prefix_count, &mut ops);
+    assert!(plan.has_exports);
+    assert_eq!(ops[1], rig.to_depth());
+    assert_eq!(plan.written_images, Vec::new());
+    assert_eq!(plan.refreshed_images, vec![depth]);
 }

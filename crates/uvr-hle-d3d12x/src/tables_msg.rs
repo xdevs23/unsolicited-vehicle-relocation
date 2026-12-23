@@ -280,6 +280,7 @@ pub(crate) struct SubmitCommitInput {
     pub(crate) buffer_sync_commits: BufferSyncCommits,
     pub(crate) gpu_written_images: Vec<ImageHandle>,
     pub(crate) alias_written_images: Vec<ImageHandle>,
+    pub(crate) alias_refreshed_images: Vec<ImageHandle>,
     pub(crate) gpu_written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
     pub(crate) global_va_table_reservation: Option<GlobalVaTableReservation>,
     pub(crate) buffer_stride_table_reservation: Option<BufferStrideTableReservation>,

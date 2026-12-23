@@ -337,9 +337,9 @@ pub(crate) fn collect_unmaterialized_ops_resources(
         &mut handles,
         &mut storage_images,
     )?;
-    storage_images.retain(|&resource| needs_storage_companion(tables, resource));
     storage_images.sort_unstable();
     storage_images.dedup();
+    storage_images.retain(|&resource| needs_storage_companion(tables, resource));
     for resource in storage_images {
         handles.extend(ensure_storage_companion(services, tables, resource));
     }

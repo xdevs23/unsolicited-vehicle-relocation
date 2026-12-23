@@ -221,6 +221,9 @@ mod tests_depth_alias_fixture;
 mod tests_depth_alias_promotion;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_depth_alias_reaudit;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_depth_alias_scenarios;
 #[cfg(test)]
 #[forbid(unsafe_code)]

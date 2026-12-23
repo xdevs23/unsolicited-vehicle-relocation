@@ -399,6 +399,7 @@ fn commit_upgrade_retries_on_gpu_written_race_and_handles_missing_old_holders() 
         resource_handle: rtv_res.handle,
         device_handle: dev.handle,
         old_image: old_img,
+        old_content_version: 0,
         required_usage: req_usage,
         copied_gpu_contents: false,
     };

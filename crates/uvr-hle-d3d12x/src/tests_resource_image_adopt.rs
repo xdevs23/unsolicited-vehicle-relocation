@@ -7,13 +7,16 @@ use uvr_gfx_core::{ImageHandle, ImageUsageFlags};
 use super::{AdoptedImage, adopt_image_backing};
 use crate::abi::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 use crate::depth_color_alias::AliasAspect;
+use crate::release::remove_resource;
 use crate::resource_image::{BackingCreateOutcome, ImageCommitOutcome};
 use crate::resource_image_upgrade::{ImageUpgradeCommit, commit_image_upgrade};
 use crate::storage_companion::{ensure_storage_companion, resolve_bound_image};
 use crate::tests::direct::DirectTables;
 use crate::tests::ptr_u64;
 use crate::tests::render_present_tests::tex2d_desc;
-use crate::uma_image_sync::{commit_gpu_written_images, is_pending_uma_image_resource};
+use crate::uma_image_sync::{
+    commit_gpu_written_images, is_pending_uma_image_resource, mark_cpu_dirty_image,
+};
 
 const SHARED_VA: u64 = 0x0000_0800_0000_0000;
 
@@ -87,7 +90,7 @@ fn sampled_sibling_of_gpu_written_depth_never_uploads_guest_memory() {
         if let Some(sampled) = early {
             assert!(rig.is_pending_guest_upload(sampled));
         }
-        commit_gpu_written_images(&mut rig.dt.tables, rig.dev, &[depth], &[depth]);
+        commit_gpu_written_images(&mut rig.dt.tables, rig.dev, &[depth], &[depth], &[]);
         let sampled = early.unwrap_or_else(|| rig.adopt(56, 2, false).0);
         assert!(!rig.is_pending_guest_upload(sampled));
     }
@@ -99,7 +102,7 @@ fn sampled_sibling_of_gpu_written_depth_never_uploads_guest_memory() {
         if let Some(sampled) = early {
             assert!(rig.is_pending_guest_upload(sampled));
         }
-        commit_gpu_written_images(&mut rig.dt.tables, rig.dev, &[depth], &[]);
+        commit_gpu_written_images(&mut rig.dt.tables, rig.dev, &[depth], &[], &[]);
         let sampled = early.unwrap_or_else(|| rig.adopt(56, 2, false).0);
         assert!(rig.is_pending_guest_upload(sampled));
     }
@@ -121,16 +124,44 @@ fn typeless_image_joins_the_depth_side_when_any_holder_binds_it_as_depth() {
 #[test]
 fn missing_old_holders_image_upgrade_inherits_prior_alias_version() {
     let mut rig = rig();
-    let (color_res, old_color) = rig.adopt(56, 1, false);
+    let (old_color_res, old_color) = rig.adopt(56, 1, false);
     let (_, depth) = rig.adopt(118, 2, true);
+    let desc = tex2d_desc(64, 32, 56, 0);
+    let mut out = 0u64;
+    let dev_obj = uvr_runtime_core::CreatedComObject {
+        iface_id: uvr_bridge_abi::ComInterfaceId::D3D12Device.as_u32(),
+        handle: rig.dev,
+        out_arg_index: 3,
+        flags: 0,
+    };
+    let args = [
+        SHARED_VA,
+        ptr_u64(&raw const desc),
+        0,
+        0,
+        0,
+        ptr_u64(&raw mut out),
+    ];
+    let new_color_res = rig.dt.create_com_obj(dev_obj, 133, &args).handle;
+
     let Some(dev) = rig.dt.tables.devices.get_mut(&rig.dev) else {
         panic!("device must exist");
     };
     dev.depth_aliases.plan_write(old_color);
     assert!(!dev.depth_aliases.finish_plan().is_empty());
-    if let Some(res) = rig.dt.tables.resources.get_mut(&color_res) {
-        res.gpu_image = None;
-    }
+    let old_content_version = dev.depth_aliases.content_version(old_color).unwrap_or(0);
+    assert!(old_content_version > 0);
+
+    drop(remove_resource(&mut rig.dt.tables, old_color_res));
+    assert_eq!(
+        rig.dt
+            .tables
+            .devices
+            .get(&rig.dev)
+            .and_then(|dev| dev.depth_aliases.content_version(old_color)),
+        None
+    );
+
     let Some(new_id) = NonZeroU64::new(3) else {
         panic!("image id must be non-zero");
     };
@@ -138,9 +169,10 @@ fn missing_old_holders_image_upgrade_inherits_prior_alias_version() {
     let outcome = commit_image_upgrade(
         &mut rig.dt.tables,
         ImageUpgradeCommit {
-            resource_handle: color_res,
+            resource_handle: new_color_res,
             device_handle: rig.dev,
             old_image: old_color,
+            old_content_version,
             required_usage: ImageUsageFlags::STORAGE,
             copied_gpu_contents: true,
         },
@@ -150,8 +182,28 @@ fn missing_old_holders_image_upgrade_inherits_prior_alias_version() {
     let Some(dev) = rig.dt.tables.devices.get_mut(&rig.dev) else {
         panic!("device must exist");
     };
-    dev.depth_aliases.remove(old_color);
+    assert_eq!(dev.depth_aliases.plan_refresh(new_color), None);
     assert_eq!(dev.depth_aliases.plan_refresh(depth), Some(new_color));
+}
+
+#[test]
+fn refreshed_image_commit_never_wipes_sibling_cpu_dirty_or_marks_sibling_gpu_written() {
+    let mut rig = rig();
+    let (color_res, color) = rig.adopt(56, 1, false);
+    let (_, depth) = rig.adopt(118, 2, true);
+    mark_cpu_dirty_image(&mut rig.dt.tables, rig.dev, color);
+
+    commit_gpu_written_images(&mut rig.dt.tables, rig.dev, &[depth], &[], &[depth]);
+
+    assert!(rig.is_pending_guest_upload(color_res));
+    let sync = rig
+        .dt
+        .tables
+        .devices
+        .get(&rig.dev)
+        .and_then(|dev| dev.image_sync.get(&color))
+        .map(|s| (s.gpu_written, s.cpu_image_dirty));
+    assert_eq!(sync, Some((false, true)));
 }
 
 #[test]

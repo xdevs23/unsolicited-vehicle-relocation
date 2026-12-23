@@ -2,6 +2,8 @@
 
 #[path = "uma_image_commit.rs"]
 mod commit;
+#[path = "uma_image_sources.rs"]
+mod sources;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,6 +18,7 @@ pub(crate) use self::commit::{
     commit_gpu_written_images, commit_uma_image_digests, commit_uma_unreadable_images,
     mark_cpu_dirty_image, mark_remapped_image,
 };
+use self::sources::collect_source_image_handles;
 use crate::abi::{
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12ResourceDesc,
@@ -23,11 +26,7 @@ use crate::abi::{
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::pso_enums::decode_dxgi_format;
-use crate::resource_heap_sync::collect_resource_heap_handles;
-use crate::state::{
-    CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, RecordedIndirectTarget, ResourceState,
-    RootBindingView, RootViewSource,
-};
+use crate::state::{ObjectTables, RecordedCmdOp, ResourceState};
 use crate::uma_image_layout::required_image_source_bytes;
 pub(crate) use crate::uma_image_pack::pack_uma_image_candidates;
 
@@ -142,106 +141,6 @@ pub(crate) struct PackedUmaImages {
     pub digest_commits: Vec<ImageDigestCommit>,
     pub unreadable_commits: Vec<ImageUnreadableCommit>,
     pub hashed_unchanged: u64,
-}
-
-fn collect_pipeline_source_images(
-    tables: &ObjectTables,
-    bindings: RootBindingView<'_>,
-    live_guest_mem: bool,
-    desc_cache: &mut DescriptorTableCache,
-    out: &mut Vec<u64>,
-) {
-    for view in bindings.root_views {
-        if let RootViewSource::Resource { handle, .. } = view.source
-            && tables
-                .resources
-                .get(&handle)
-                .is_some_and(|r| r.gpu_image.is_some())
-        {
-            out.push(handle);
-        }
-    }
-    desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| {
-        if let CbvSrvUavDescriptor::Image {
-            resource_handle,
-            is_uav: false,
-            ..
-        } = desc
-        {
-            out.push(resource_handle);
-        }
-    });
-}
-
-fn collect_source_image_handles(
-    tables: &ObjectTables,
-    dev_handle: u64,
-    recorded_ops: &[RecordedCmdOp],
-    live_guest_mem: bool,
-    desc_cache: &mut DescriptorTableCache,
-) -> (Vec<u64>, Vec<u64>) {
-    let mut explicit_handles = Vec::new();
-    for op in recorded_ops {
-        let bindings = match op {
-            RecordedCmdOp::Draw { state, .. }
-            | RecordedCmdOp::DrawIndexed { state, .. }
-            | RecordedCmdOp::DispatchMesh { state, .. } => Some(state.root_bindings()),
-            RecordedCmdOp::Dispatch(state) => Some(state.root_bindings()),
-            RecordedCmdOp::ExecuteIndirect(indirect) => match &indirect.target {
-                RecordedIndirectTarget::Graphics(state) => Some(state.root_bindings()),
-                RecordedIndirectTarget::Compute(state) => Some(state.root_bindings()),
-            },
-            RecordedCmdOp::CopyImage { src_image, .. } => {
-                explicit_handles.push(*src_image);
-                None
-            }
-            RecordedCmdOp::CopyResource { src_resource, .. }
-            | RecordedCmdOp::ResolveSubresource { src_resource, .. } => {
-                if tables
-                    .resources
-                    .get(src_resource)
-                    .is_some_and(|r| r.gpu_image.is_some())
-                {
-                    explicit_handles.push(*src_resource);
-                }
-                None
-            }
-            RecordedCmdOp::CopyImageToBuffer(copy) => {
-                explicit_handles.push(copy.image_resource);
-                None
-            }
-            RecordedCmdOp::CopyBufferRegion { .. }
-            | RecordedCmdOp::CopyBufferToImage(_)
-            | RecordedCmdOp::ClearColor { .. }
-            | RecordedCmdOp::FillBuffer { .. }
-            | RecordedCmdOp::ClearDepthStencil { .. }
-            | RecordedCmdOp::MemoryBarrier { .. }
-            | RecordedCmdOp::WriteValue { .. }
-            | RecordedCmdOp::CopyMemoryVa { .. }
-            | RecordedCmdOp::ResolveQueryData { .. } => None,
-        };
-        if let Some(bindings) = bindings {
-            collect_pipeline_source_images(
-                tables,
-                bindings,
-                live_guest_mem,
-                desc_cache,
-                &mut explicit_handles,
-            );
-        }
-    }
-    explicit_handles.sort_unstable();
-    explicit_handles.dedup();
-
-    let mut heap_handles = Vec::new();
-    for heap_h in collect_resource_heap_handles(tables, dev_handle, recorded_ops) {
-        if let Some(heap) = tables.descriptor_heaps.get(&heap_h) {
-            heap_handles.extend(heap.pending_uma_image_resources.iter().copied());
-        }
-    }
-    heap_handles.sort_unstable();
-    heap_handles.dedup();
-    (explicit_handles, heap_handles)
 }
 
 #[derive(Clone, Copy)]

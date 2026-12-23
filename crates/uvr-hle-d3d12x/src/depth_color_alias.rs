@@ -187,6 +187,33 @@ impl DepthColorAliasTracker {
         self.refresh_pairing(&key);
     }
 
+    #[must_use]
+    pub(crate) fn content_version(&self, image: ImageHandle) -> Option<u64> {
+        self.groups
+            .get(self.keys.get(&image)?)?
+            .members
+            .iter()
+            .find(|m| m.image == image)
+            .map(|m| m.content_version)
+    }
+
+    pub(crate) fn set_content_version(&mut self, image: ImageHandle, version: u64) {
+        if version == 0 {
+            return;
+        }
+        let Some(key) = self.keys.get(&image) else {
+            return;
+        };
+        let Some(group) = self.groups.get_mut(key) else {
+            return;
+        };
+        if let Some(member) = group.member_mut(image) {
+            let updated = member.content_version.max(version);
+            member.content_version = updated;
+            group.latest_version = group.latest_version.max(updated);
+        }
+    }
+
     pub(crate) fn inherit_contents(&mut self, from: ImageHandle, to: ImageHandle) {
         let Some(key) = self.keys.get(&to).filter(|key| {
             self.keys
@@ -205,17 +232,19 @@ impl DepthColorAliasTracker {
     }
 
     pub(crate) fn record_committed_write(&mut self, image: ImageHandle) {
+        let is_paired = self.is_in_paired_group(image);
         let Some(key) = self.keys.get(&image) else {
             return;
         };
         let Some(group) = self.groups.get_mut(key) else {
             return;
         };
-        if group.latest_version == 0
+        let next = group.latest_version.saturating_add(1);
+        if (!is_paired || group.latest_version == 0)
             && let Some(member) = group.member_mut(image)
         {
-            member.content_version = 1;
-            group.latest_version = 1;
+            member.content_version = next;
+            group.latest_version = next;
         }
     }
 

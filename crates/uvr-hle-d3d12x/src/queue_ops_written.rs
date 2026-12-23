@@ -59,6 +59,7 @@ pub(crate) struct WrittenResources {
     possible_buffer_pages: BufferPageSet,
     query_value_writes: Vec<(usize, PendingValueWrite)>,
     used_resource_heaps: HashSet<u64>,
+    used_resource_heap_storage_images: HashSet<u64>,
 }
 
 impl WrittenResources {
@@ -71,6 +72,9 @@ impl WrittenResources {
     pub(crate) fn push_definite_image(&mut self, img: ImageHandle) {
         self.push_image(img);
         if self.seen_definite_images.insert(img) {
+            self.definite_images.push(img);
+        } else if self.definite_images.last() != Some(&img) {
+            self.definite_images.retain(|&existing| existing != img);
             self.definite_images.push(img);
         }
     }
@@ -113,13 +117,27 @@ impl WrittenResources {
         dev_handle: u64,
         bindings: RootBindingView<'_>,
     ) {
-        if let Some(heap_h) = bindings.bound_resource_heap
-            && !self.used_resource_heaps.contains(&heap_h)
-            && tables.devices.get(&dev_handle).is_some_and(|dev| {
-                dev.uses_resource_heap_pipeline(bindings.pipeline_digest, bindings.variant)
-            })
-        {
+        let Some(heap_h) = bindings.bound_resource_heap else {
+            return;
+        };
+        let Some(dev) = tables.devices.get(&dev_handle) else {
+            return;
+        };
+        if dev.uses_resource_heap_pipeline(bindings.pipeline_digest, bindings.variant) {
             self.used_resource_heaps.extend([heap_h]);
+            if !self.used_resource_heap_storage_images.contains(&heap_h)
+                && dev
+                    .resolved_pipelines
+                    .get(&(bindings.pipeline_digest, bindings.variant.clone()))
+                    .and_then(|pipe| {
+                        dev.pipeline_uses_resource_heap_storage_images
+                            .get(pipe)
+                            .copied()
+                    })
+                    .unwrap_or(false)
+            {
+                self.used_resource_heap_storage_images.extend([heap_h]);
+            }
         }
     }
 
@@ -128,15 +146,22 @@ impl WrittenResources {
         tables: &ObjectTables,
         dev_handle: u64,
     ) {
-        for heap_h in std::mem::take(&mut self.used_resource_heaps) {
+        for heap_h in std::mem::take(&mut self.used_resource_heap_storage_images) {
             if let Some(heap) = tables.descriptor_heaps.get(&heap_h)
                 && heap.device_handle == dev_handle
             {
                 for &res_handle in heap.uav_image_slots.values() {
-                    if let Some(img) = tables.resources.get(&res_handle).and_then(|r| r.gpu_image) {
-                        self.push_image(img);
+                    let target = storage_image_resource(tables, res_handle);
+                    if let Some(img) = tables.resources.get(&target).and_then(|r| r.gpu_image) {
+                        self.push_definite_image(img);
                     }
                 }
+            }
+        }
+        for heap_h in std::mem::take(&mut self.used_resource_heaps) {
+            if let Some(heap) = tables.descriptor_heaps.get(&heap_h)
+                && heap.device_handle == dev_handle
+            {
                 for slot_idx in &heap.uav_buffer_slots {
                     match heap.decoded_guest_slots.get(slot_idx) {
                         Some(&CbvSrvUavDescriptor::Buffer {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,7 +21,7 @@ use crate::global_va_table::{
     sync_global_va_table,
 };
 use crate::pso_resolve::PendingAsyncPipelines;
-use crate::queue_alias_sync::insert_alias_exports;
+use crate::queue_alias_sync::{AliasSyncPlan, insert_alias_exports};
 use crate::queue_com::resolve_pending_fence_waits;
 use crate::queue_flush::{
     BufferSyncCommits, PersistentFlushJob, ResolvedSourceFlushes, snapshot_source_flushes,
@@ -60,6 +61,7 @@ pub(crate) struct PreparedExecution {
     pub buffer_sync_commits: BufferSyncCommits,
     pub gpu_written_images: Vec<ImageHandle>,
     pub alias_written_images: Vec<ImageHandle>,
+    pub alias_refreshed_images: Vec<ImageHandle>,
     pub gpu_written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
     pub query_value_writes: Vec<(usize, PendingValueWrite)>,
     pub global_va_table_reservation: Option<GlobalVaTableReservation>,
@@ -215,16 +217,23 @@ fn build_gpu_submission(
     tables: &mut ObjectTables,
     ctx: &ExecutionContext<'_>,
     preuploaded_images: &[ImageHandle],
+    uma_prefix_op_count: usize,
     mut gpu_ops: Vec<RecordedGpuOp>,
     waits: Vec<SubmissionTicket>,
-) -> (Option<GpuSubmission>, Vec<ImageHandle>, Vec<AliasGroupUndo>) {
+) -> (Option<GpuSubmission>, AliasSyncPlan) {
     let Some(gpu_dev) = tables.gpu_device_for(ctx.dev_handle) else {
         if let Some(queue) = tables.command_queues.get_mut(&ctx.queue_handle) {
             queue.pending_waits.clear();
         }
-        return (None, Vec::new(), Vec::new());
+        return (None, AliasSyncPlan::default());
     };
-    let alias_plan = insert_alias_exports(tables, ctx.dev_handle, preuploaded_images, &mut gpu_ops);
+    let alias_plan = insert_alias_exports(
+        tables,
+        ctx.dev_handle,
+        preuploaded_images,
+        uma_prefix_op_count,
+        &mut gpu_ops,
+    );
     let role = if alias_plan.has_exports && ctx.role == QueueRole::Transfer {
         QueueRole::Graphics
     } else {
@@ -244,7 +253,20 @@ fn build_gpu_submission(
         gpu_ops,
         waits,
     };
-    (Some(submission), alias_plan.written_images, alias_plan.undo)
+    (Some(submission), alias_plan)
+}
+
+fn merge_alias_written_images(
+    mut base: Vec<ImageHandle>,
+    extra: Vec<ImageHandle>,
+) -> Vec<ImageHandle> {
+    let mut seen: HashSet<ImageHandle> = base.iter().copied().collect();
+    for img in extra {
+        if seen.insert(img) {
+            base.push(img);
+        }
+    }
+    base
 }
 
 fn translate_prepared_execution(
@@ -270,6 +292,7 @@ fn translate_prepared_execution(
     if let Some(prep) = uma_prep.as_ref() {
         emit_uma_image_upload_prefix(active_staging, &prep.packed.image_uploads, &mut gpu_ops);
     }
+    let uma_prefix_op_count = gpu_ops.len();
     sync_descriptor_heaps_for_submit(tables, ctx, uma_view, obsolete_staging.as_ref())?;
     let global_va_sync = sync_global_va_table(
         tables,
@@ -313,14 +336,18 @@ fn translate_prepared_execution(
         .collect();
     digest_commits.extend(preupload.digest_commits);
     unreadable_image_commits.extend(preupload.unreadable_commits);
-    let (submission, plan_written_images, alias_undo) =
-        build_gpu_submission(tables, ctx, &preuploaded_images, gpu_ops, waits);
-    let mut alias_written_images = translated.definite_written_images;
-    for img in plan_written_images {
-        if !alias_written_images.contains(&img) {
-            alias_written_images.push(img);
-        }
-    }
+    let (submission, alias_plan) = build_gpu_submission(
+        tables,
+        ctx,
+        &preuploaded_images,
+        uma_prefix_op_count,
+        gpu_ops,
+        waits,
+    );
+    let alias_written_images = merge_alias_written_images(
+        translated.definite_written_images,
+        alias_plan.written_images,
+    );
     Ok(PreparedExecution {
         active_staging,
         obsolete_staging,
@@ -337,6 +364,7 @@ fn translate_prepared_execution(
         },
         gpu_written_images: translated.written_images,
         alias_written_images,
+        alias_refreshed_images: alias_plan.refreshed_images,
         gpu_written_buffer_pages: translated.written_buffer_pages,
         query_value_writes: translated.query_value_writes,
         global_va_table_reservation: global_va_sync.reservation,
@@ -344,7 +372,7 @@ fn translate_prepared_execution(
         buffer_stride_table_reservation: stride_sync.reservation,
         obsolete_buffer_stride_buffer: stride_sync.retired_buffer,
         deferred_draws: translated.deferred_draws,
-        alias_undo,
+        alias_undo: alias_plan.undo,
         submission,
     })
 }
@@ -418,44 +446,23 @@ pub(crate) fn translate_submit_execution_on_tables(
             handle: input.dev_handle,
         });
     };
+    let live_img = |img: &ImageHandle| dev.image_refcounts.contains_key(img);
+    let live_buf = |buf: &BufferHandle| dev.buffer_refcounts.contains_key(buf);
     if let Some(prep) = input.uma_prep.as_mut() {
-        prep.packed
-            .image_uploads
-            .retain(|upload| dev.image_refcounts.contains_key(&upload.image));
-        prep.packed
-            .image_digest_commits
-            .retain(|commit| dev.image_refcounts.contains_key(&commit.image));
-        prep.packed
-            .image_unreadable_commits
-            .retain(|commit| dev.image_refcounts.contains_key(&commit.image));
+        let p = &mut prep.packed;
+        p.image_uploads.retain(|u| live_img(&u.image));
+        p.image_digest_commits.retain(|c| live_img(&c.image));
+        p.image_unreadable_commits.retain(|c| live_img(&c.image));
     }
-    input
-        .preupload
-        .digest_commits
-        .retain(|commit| dev.image_refcounts.contains_key(&commit.image));
-    input
-        .preupload
-        .unreadable_commits
-        .retain(|commit| dev.image_refcounts.contains_key(&commit.image));
-    input
-        .resolved_flushes
-        .flushes
-        .retain(|(_, buf, ..)| dev.buffer_refcounts.contains_key(buf));
-    input
-        .resolved_flushes
-        .digest_commits
-        .retain(|commit| dev.buffer_refcounts.contains_key(&commit.buffer));
-    input
-        .resolved_flushes
-        .armed_commits
-        .retain(|commit| dev.buffer_refcounts.contains_key(&commit.buffer));
-    input
-        .resolved_flushes
-        .unreadable_commits
-        .retain(|commit| dev.buffer_refcounts.contains_key(&commit.buffer));
-    input
-        .pooled_raw_uma
-        .retain_live_buffers(|buf| dev.buffer_refcounts.contains_key(&buf));
+    let pre = &mut input.preupload;
+    pre.digest_commits.retain(|c| live_img(&c.image));
+    pre.unreadable_commits.retain(|c| live_img(&c.image));
+    let flushes = &mut input.resolved_flushes;
+    flushes.flushes.retain(|(_, buf, ..)| live_buf(buf));
+    flushes.digest_commits.retain(|c| live_buf(&c.buffer));
+    flushes.armed_commits.retain(|c| live_buf(&c.buffer));
+    flushes.unreadable_commits.retain(|c| live_buf(&c.buffer));
+    input.pooled_raw_uma.retain_live_buffers(|b| live_buf(&b));
     let ctx = ExecutionContext {
         queue_handle: input.queue_handle,
         dev_handle: input.dev_handle,

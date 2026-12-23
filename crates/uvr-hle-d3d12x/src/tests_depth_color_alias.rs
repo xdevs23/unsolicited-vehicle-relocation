@@ -184,3 +184,32 @@ fn interleaved_rollback_restores_only_failed_members_even_when_group_version_adv
     assert_eq!(tracker.plan_refresh(depth1), Some(color));
     assert_eq!(tracker.plan_refresh(depth2), Some(color));
 }
+
+#[test]
+fn record_committed_write_advances_subsequent_writers_in_unpaired_groups() {
+    let (d16s8, d16, color) = (image(1), image(2), image(3));
+    let mut tracker = tracker_with(&[(d16s8, 118), (d16, 55)]);
+    assert!(!tracker.has_paired_groups());
+
+    tracker.record_committed_write(d16s8);
+    tracker.record_committed_write(d16);
+    assert_eq!(tracker.content_version(d16s8), Some(1));
+    assert_eq!(tracker.content_version(d16), Some(2));
+
+    tracker.register(color, identity(VA, &tex2d_desc(64, 32, 56, 0)));
+    assert_eq!(tracker.plan_refresh(color), Some(d16));
+}
+
+#[test]
+fn set_content_version_restores_latest_after_old_image_removal() {
+    let (old, replacement, depth) = (image(1), image(2), image(3));
+    let mut tracker = tracker_with(&[(old, 56), (depth, 118)]);
+    tracker.plan_write(old);
+    let saved = tracker.content_version(old).unwrap_or(0);
+    assert_eq!(saved, 1);
+    tracker.remove(old);
+    tracker.register(replacement, identity(VA, &tex2d_desc(64, 32, 56, 0)));
+    tracker.set_content_version(replacement, saved);
+    assert_eq!(tracker.plan_refresh(replacement), None);
+    assert_eq!(tracker.plan_refresh(depth), Some(replacement));
+}
