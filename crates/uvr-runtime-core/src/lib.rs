@@ -5,7 +5,9 @@ pub mod api;
 pub mod audio;
 pub mod carrier;
 pub mod error;
+pub mod feature_toggle;
 pub mod fence;
+pub mod guest_clock;
 pub mod input;
 pub mod io_stream;
 pub mod memory;
@@ -27,9 +29,14 @@ pub use carrier::{
     GPU_VA_40BIT_LIMIT, UMA_VA_LIMIT, VaReserveMode,
 };
 pub use error::{AudioBackendFailure, RuntimeError};
+pub use feature_toggle::feature_enabled_for_disable_env;
 pub use fence::{
     FenceSignalError, FenceSignalSink, FenceSignalSinkConsumer, FenceSignalSinkConsumerSlot,
     FenceSignalSinkSlot,
+};
+pub use guest_clock::{
+    CompileStallGuard, GuestClock, GuestClockConsumer, GuestClockConsumerSlot,
+    GuestClockStallReason,
 };
 pub use input::{KeyboardInputSink, KeyboardInputSlot};
 pub use io_stream::{
@@ -60,10 +67,11 @@ mod tests {
     use crate::{
         AddressSpace, ApiModule, ApiStatus, AudioBackend, AudioBackendConsumer, BcPackFormat,
         CarrierHost, CarrierHostConsumer, ComCallOutcome, ComDispatcher, ComInvokeContext,
-        ComInvokeOutcome, DecompressionCodec, FenceSignalSink, FenceSignalSinkConsumer, IoStreamer,
-        KeyboardInputSink, PhysicalPageStore, PhysicalPageStoreConsumer, RuntimeError,
-        SurfaceLayoutCalculator, SurfaceLayoutCalculatorConsumer, SymbolKey, TelemetryConsumer,
-        TelemetrySink,
+        ComInvokeOutcome, DecompressionCodec, FenceSignalSink, FenceSignalSinkConsumer, GuestClock,
+        GuestClockConsumer, IoStreamer, KeyboardInputSink, PhysicalPageStore,
+        PhysicalPageStoreConsumer, RuntimeError, SurfaceLayoutCalculator,
+        SurfaceLayoutCalculatorConsumer, SymbolKey, TelemetryConsumer, TelemetrySink,
+        feature_enabled_for_disable_env,
     };
 
     #[test]
@@ -130,6 +138,8 @@ mod tests {
         assert_object_safe::<dyn CarrierHostConsumer>();
         assert_object_safe::<dyn FenceSignalSink>();
         assert_object_safe::<dyn FenceSignalSinkConsumer>();
+        assert_object_safe::<dyn GuestClock>();
+        assert_object_safe::<dyn GuestClockConsumer>();
         assert_object_safe::<dyn PhysicalPageStore>();
         assert_object_safe::<dyn PhysicalPageStoreConsumer>();
         assert_object_safe::<dyn TelemetrySink>();
@@ -139,6 +149,16 @@ mod tests {
         let by_name = SymbolKey::Name(String::from("ExportedFn"));
         let by_ord = SymbolKey::Ordinal(7);
         assert_ne!(by_name, by_ord);
+    }
+
+    #[test]
+    fn disable_env_flag_turns_features_off_only_for_truthy_values() {
+        for keeps_enabled in [None, Some(""), Some("0"), Some("false"), Some("FALSE")] {
+            assert!(feature_enabled_for_disable_env(keeps_enabled));
+        }
+        for disables in ["1", "true", "TRUE", " True ", "yes", "YES", " on ", "ON"] {
+            assert!(!feature_enabled_for_disable_env(Some(disables)));
+        }
     }
 
     #[test]

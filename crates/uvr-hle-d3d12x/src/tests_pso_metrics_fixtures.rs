@@ -9,11 +9,11 @@ use std::thread::ThreadId;
 use uvr_actor::ConsistentCell;
 
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, FrameOptimizationReport, FramePaceSample, GfxError,
-    GraphicsResolveOutcome, InlineSamplerBinding, PipelineCacheStats, PipelineErrorKind,
-    PipelineHandle, PipelineKind, PipelineResolver, PipelineStageMask, PipelineStateDescriptor,
-    PipelineTier, PixelFormat, PrimitiveTopology, ResolvedPipeline, ShaderStage,
-    StageBytecodeOwned, StageBytecodeRef,
+    CompileActivityObserver, ContentDigest, DrawVariantKey, FrameOptimizationReport,
+    FramePaceSample, GfxError, GraphicsResolveOutcome, InlineSamplerBinding, PipelineCacheStats,
+    PipelineErrorKind, PipelineHandle, PipelineKind, PipelineResolver, PipelineStageMask,
+    PipelineStateDescriptor, PipelineTier, PixelFormat, PrimitiveTopology, ResolvedPipeline,
+    ShaderStage, StageBytecodeOwned, StageBytecodeRef,
 };
 use uvr_runtime_core::{
     DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent, ShaderCompileActivity, TelemetrySink,
@@ -22,14 +22,14 @@ use uvr_runtime_core::{
 use crate::pso_abi_types::ParsedPipelineDesc;
 use crate::pso_resolve::SubmittedPipelineJob;
 
-pub(super) struct RecordingTelemetrySink {
+pub(crate) struct RecordingTelemetrySink {
     enabled: AtomicBool,
     dx_metrics: ConsistentCell<Vec<(DxMetricKind, u64)>>,
     activities: ConsistentCell<Vec<(u64, Option<ShaderCompileActivity>)>>,
 }
 
 impl RecordingTelemetrySink {
-    pub(super) fn new(enabled: bool) -> Self {
+    pub(crate) fn new(enabled: bool) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
             dx_metrics: ConsistentCell::new(Vec::new()),
@@ -37,15 +37,15 @@ impl RecordingTelemetrySink {
         }
     }
 
-    pub(super) fn dx_metrics(&self) -> Vec<(DxMetricKind, u64)> {
+    pub(crate) fn dx_metrics(&self) -> Vec<(DxMetricKind, u64)> {
         (*self.dx_metrics.read()).clone()
     }
 
-    pub(super) fn activities(&self) -> Vec<(u64, Option<ShaderCompileActivity>)> {
+    pub(crate) fn activities(&self) -> Vec<(u64, Option<ShaderCompileActivity>)> {
         (*self.activities.read()).clone()
     }
 
-    pub(super) fn count_metric(&self, target: DxMetricKind) -> u64 {
+    pub(crate) fn count_metric(&self, target: DxMetricKind) -> u64 {
         self.dx_metrics()
             .into_iter()
             .filter(|(kind, _)| *kind == target)
@@ -94,6 +94,7 @@ enum StubGraphicsBehavior {
     Ready,
     Fail,
     AsyncPending,
+    AsyncSyncFallback,
 }
 
 pub(crate) struct StubResolver {
@@ -112,7 +113,7 @@ pub(crate) struct StubResolver {
 }
 
 impl StubResolver {
-    pub(super) fn new(fail_graphics: bool) -> Self {
+    pub(crate) fn new(fail_graphics: bool) -> Self {
         Self {
             graphics_behavior: if fail_graphics {
                 StubGraphicsBehavior::Fail
@@ -133,10 +134,17 @@ impl StubResolver {
         }
     }
 
-    pub(super) fn with_async_graphics_and_compute_barrier(count: usize) -> Self {
+    pub(crate) fn with_async_graphics_and_compute_barrier(count: usize) -> Self {
         Self {
             graphics_behavior: StubGraphicsBehavior::AsyncPending,
             barrier: Some(crate::tests::direct::ActorBarrier::new(count)),
+            ..Self::new(false)
+        }
+    }
+
+    pub(crate) fn with_async_graphics_sync_fallback() -> Self {
+        Self {
+            graphics_behavior: StubGraphicsBehavior::AsyncSyncFallback,
             ..Self::new(false)
         }
     }
@@ -148,7 +156,7 @@ impl StubResolver {
         }
     }
 
-    pub(super) fn with_cache_hit(cache_hit: bool) -> Self {
+    pub(crate) fn with_cache_hit(cache_hit: bool) -> Self {
         Self {
             cache_hit,
             ..Self::new(false)
@@ -242,8 +250,29 @@ impl PipelineResolver for StubResolver {
             .map(GraphicsResolveOutcome::Ready)
     }
 
+    fn resolve_graphics_non_blocking_observed(
+        &self,
+        desc: &Arc<PipelineStateDescriptor>,
+        variant: &DrawVariantKey,
+        stages: &[StageBytecodeOwned],
+        observer: &mut dyn CompileActivityObserver,
+    ) -> Result<GraphicsResolveOutcome, GfxError> {
+        if self.cache_hit || self.graphics_behavior == StubGraphicsBehavior::AsyncPending {
+            return self.resolve_graphics_non_blocking(desc, variant, stages);
+        }
+        observer.compile_wait_started();
+        observer.compile_started();
+        let result = self.resolve_graphics_non_blocking(desc, variant, stages);
+        observer.compile_finished();
+        observer.compile_wait_finished();
+        result
+    }
+
     fn supports_async_graphics(&self) -> bool {
-        self.graphics_behavior == StubGraphicsBehavior::AsyncPending
+        matches!(
+            self.graphics_behavior,
+            StubGraphicsBehavior::AsyncPending | StubGraphicsBehavior::AsyncSyncFallback
+        )
     }
 
     fn resolve_compute(
@@ -269,6 +298,23 @@ impl PipelineResolver for StubResolver {
             cache_hit: self.cache_hit,
             driver_cache_hit: self.driver_cache_hit,
         })
+    }
+
+    fn resolve_compute_observed(
+        &self,
+        desc: &PipelineStateDescriptor,
+        stage: StageBytecodeRef<'_>,
+        observer: &mut dyn CompileActivityObserver,
+    ) -> Result<ResolvedPipeline, GfxError> {
+        if self.cache_hit {
+            return self.resolve_compute(desc, stage);
+        }
+        observer.compile_wait_started();
+        observer.compile_started();
+        let result = self.resolve_compute(desc, stage);
+        observer.compile_finished();
+        observer.compile_wait_finished();
+        result
     }
 
     fn on_frame_boundary(

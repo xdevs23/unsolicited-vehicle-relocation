@@ -344,6 +344,8 @@ pub enum GraphicsResolveOutcome {
 }
 
 pub trait CompileActivityObserver {
+    fn compile_wait_started(&mut self) {}
+    fn compile_wait_finished(&mut self) {}
     fn compile_started(&mut self);
     fn compile_finished(&mut self);
 }

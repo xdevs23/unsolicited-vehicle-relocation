@@ -26,6 +26,7 @@ use uvr_runtime_core::{
 };
 use uvr_shader_core::{PipelineCompilerSlot, ShaderStageTools};
 
+use crate::guest_clock::{CARRIER_GUEST_CLOCK, wire_guest_clock};
 use crate::keyboard_bridge::RuntimeKeyboardBridge;
 use crate::monitor::LiveMonitor;
 use crate::profile_actor::ProfileActorHandle;
@@ -110,6 +111,7 @@ impl Actor for RuntimeLifecycleActor {
             }
             RuntimeLifecycleCmd::Reset { reply } => {
                 clear_com_vtables();
+                CARRIER_GUEST_CLOCK.clear();
                 self.publish_state(None);
                 let previous = self.current.take();
                 reply.send(previous);
@@ -337,6 +339,7 @@ impl RuntimeState {
             consumer.attach_hud_overlay_provider(Arc::clone(&hud_provider));
         }
         wire_keyboard_input(&mut hle_store, &gfx_store)?;
+        wire_guest_clock(&mut hle_store, monitor.client.guest_clock_counters())?;
         let telemetry_sink: Arc<dyn TelemetrySink> = Arc::clone(&monitor) as Arc<dyn TelemetrySink>;
         let monitor_consumers = hle_store.take_all::<TelemetryConsumerSlot>()?;
         for consumer in monitor_consumers {
@@ -445,6 +448,7 @@ pub fn reinit_runtime() -> Result<Arc<RuntimeState>, BridgeStatus> {
 pub fn reset_runtime() -> BridgeStatus {
     let Some(manager) = RUNTIME_MANAGER.get() else {
         clear_com_vtables();
+        CARRIER_GUEST_CLOCK.clear();
         return BridgeStatus::Success;
     };
     match manager

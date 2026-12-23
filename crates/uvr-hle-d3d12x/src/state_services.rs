@@ -11,8 +11,9 @@ use uvr_gfx_core::{
     PresentSurfaceProvider, ShaderTelemetryConsumer,
 };
 use uvr_runtime_core::{
-    CarrierHost, DxMetricKind, DxTraceEvent, MissingApiEvent, PhysicalPageStore,
-    ShaderCompileActivity, SurfaceLayoutCalculator, TelemetrySink,
+    CarrierHost, CompileStallGuard, DxMetricKind, DxTraceEvent, GuestClock, GuestClockStallReason,
+    MissingApiEvent, PhysicalPageStore, ShaderCompileActivity, SurfaceLayoutCalculator,
+    TelemetrySink,
 };
 
 use crate::queue_clock::QueueClock;
@@ -125,6 +126,7 @@ pub(crate) struct D3D12XServices {
     logged_trap_slots: SeenSet<(&'static str, u16)>,
     device_lost_logged: SeenSet<u64>,
     carrier_host: ConsistentCell<Option<Arc<dyn CarrierHost>>>,
+    guest_clock: ConsistentCell<Option<Arc<dyn GuestClock>>>,
     surface_layout_calculator: ConsistentCell<Option<Arc<dyn SurfaceLayoutCalculator>>>,
     page_store: ConsistentCell<Option<Arc<dyn PhysicalPageStore>>>,
     runtime_telemetry: ConsistentCell<Option<Arc<dyn TelemetrySink>>>,
@@ -147,6 +149,7 @@ impl D3D12XServices {
             logged_trap_slots: SeenSet::new(),
             device_lost_logged: SeenSet::new(),
             carrier_host: ConsistentCell::new(None),
+            guest_clock: ConsistentCell::new(None),
             surface_layout_calculator: ConsistentCell::new(None),
             page_store: ConsistentCell::new(None),
             runtime_telemetry: ConsistentCell::new(None),
@@ -238,6 +241,18 @@ impl D3D12XServices {
     #[must_use]
     pub(crate) fn current_carrier_host(&self) -> Option<Arc<dyn CarrierHost>> {
         self.carrier_host.read().as_ref().map(Arc::clone)
+    }
+
+    pub(crate) fn attach_guest_clock(&self, clock: Arc<dyn GuestClock>) {
+        self.guest_clock.modify(|_| (Some(clock), ()));
+    }
+
+    pub(crate) fn enter_pipeline_compile_stall(&self) -> Option<CompileStallGuard> {
+        let clock = self.guest_clock.read().as_ref().map(Arc::clone)?;
+        Some(CompileStallGuard::enter(
+            clock,
+            GuestClockStallReason::PipelineCompile,
+        ))
     }
 
     pub(crate) fn attach_surface_layout_calculator(&self, calc: Arc<dyn SurfaceLayoutCalculator>) {

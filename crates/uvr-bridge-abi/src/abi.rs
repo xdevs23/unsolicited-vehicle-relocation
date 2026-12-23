@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-pub const BRIDGE_ABI_VERSION: u32 = 2;
-pub const BRIDGE_OP_COUNT: usize = 9;
+pub const BRIDGE_ABI_VERSION: u32 = 3;
+pub const BRIDGE_OP_COUNT: usize = 10;
 pub const MAX_INVOKE_ARGS: usize = 12;
 pub const MAX_CALLBACK_ARGS: usize = 6;
 
@@ -43,6 +43,7 @@ pub enum BridgeOp {
     RegisterComVtables = 6,
     WaitEventSignal = 7,
     WaitAudioEventSignal = 8,
+    RegisterGuestClock = 9,
 }
 
 impl BridgeOp {
@@ -58,6 +59,7 @@ impl BridgeOp {
             6 => Some(Self::RegisterComVtables),
             7 => Some(Self::WaitEventSignal),
             8 => Some(Self::WaitAudioEventSignal),
+            9 => Some(Self::RegisterGuestClock),
             _ => None,
         }
     }

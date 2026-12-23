@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use uvr_actor::{DrainQueue, DrainReceiver, WeakReactorHandle};
 
+use crate::guest_clock::GuestClockCounters;
 use crate::monitor_actor::MonitorCmd;
 use crate::monitor_audio::AudioGauges;
 use crate::monitor_metrics::{
@@ -40,6 +41,7 @@ pub(crate) struct MonitorClientHandle {
     dx: Arc<DxCounters>,
     io: Arc<IoCounters>,
     audio: Arc<AudioGauges>,
+    guest_clock: Arc<GuestClockCounters>,
     next_subscriber_id: Arc<AtomicU64>,
     actor: Option<WeakReactorHandle<MonitorCmd>>,
 }
@@ -57,6 +59,7 @@ impl MonitorClientHandle {
             dx,
             io,
             audio: Arc::new(AudioGauges::default()),
+            guest_clock: Arc::new(GuestClockCounters::default()),
             next_subscriber_id: Arc::new(AtomicU64::new(1)),
             actor,
         }
@@ -86,12 +89,18 @@ impl MonitorClientHandle {
     }
 
     #[must_use]
+    pub(crate) fn guest_clock_counters(&self) -> Arc<GuestClockCounters> {
+        Arc::clone(&self.guest_clock)
+    }
+
+    #[must_use]
     pub(crate) fn totals_at(&self, now: Instant) -> CounterTotals {
         CounterTotals {
             t_ms: self.elapsed_ms_at(now),
             dx: self.dx.snapshot(),
             io: self.io.snapshot(),
             audio: self.audio.snapshot(),
+            guest_clock: self.guest_clock.snapshot(),
             dx_trace_dropped: self.dx.trace_dropped(),
         }
     }

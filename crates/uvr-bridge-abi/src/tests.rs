@@ -31,8 +31,9 @@ fn bridge_ops_round_trip_and_reject_unknown_codes() {
         BridgeOp::RegisterComVtables,
         BridgeOp::WaitEventSignal,
         BridgeOp::WaitAudioEventSignal,
+        BridgeOp::RegisterGuestClock,
     ];
-    assert_eq!(BRIDGE_ABI_VERSION, 2);
+    assert_eq!(BRIDGE_ABI_VERSION, 3);
     assert_eq!(ops.len(), BRIDGE_OP_COUNT);
     for (expected_idx, op) in ops.into_iter().enumerate() {
         let expected = match u32::try_from(expected_idx) {

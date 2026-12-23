@@ -10,6 +10,7 @@ use uvr_bridge_abi::{
 };
 
 use crate::com_gen::{append_com_runtime, append_com_types_and_asserts};
+use crate::guest_clock_gen::{append_guest_clock_runtime, append_guest_clock_types};
 use crate::shim_gen::ShimGenError;
 
 pub(crate) fn render_carrier_h() -> Result<String, ShimGenError> {
@@ -201,6 +202,7 @@ fn append_carrier_types(out: &mut String) -> Result<(), ShimGenError> {
     let op_register_vtbls = BridgeOp::RegisterComVtables.as_u32();
     let op_wait_event_signal = BridgeOp::WaitEventSignal.as_u32();
     let op_wait_audio_event_signal = BridgeOp::WaitAudioEventSignal.as_u32();
+    let op_register_guest_clock = BridgeOp::RegisterGuestClock.as_u32();
 
     write!(
         out,
@@ -214,7 +216,8 @@ enum uvr_bridge_op {{
     UVR_OP_COM_RELEASE = {op_com_release}u,
     UVR_OP_REGISTER_COM_VTABLES = {op_register_vtbls}u,
     UVR_OP_WAIT_EVENT_SIGNAL = {op_wait_event_signal}u,
-    UVR_OP_WAIT_AUDIO_EVENT_SIGNAL = {op_wait_audio_event_signal}u
+    UVR_OP_WAIT_AUDIO_EVENT_SIGNAL = {op_wait_audio_event_signal}u,
+    UVR_OP_REGISTER_GUEST_CLOCK = {op_register_guest_clock}u
 }};
 
 enum uvr_event_signal_action {{
@@ -270,17 +273,24 @@ struct uvr_event_signal_args {{
     .map_err(|source| ShimGenError::Format { source })?;
 
     append_carrier_layout_asserts(out)?;
+    append_guest_clock_types(out)?;
     append_com_types_and_asserts(out)
+}
+
+fn append_carrier_globals(out: &mut String) {
+    out.push_str(
+        "
+static unixlib_handle_t g_handle = 0;
+static unix_call_dispatcher_t g_dispatch = NULL;
+static volatile int32_t g_com_vtbls_registered = 0;
+",
+    );
 }
 
 fn append_carrier_dllmain(out: &mut String) -> Result<(), ShimGenError> {
     write!(
         out,
         "
-static unixlib_handle_t g_handle = 0;
-static unix_call_dispatcher_t g_dispatch = NULL;
-static volatile int32_t g_com_vtbls_registered = 0;
-
 BOOL __stdcall DllMain(HINSTANCE hinst, DWORD reason, void *reserved) {{
     if (reason == 1u) {{
         HMODULE ntdll = GetModuleHandleA(\"ntdll.dll\");
@@ -300,6 +310,9 @@ BOOL __stdcall DllMain(HINSTANCE hinst, DWORD reason, void *reserved) {{
             g_dispatch = NULL;
             g_handle = 0;
             return 0;
+        }}
+        if (uvr_query_guest_clock_enabled() && uvr_install_guest_clock(hinst, ntdll)) {{
+            (void)uvr_commit_guest_clock();
         }}
         return 1;
     }}
@@ -414,6 +427,8 @@ uint64_t __stdcall uvr_carrier_invoke(
 pub(crate) fn render_carrier_c() -> Result<String, ShimGenError> {
     let mut out = String::new();
     append_carrier_types(&mut out)?;
+    append_carrier_globals(&mut out);
+    append_guest_clock_runtime(&mut out)?;
     append_carrier_dllmain(&mut out)?;
     append_com_runtime(&mut out)?;
     append_carrier_exports(&mut out)?;

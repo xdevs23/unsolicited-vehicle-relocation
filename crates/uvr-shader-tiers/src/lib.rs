@@ -66,6 +66,8 @@ mod tests_cache_actor;
 #[cfg(test)]
 mod tests_compile_lanes;
 #[cfg(test)]
+mod tests_compile_observer;
+#[cfg(test)]
 mod tests_disk_cache;
 #[cfg(test)]
 mod tests_driver_cache_hit;

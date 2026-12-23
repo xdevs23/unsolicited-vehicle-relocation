@@ -5,7 +5,10 @@ mod carrier_gen;
 mod com_asserts;
 mod com_async_worker;
 mod com_gen;
+mod guest_clock_gen;
 pub mod shim_gen;
+#[cfg(test)]
+mod tests_guest_clock_c;
 
 pub use shim_gen::{GeneratedShims, ShimGenError, generate_shim_sources};
 
@@ -223,7 +226,7 @@ mod tests {
             Ok(text) => text,
             Err(err) => panic!("failed to read uvr_carrier.h: {err}"),
         };
-        assert_eq!(BRIDGE_ABI_VERSION, 2);
+        assert_eq!(BRIDGE_ABI_VERSION, 3);
         assert!(carrier_h.contains(&format!(
             "#define UVR_BRIDGE_ABI_VERSION {BRIDGE_ABI_VERSION}u"
         )));

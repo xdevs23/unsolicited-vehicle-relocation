@@ -8,8 +8,9 @@ use uvr_gfx_core::{
     ShaderTelemetryConsumer, ShaderTelemetrySource,
 };
 use uvr_runtime_core::{
-    CarrierHost, CarrierHostConsumer, PhysicalPageStore, PhysicalPageStoreConsumer,
-    SurfaceLayoutCalculator, SurfaceLayoutCalculatorConsumer, TelemetryConsumer, TelemetrySink,
+    CarrierHost, CarrierHostConsumer, GuestClock, GuestClockConsumer, PhysicalPageStore,
+    PhysicalPageStoreConsumer, SurfaceLayoutCalculator, SurfaceLayoutCalculatorConsumer,
+    TelemetryConsumer, TelemetrySink,
 };
 
 use crate::D3D12XModule;
@@ -41,6 +42,12 @@ impl ShaderTelemetrySource for D3D12XModule {
 impl CarrierHostConsumer for D3D12XModule {
     fn attach_carrier_host(&self, host: Arc<dyn CarrierHost>) {
         self.inner.attach_carrier_host(host);
+    }
+}
+
+impl GuestClockConsumer for D3D12XModule {
+    fn attach_guest_clock(&self, clock: Arc<dyn GuestClock>) {
+        self.inner.services.attach_guest_clock(clock);
     }
 }
 

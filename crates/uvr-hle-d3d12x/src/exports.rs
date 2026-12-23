@@ -7,7 +7,10 @@ use std::sync::Arc;
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{DeviceOpenRequest, GraphicsDevice, PipelineResolver, PipelineResolverConfig};
 use uvr_guest_mem::{GuestBuffer, read_slice, read_u32, read_unaligned, write_u64};
-use uvr_runtime_core::{ApiStatus, CallOutcome, CreatedComObject, MissingApiEvent, MissingApiKind};
+use uvr_runtime_core::{
+    ApiStatus, CallOutcome, CreatedComObject, MissingApiEvent, MissingApiKind,
+    feature_enabled_for_disable_env,
+};
 
 use crate::error::{
     D3D12XError, HRESULT_E_INVALIDARG, HRESULT_E_NOINTERFACE, HRESULT_E_POINTER, HRESULT_S_OK,
@@ -70,16 +73,6 @@ pub fn export_configure_virtual_memory_x(inner: &D3D12XInner, args: &[u64]) -> C
         Ok(()) => export_ok(HRESULT_S_OK),
         Err(err) => export_err(&err),
     }
-}
-
-pub(crate) fn feature_enabled_for_disable_env(value: Option<&str>) -> bool {
-    !value.is_some_and(|raw| {
-        let trimmed = raw.trim();
-        trimmed == "1"
-            || trimmed.eq_ignore_ascii_case("true")
-            || trimmed.eq_ignore_ascii_case("yes")
-            || trimmed.eq_ignore_ascii_case("on")
-    })
 }
 
 fn pipeline_resolver_config_from_env() -> PipelineResolverConfig {

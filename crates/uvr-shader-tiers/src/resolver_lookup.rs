@@ -14,23 +14,39 @@ use crate::resolver::Tier1PipelineResolver;
 use crate::resolver_ops::{FinalizeTarget, FinalizedPipeline, finalize_built_pipeline};
 use crate::worker::CompileKey;
 
-struct ActiveCompileObserverGuard<'a> {
+struct BlockingCompileGuard<'a> {
     observer: Option<&'a mut dyn CompileActivityObserver>,
+    compile_active: bool,
 }
 
-impl<'a> ActiveCompileObserverGuard<'a> {
-    fn enter(mut observer: Option<&'a mut dyn CompileActivityObserver>) -> Self {
+impl<'a> BlockingCompileGuard<'a> {
+    fn enter_wait(mut observer: Option<&'a mut dyn CompileActivityObserver>) -> Self {
         if let Some(obs) = observer.as_deref_mut() {
-            obs.compile_started();
+            obs.compile_wait_started();
         }
-        Self { observer }
+        Self {
+            observer,
+            compile_active: false,
+        }
+    }
+
+    fn enter_compile(&mut self) {
+        if !self.compile_active {
+            self.compile_active = true;
+            if let Some(obs) = self.observer.as_deref_mut() {
+                obs.compile_started();
+            }
+        }
     }
 }
 
-impl Drop for ActiveCompileObserverGuard<'_> {
+impl Drop for BlockingCompileGuard<'_> {
     fn drop(&mut self) {
         if let Some(obs) = self.observer.as_deref_mut() {
-            obs.compile_finished();
+            if self.compile_active {
+                obs.compile_finished();
+            }
+            obs.compile_wait_finished();
         }
     }
 }
@@ -185,6 +201,7 @@ impl Tier1PipelineResolver {
         if let Some(result) = self.lookup_actor_or_observe(kind, pipe_key, &build_observed)? {
             return result;
         }
+        let mut blocking_guard = BlockingCompileGuard::enter_wait(activity);
         let lease = loop {
             let admission = self.worker.acquire_compile_lease(
                 CompileKey::Pipeline(kind, pipe_key),
@@ -211,7 +228,7 @@ impl Tier1PipelineResolver {
                 }
             }
         };
-        let activity_guard = ActiveCompileObserverGuard::enter(activity);
+        blocking_guard.enter_compile();
         let build_result = build();
         let observed = build_result.is_ok().then(&build_observed).flatten();
         let finalized = finalize_built_pipeline(
@@ -232,7 +249,7 @@ impl Tier1PipelineResolver {
                 }
             },
         )?;
-        drop(activity_guard);
+        drop(blocking_guard);
         drop(lease);
         match finalized {
             FinalizedPipeline::Inserted(resolved) | FinalizedPipeline::Existing(resolved) => {

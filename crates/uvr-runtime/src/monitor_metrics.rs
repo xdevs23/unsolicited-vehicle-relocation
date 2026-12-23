@@ -7,6 +7,7 @@ use std::time::Instant;
 use serde::Serialize;
 use uvr_runtime_core::{DxMetricKind, IoMetricKind, MissingApiKind, ShaderCompileActivity};
 
+use crate::guest_clock::GuestClockTotals;
 use crate::monitor_audio::AudioTotals;
 
 #[derive(Debug, Clone, Copy)]
@@ -294,6 +295,8 @@ pub(crate) struct MetricsSnapshot {
     pub(crate) dx: DxTotals,
     pub(crate) io: IoTotals,
     pub(crate) audio: AudioTotals,
+    #[serde(flatten)]
+    pub(crate) guest_clock: GuestClockTotals,
     pub(crate) shader_compiling: u64,
     pub(crate) fps: u64,
     pub(crate) submits_per_s: u64,
@@ -319,6 +322,7 @@ pub(crate) struct CounterTotals {
     pub(crate) dx: DxTotals,
     pub(crate) io: IoTotals,
     pub(crate) audio: AudioTotals,
+    pub(crate) guest_clock: GuestClockTotals,
     pub(crate) dx_trace_dropped: u64,
 }
 
@@ -355,6 +359,7 @@ pub(crate) fn assemble_metrics_snapshot(
         dx: totals.dx,
         io: totals.io,
         audio: totals.audio,
+        guest_clock: totals.guest_clock,
         shader_compiling: totals.dx.shader_compiling,
         fps: rates.fps,
         submits_per_s: rates.submits_per_s,

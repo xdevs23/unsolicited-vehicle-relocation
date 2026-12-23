@@ -31,6 +31,7 @@ let
           pkgs.b3sum
           pkgs.gnugrep
           pkgs.jq
+          pkgs.python3
         ];
       }
       ''
@@ -60,6 +61,22 @@ let
           -lkernel32 \
           -o "$TMPDIR/run/probe.exe"
 
+        mkdir -p "$TMPDIR/clock/plugins" "$TMPDIR/clock-outside"
+        x86_64-w64-mingw32-gcc \
+          -shared -O2 -nostdlib -fno-builtin -Wall -Wextra -Werror \
+          -Wl,-e,DllMain \
+          "${./wine-clock-plugin.c}" -lkernel32 \
+          -o "$TMPDIR/clock/clock-plugin.dll"
+        cp "$TMPDIR/clock/clock-plugin.dll" "$TMPDIR/clock/plugins/clock-plugin.dll"
+        cp "$TMPDIR/clock/clock-plugin.dll" "$TMPDIR/clock-outside/clock-plugin.dll"
+        x86_64-w64-mingw32-gcc \
+          -O2 -nostdlib -fno-builtin -Wall -Wextra -Werror \
+          -I"${uvrWineCarrier}/include" \
+          -Wl,-e,mainCRTStartup -Wl,--subsystem,console \
+          "${./wine-clock-probe.c}" \
+          "${uvrWineCarrier}/lib/libuvr_carrier.a" -lkernel32 \
+          -o "$TMPDIR/clock/clock-probe.exe"
+
         printf 'HDR_PAD!UVR_IO_URING_COM_BRIDGE_OK_2026!TAIL_END' > "$TMPDIR/run/io_payload.bin"
         ln -s "${uvrWineCarrier}"/shims/*.dll "$TMPDIR/run/"
 
@@ -73,6 +90,46 @@ let
         export UVR_DATA_DIR="$TMPDIR/data"
         unset DISPLAY WAYLAND_DISPLAY
 
+        python3 - "$TMPDIR/clock" <<'PY'
+        import os
+        import subprocess
+        import sys
+        import time
+
+        clock_dir = sys.argv[1]
+        for disable in (None, "1"):
+            env = os.environ.copy()
+            if disable is None:
+                env.pop("UVR_DISABLE_STALL_CLOCK", None)
+            else:
+                env["UVR_DISABLE_STALL_CLOCK"] = disable
+            proc = subprocess.Popen(
+                ["wine", os.path.join(clock_dir, "clock-probe.exe")],
+                cwd=clock_dir,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            raw_qpc = None
+            bt_at_sample = None
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if line.startswith("RAW_QPC="):
+                    bt_at_sample = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 100
+                    raw_qpc = int(line.split("=", 1)[1].strip())
+                    break
+            _, stderr = proc.communicate()
+            if proc.returncode != 0:
+                raise AssertionError(f"clock-probe.exe exited {proc.returncode}: {stderr}")
+            if raw_qpc is None or bt_at_sample is None:
+                raise AssertionError(f"missing RAW_QPC in output: {stderr!r}")
+            delta_ticks = abs(bt_at_sample - raw_qpc)
+            if delta_ticks >= 1_000_000:
+                raise AssertionError(
+                    f"Wine raw QPC {raw_qpc} drifted {delta_ticks / 10_000.0:.2f}ms from CLOCK_BOOTTIME {bt_at_sample}"
+                )
+        PY
         (cd "$TMPDIR/run" && wine "$TMPDIR/run/probe.exe")
 
         test -d "$UVR_DATA_DIR/saves"

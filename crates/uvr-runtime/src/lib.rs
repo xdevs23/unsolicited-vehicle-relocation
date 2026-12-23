@@ -2,12 +2,14 @@
 
 pub mod bridge;
 mod bridge_event;
+mod bridge_guest_clock;
 #[forbid(unsafe_code)]
 mod bridge_packet;
 #[forbid(unsafe_code)]
 mod dispatch;
 #[forbid(unsafe_code)]
 mod event_worker;
+mod guest_clock;
 mod keyboard_bridge;
 mod monitor;
 mod monitor_actor;
@@ -37,6 +39,8 @@ mod tests_com_callback;
 mod tests_event_lanes;
 #[cfg(test)]
 mod tests_gate;
+#[cfg(test)]
+mod tests_guest_clock;
 #[cfg(test)]
 mod tests_monitor;
 #[cfg(test)]

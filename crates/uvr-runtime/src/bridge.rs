@@ -22,6 +22,7 @@ use crate::bridge_packet::{
 };
 
 use crate::bridge_event::{wine_op_wait_audio_event_signal, wine_op_wait_event_signal};
+use crate::bridge_guest_clock::wine_op_register_guest_clock;
 use crate::dispatch::{
     ComDispatchOutcome, ComReleaseOutcome, handle_com_invoke, handle_com_release, handle_init,
     handle_invoke, handle_query_health, handle_register_com_vtables, handle_shutdown,
@@ -40,7 +41,8 @@ const _: () = {
     assert!(BridgeOp::RegisterComVtables.as_u32() as usize == 6);
     assert!(BridgeOp::WaitEventSignal.as_u32() as usize == 7);
     assert!(BridgeOp::WaitAudioEventSignal.as_u32() as usize == 8);
-    assert!(BRIDGE_OP_COUNT == 9);
+    assert!(BridgeOp::RegisterGuestClock.as_u32() as usize == 9);
+    assert!(BRIDGE_OP_COUNT == 10);
     assert!(MAX_CALLBACK_ARGS == MAX_GUEST_CALLBACK_ARGS);
 };
 
@@ -436,6 +438,7 @@ pub static __wine_unix_call_funcs: [WineUnixCallEntry; BRIDGE_OP_COUNT] = [
     wine_op_register_com_vtables,
     wine_op_wait_event_signal,
     wine_op_wait_audio_event_signal,
+    wine_op_register_guest_clock,
 ];
 
 /// # Safety

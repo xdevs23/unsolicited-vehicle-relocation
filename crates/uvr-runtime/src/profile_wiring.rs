@@ -7,21 +7,11 @@ use std::sync::Arc;
 use uvr_gfx_core::{ShaderTelemetryConsumerSlot, ShaderTelemetrySource};
 use uvr_profile_core::{ProfileActuatorSlot, ProfileObserver, ProfileObserverConsumerSlot};
 use uvr_registry_core::{LayerStore, RegistryError};
+use uvr_runtime_core::feature_enabled_for_disable_env;
 
 use crate::monitor::LiveMonitor;
 use crate::profile_actor::{ProfileActorHandle, ProfileActorInit};
 use crate::profile_store::resolve_persistence_config;
-
-#[must_use]
-pub(crate) fn feature_enabled_for_disable_env(value: Option<&str>) -> bool {
-    !value.is_some_and(|raw| {
-        let trimmed = raw.trim();
-        trimmed == "1"
-            || trimmed.eq_ignore_ascii_case("true")
-            || trimmed.eq_ignore_ascii_case("yes")
-            || trimmed.eq_ignore_ascii_case("on")
-    })
-}
 
 #[must_use]
 pub(crate) fn profile_enabled_from_env() -> bool {

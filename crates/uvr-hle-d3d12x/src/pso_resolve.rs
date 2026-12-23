@@ -9,7 +9,7 @@ use uvr_gfx_core::{
     PipelineKind, PipelineResolver, PipelineStateDescriptor, ResolvedPipeline, ShaderStage,
     StageBytecodeOwned,
 };
-use uvr_runtime_core::{DxMetricKind, ShaderCompileActivity, ShaderCompileKind};
+use uvr_runtime_core::{CompileStallGuard, DxMetricKind, ShaderCompileActivity, ShaderCompileKind};
 
 use crate::error::D3D12XError;
 use crate::pso_resolve_batch::{PipelineJobBatch, run_pipeline_jobs};
@@ -85,20 +85,51 @@ struct ShaderCompileGuard<'a> {
     inner: &'a D3D12XInner,
     activity: Option<ShaderCompileActivity>,
     token: Option<u64>,
+    track_stall: bool,
+    wait_active: bool,
+    stall_guard: Option<CompileStallGuard>,
 }
 
 impl<'a> ShaderCompileGuard<'a> {
-    fn new(inner: &'a D3D12XInner, activity: Option<ShaderCompileActivity>) -> Self {
+    fn new(
+        inner: &'a D3D12XInner,
+        activity: Option<ShaderCompileActivity>,
+        track_stall: bool,
+    ) -> Self {
         Self {
             inner,
             activity: activity.filter(|_| inner.metrics_enabled()),
             token: None,
+            track_stall,
+            wait_active: false,
+            stall_guard: None,
         }
+    }
+
+    fn enter_stall_if_needed(&mut self) {
+        if self.track_stall && self.stall_guard.is_none() {
+            self.stall_guard = self.inner.services.enter_pipeline_compile_stall();
+        }
+    }
+
+    fn exit_stall(&mut self) {
+        drop(self.stall_guard.take());
     }
 }
 
 impl CompileActivityObserver for ShaderCompileGuard<'_> {
+    fn compile_wait_started(&mut self) {
+        self.wait_active = true;
+        self.enter_stall_if_needed();
+    }
+
+    fn compile_wait_finished(&mut self) {
+        self.wait_active = false;
+        self.exit_stall();
+    }
+
     fn compile_started(&mut self) {
+        self.enter_stall_if_needed();
         if self.token.is_some() {
             return;
         }
@@ -118,12 +149,16 @@ impl CompileActivityObserver for ShaderCompileGuard<'_> {
                 .record_dx_metric(DxMetricKind::ShaderCompileDone, 1);
             self.inner.set_shader_compile_activity(token, None);
         }
+        if !self.wait_active {
+            self.exit_stall();
+        }
     }
 }
 
 impl Drop for ShaderCompileGuard<'_> {
     fn drop(&mut self) {
         self.compile_finished();
+        self.compile_wait_finished();
     }
 }
 
@@ -175,8 +210,9 @@ fn resolve_single_job(
     resolver: &dyn PipelineResolver,
     job: &SubmittedPipelineJob,
     activity: Option<ShaderCompileActivity>,
+    track_stall: bool,
 ) -> Option<Result<SingleJobOutcome, GfxError>> {
-    let mut guard = ShaderCompileGuard::new(inner, activity);
+    let mut guard = ShaderCompileGuard::new(inner, activity, track_stall);
     match job.descriptor.kind {
         PipelineKind::Compute => {
             let stage = job
@@ -198,16 +234,12 @@ fn resolve_single_job(
             {
                 return None;
             }
-            let result = if resolver.supports_async_graphics() {
-                resolver.resolve_graphics_non_blocking(&job.descriptor, &job.variant, &job.stages)
-            } else {
-                resolver.resolve_graphics_non_blocking_observed(
-                    &job.descriptor,
-                    &job.variant,
-                    &job.stages,
-                    &mut guard,
-                )
-            };
+            let result = resolver.resolve_graphics_non_blocking_observed(
+                &job.descriptor,
+                &job.variant,
+                &job.stages,
+                &mut guard,
+            );
             Some(result.map(|outcome| match outcome {
                 GraphicsResolveOutcome::Ready(pipe) => SingleJobOutcome::Ready(pipe),
                 GraphicsResolveOutcome::CompilingAsync { job_key } => {
@@ -228,7 +260,8 @@ pub(crate) fn execute_pipeline_job(
     batch_total: u32,
     next_batch_index: &AtomicU32,
 ) -> Option<Result<SingleJobOutcome, GfxError>> {
-    let activity = if track_activity && is_compilable_unresolved(job) {
+    let track_stall = is_compilable_unresolved(job);
+    let activity = if track_activity && track_stall {
         let batch_index = next_batch_index
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
@@ -241,7 +274,7 @@ pub(crate) fn execute_pipeline_job(
     } else {
         None
     };
-    let outcome = resolve_single_job(inner, resolver, job, activity);
+    let outcome = resolve_single_job(inner, resolver, job, activity, track_stall);
     if let Some(Ok(SingleJobOutcome::Ready(ref resolved))) = outcome {
         if !job.already_resolved {
             inner.record_dx_metric(DxMetricKind::ShaderCompiled, 1);

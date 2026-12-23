@@ -10,6 +10,7 @@ mod com_methods;
 mod com_specs;
 mod com_vtbl;
 mod com_wasapi;
+mod guest_clock;
 pub mod manifest;
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,8 @@ mod tests;
 mod tests_d3d12;
 #[cfg(test)]
 mod tests_ext;
+#[cfg(test)]
+mod tests_guest_clock;
 
 pub use abi::{
     BRIDGE_ABI_VERSION, BRIDGE_OP_COUNT, BridgeOp, BridgeStatus, COM_INVOKE_FLAG_COM_ALLOC_DONE,
@@ -37,6 +40,11 @@ pub use com::{
 pub use com_d3d12::D3D12_COMMAND_LIST_PROXY_BYTES;
 pub use com_vtbl::{
     ComProxyHeader, ComVtblEntry, clear_com_vtables, register_com_vtables, registered_com_vtbl,
+};
+pub use guest_clock::{
+    GUEST_CLOCK_EPOCH_SLOTS, GUEST_CLOCK_STALL_GRACE_TICKS, GUEST_CLOCK_STALL_SLOWDOWN,
+    GUEST_CLOCK_TICKS_PER_MILLISECOND, GUEST_CLOCK_TICKS_PER_SECOND, GuestClockBlock,
+    GuestClockEpochSlot, GuestClockRegisterArgs, GuestClockSegment, GuestClockStall,
 };
 pub use manifest::{
     CARRIER_DLL_NAME, CONSOLE_SHIM_MANIFEST, ConsoleDllSpec, ConsoleExportSpec, HRESULT_E_NOTIMPL,

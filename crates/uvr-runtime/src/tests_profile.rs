@@ -24,7 +24,7 @@ use crate::profile_store::{
     ProfilePersistenceConfig, derive_title_key_for_exe, load_profile_model, profile_file_path,
     resolve_game_executable_from, save_profile_model, write_file_atomic_with_dir_sync,
 };
-use crate::profile_wiring::{feature_enabled_for_disable_env, wire_adaptive_profile_with_enabled};
+use crate::profile_wiring::wire_adaptive_profile_with_enabled;
 
 const FILE_STREAM: ProfileStream = ProfileStream {
     name: "file-region",
@@ -340,16 +340,7 @@ fn profile_actor_memory_pressure_evicts_at_most_once_per_headroom_epoch() {
 }
 
 #[test]
-fn disable_env_and_phase_tracker_quantize_rates() {
-    assert!(feature_enabled_for_disable_env(None));
-    assert!(feature_enabled_for_disable_env(Some("")));
-    assert!(feature_enabled_for_disable_env(Some("0")));
-    assert!(feature_enabled_for_disable_env(Some("false")));
-    assert!(!feature_enabled_for_disable_env(Some("1")));
-    assert!(!feature_enabled_for_disable_env(Some("true")));
-    assert!(!feature_enabled_for_disable_env(Some("YES")));
-    assert!(!feature_enabled_for_disable_env(Some(" on ")));
-
+fn phase_tracker_quantizes_rates() {
     assert_eq!(log2_bin(0), 0);
     assert_eq!(log2_bin(1), 1);
     assert_eq!(log2_bin(2), 2);
@@ -428,10 +419,8 @@ fn disabled_profile_skips_spawning_and_wiring() {
         hud_visible: false,
     });
 
-    let disabled_enabled = feature_enabled_for_disable_env(Some("1"));
-    assert!(!disabled_enabled);
     let wired = match wire_adaptive_profile_with_enabled(
-        disabled_enabled,
+        false,
         &mut hle_store,
         &mut shader_store,
         &telemetry_sources,

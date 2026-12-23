@@ -226,6 +226,9 @@ mod tests_placed_srv;
 mod tests_placed_uav;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_pso_guest_clock;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_pso_metrics;
 #[cfg(test)]
 #[forbid(unsafe_code)]
@@ -322,7 +325,8 @@ use uvr_gfx_core::{
 use uvr_registry_core::LayerStore;
 use uvr_runtime_core::{
     ApiModuleSlot, CarrierHostConsumerSlot, ComDispatcherSlot, FenceSignalSinkSlot,
-    PhysicalPageStoreConsumerSlot, SurfaceLayoutCalculatorConsumerSlot, TelemetryConsumerSlot,
+    GuestClockConsumerSlot, PhysicalPageStoreConsumerSlot, SurfaceLayoutCalculatorConsumerSlot,
+    TelemetryConsumerSlot,
 };
 
 use crate::state::D3D12XInner;
@@ -374,6 +378,7 @@ pub fn register(store: &mut LayerStore) {
     store.register::<PipelineResolverFactoryConsumerSlot>(Box::new(module.clone()));
     store.register::<ShaderTelemetrySourceSlot>(Box::new(module.clone()));
     store.register::<CarrierHostConsumerSlot>(Box::new(module.clone()));
+    store.register::<GuestClockConsumerSlot>(Box::new(module.clone()));
     store.register::<SurfaceLayoutCalculatorConsumerSlot>(Box::new(module.clone()));
     store.register::<TelemetryConsumerSlot>(Arc::new(module.clone()));
     store.register::<FenceSignalSinkSlot>(Arc::new(module.clone()));
