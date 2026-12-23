@@ -6,6 +6,8 @@ mod com_asserts;
 mod com_async_worker;
 mod com_gen;
 mod guest_clock_gen;
+mod guest_clock_import_gen;
+mod guest_clock_sleep_gen;
 pub mod shim_gen;
 #[cfg(test)]
 mod tests_guest_clock_c;
