@@ -64,6 +64,25 @@ pub(crate) const GPU_WRITABLE_IMAGE_FLAGS: u32 = D3D12_RESOURCE_FLAG_ALLOW_RENDE
     | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
     | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
+pub(crate) fn is_cpu_dirty_image_resource(
+    res: &ResourceState,
+    image_sync: &HashMap<ImageHandle, ImageSyncState>,
+) -> bool {
+    if res.desc.sample_desc.count > 1 {
+        return false;
+    }
+    let has_source = res.cpu_backing.is_some() || (res.is_uma_backed && res.gpu_va != 0);
+    if !has_source {
+        return false;
+    }
+    if res.backing_flags.pending_cpu_image_dirty() {
+        return true;
+    }
+    res.gpu_image
+        .and_then(|img| image_sync.get(&img))
+        .is_some_and(|s| s.cpu_image_dirty)
+}
+
 pub(crate) fn is_pending_uma_image_resource(
     res: &ResourceState,
     image_sync: &HashMap<ImageHandle, ImageSyncState>,
@@ -76,7 +95,8 @@ pub(crate) fn is_pending_uma_image_resource(
         return false;
     }
     let Some(img) = res.gpu_image else {
-        return (res.desc.flags & GPU_WRITABLE_IMAGE_FLAGS) == 0;
+        return res.backing_flags.pending_cpu_image_dirty()
+            || (res.desc.flags & GPU_WRITABLE_IMAGE_FLAGS) == 0;
     };
     let sync = image_sync.get(&img);
     let cpu_dirty = sync.is_some_and(|s| s.cpu_image_dirty);

@@ -33,6 +33,8 @@ pub(crate) const HEAP_MARKER: &[u8] = b"use_res_heap";
 pub(crate) const HEAP_SAMPLED_MARKER: &[u8] = b"use_res_heap_srv";
 pub(crate) const HEAP_STORAGE_MARKER: &[u8] = b"use_res_heap_uav";
 pub(crate) const TABLE_STORAGE_MARKER: &[u8] = b"table_uav_at_1";
+pub(crate) const TABLE_LOAD_ONLY_MARKER: &[u8] = b"table_srv_only_at_0";
+pub(crate) const TABLE_DUAL_IMAGE_MARKER: &[u8] = b"table_dual_at_1";
 pub(super) const PLAIN_MARKER: &[u8] = b"plain_pipe";
 
 const LIVE_CTX: ComInvokeContext = ComInvokeContext {
@@ -61,6 +63,10 @@ impl DualResourceHeapResolver {
             4
         } else if Self::has_marker(bytes, HEAP_STORAGE_MARKER) {
             6
+        } else if Self::has_marker(bytes, TABLE_DUAL_IMAGE_MARKER) {
+            7
+        } else if Self::has_marker(bytes, TABLE_LOAD_ONLY_MARKER) {
+            5
         } else if Self::has_marker(bytes, TABLE_STORAGE_MARKER) {
             3
         } else if Self::has_marker(bytes, HEAP_MARKER) {
@@ -125,13 +131,23 @@ impl PipelineResolver for DualResourceHeapResolver {
         Ok(PipelineCacheStats::default())
     }
     fn pipeline_descriptor_slot_count(&self, handle: PipelineHandle) -> Option<u32> {
-        Some(if handle.get() == 3 { 2 } else { 0 })
+        Some(match handle.get() {
+            3 | 7 => 2,
+            5 => 1,
+            _ => 0,
+        })
+    }
+    fn pipeline_fixed_sampled_image_bindings(&self, handle: PipelineHandle) -> Vec<u32> {
+        match handle.get() {
+            5 => vec![0],
+            7 => vec![0, 1],
+            _ => Vec::new(),
+        }
     }
     fn pipeline_fixed_storage_image_bindings(&self, handle: PipelineHandle) -> Vec<u32> {
-        if handle.get() == 3 {
-            vec![1]
-        } else {
-            Vec::new()
+        match handle.get() {
+            3 | 7 => vec![1],
+            _ => Vec::new(),
         }
     }
     fn pipeline_sampler_slot_count(&self, _: PipelineHandle) -> Option<u32> {
@@ -178,7 +194,7 @@ impl PipelineResolverFactory for DualResourceHeapResolverFactory {
     }
 }
 
-pub(super) fn ok_live(module: &D3D12XModule, obj: CreatedComObject, slot: u16, args: &[u64]) {
+pub(crate) fn ok_live(module: &D3D12XModule, obj: CreatedComObject, slot: u16, args: &[u64]) {
     let outcome = module.invoke_com_with_context(obj.iface_id, obj.handle, slot, args, LIVE_CTX);
     let ComInvokeOutcome::Completed(res) = outcome else {
         panic!("unexpected callback on slot {slot}");

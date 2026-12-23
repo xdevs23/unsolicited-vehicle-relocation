@@ -33,7 +33,9 @@ use crate::state::{
     CbvSrvUavDescriptor, DescriptorHeapState, ImageDescriptorAccess, ObjectTables, RecordedCmdOp,
     RecordedIndirectTarget,
 };
-use crate::storage_companion::{can_bind_as_storage, resolve_bound_image, storage_image_resource};
+use crate::storage_companion::{
+    can_bind_color_image_as_storage, resolve_bound_image, storage_image_resource,
+};
 use crate::uma_mirror::UmaStagingView;
 
 fn is_shader_visible_resource_heap(heap: &DescriptorHeapState, dev_handle: u64) -> bool {
@@ -209,7 +211,12 @@ fn resolve_image_heap_slot(
             let storage = tables
                 .devices
                 .get(&dev_handle)
-                .filter(|dev| can_bind_as_storage(res, &dev.depth_aliases))
+                .filter(|dev| {
+                    dev.storage_companions
+                        .companion_of(resource_handle)
+                        .is_some()
+                        || can_bind_color_image_as_storage(res, &dev.depth_aliases)
+                })
                 .and_then(|_| resolve_bound_image(tables, resource_handle, true, view));
             match (sampled, storage) {
                 (Some(image), Some((storage_image, _))) => {
@@ -314,19 +321,20 @@ pub(crate) fn collect_resource_heap_diff(
         if slot_idx >= descriptor_count {
             continue;
         }
+        let empty_update = |slot_idx| ResourceHeapUpdate {
+            index: slot_idx,
+            slot: ResourceHeapSlot::Empty,
+        };
+        let is_non_empty = |slot_idx| {
+            heap.synced_resources
+                .get(&slot_idx)
+                .is_some_and(|s| *s != ResourceHeapSlot::Empty)
+        };
         if let Some(&desc) = heap.decoded_guest_slots.get(&slot_idx) {
-            let desired = resolve_resource_heap_slot(tables, dev_handle, uma_staging, desc);
-            match desired {
+            match resolve_resource_heap_slot(tables, dev_handle, uma_staging, desc) {
                 ResourceHeapSlot::Empty => {
-                    if heap
-                        .synced_resources
-                        .get(&slot_idx)
-                        .is_some_and(|s| *s != ResourceHeapSlot::Empty)
-                    {
-                        updates.push(ResourceHeapUpdate {
-                            index: slot_idx,
-                            slot: ResourceHeapSlot::Empty,
-                        });
+                    if is_non_empty(slot_idx) {
+                        updates.push(empty_update(slot_idx));
                     }
                     let target_res = match desc {
                         CbvSrvUavDescriptor::Image {
@@ -343,31 +351,19 @@ pub(crate) fn collect_resource_heap_diff(
                         still_pending.extend([slot_idx]);
                     }
                 }
-                slot => {
-                    if heap.synced_resources.get(&slot_idx) != Some(&slot) {
-                        updates.push(ResourceHeapUpdate {
-                            index: slot_idx,
-                            slot,
-                        });
-                    }
+                slot if heap.synced_resources.get(&slot_idx) != Some(&slot) => {
+                    updates.push(ResourceHeapUpdate {
+                        index: slot_idx,
+                        slot,
+                    });
                 }
+                _ => {}
             }
-        } else if heap.explicit_null_slots.contains(&slot_idx) {
-            if heap.synced_resources.get(&slot_idx) != Some(&ResourceHeapSlot::Empty) {
-                updates.push(ResourceHeapUpdate {
-                    index: slot_idx,
-                    slot: ResourceHeapSlot::Empty,
-                });
-            }
-        } else if heap
-            .synced_resources
-            .get(&slot_idx)
-            .is_some_and(|s| *s != ResourceHeapSlot::Empty)
+        } else if (heap.explicit_null_slots.contains(&slot_idx)
+            && heap.synced_resources.get(&slot_idx) != Some(&ResourceHeapSlot::Empty))
+            || is_non_empty(slot_idx)
         {
-            updates.push(ResourceHeapUpdate {
-                index: slot_idx,
-                slot: ResourceHeapSlot::Empty,
-            });
+            updates.push(empty_update(slot_idx));
         }
     }
     (updates, still_pending)

@@ -8,7 +8,7 @@ mod decode;
 mod tsharp;
 #[path = "descriptor_mem_va_target.rs"]
 #[forbid(unsafe_code)]
-mod va_target;
+pub(crate) mod va_target;
 
 use uvr_gfx_core::SamplerDesc;
 use uvr_gfx10_desc::encode_gfx10_sampler_descriptor;
@@ -22,8 +22,6 @@ pub(crate) use self::decode::{
     decode_raw_sampler_bytes,
 };
 pub(crate) use self::va_target::DescriptorVaResolver;
-#[cfg(test)]
-pub(crate) use self::va_target::ResolvedVaTarget;
 use crate::state::{CbvSrvUavDescriptor, DescriptorHeapState};
 
 /// # Safety

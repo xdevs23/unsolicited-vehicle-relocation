@@ -16,8 +16,8 @@ use crate::queue_ops_descriptors::{DescriptorWriteInputs, build_descriptor_write
 use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::rectlist::resolve_rectlist_draw;
 use crate::state::{
-    BoundRootView, BoundVertexBuffer, BufferSource, BundleRootConstantOverlay, ObjectTables,
-    RecordedDispatchState, RecordedDrawState, apply_root_constant_overlay,
+    BoundRootView, BoundVertexBuffer, BufferSource, BundleRootConstantOverlay, FixedImageBindings,
+    ObjectTables, RecordedDispatchState, RecordedDrawState, apply_root_constant_overlay,
 };
 use crate::uma_mirror::UmaStagingView;
 
@@ -164,7 +164,7 @@ fn build_root_descriptor_writes(
             sampler_table_slot_limits: dev
                 .and_then(|d| d.pipeline_sampler_table_slot_limits.get(&p))
                 .map(Vec::as_slice),
-            storage_image_bindings: dev.map_or(&[], |d| d.storage_image_bindings(p)),
+            image_bindings: dev.map_or(FixedImageBindings::EMPTY, |d| d.fixed_image_bindings(p)),
             uses_sampler_heap,
             global_va_table,
             uses_buffer_stride_table,

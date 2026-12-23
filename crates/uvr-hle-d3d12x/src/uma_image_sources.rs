@@ -9,9 +9,21 @@ use crate::state::{
     RecordedIndirectTarget, RootBindingView, RootViewSource,
 };
 use crate::storage_companion::storage_image_resource;
+use crate::uma_image_sync::is_cpu_dirty_image_resource;
+
+fn is_cpu_dirty_handle(tables: &ObjectTables, dev_handle: u64, resource_handle: u64) -> bool {
+    let Some(dev) = tables.devices.get(&dev_handle) else {
+        return false;
+    };
+    tables
+        .resources
+        .get(&resource_handle)
+        .is_some_and(|res| is_cpu_dirty_image_resource(res, &dev.image_sync))
+}
 
 fn collect_pipeline_source_images(
     tables: &ObjectTables,
+    dev_handle: u64,
     bindings: RootBindingView<'_>,
     live_guest_mem: bool,
     desc_cache: &mut DescriptorTableCache,
@@ -36,7 +48,14 @@ fn collect_pipeline_source_images(
         } = desc
         {
             if access == ImageDescriptorAccess::Uav {
-                uav_refs.push(storage_image_resource(tables, resource_handle));
+                let target = storage_image_resource(tables, resource_handle);
+                uav_refs.push(target);
+                if is_cpu_dirty_handle(tables, dev_handle, resource_handle) {
+                    out.push(resource_handle);
+                }
+                if target != resource_handle && is_cpu_dirty_handle(tables, dev_handle, target) {
+                    out.push(target);
+                }
             } else {
                 out.push(resource_handle);
             }
@@ -220,6 +239,7 @@ pub(super) fn collect_source_image_handles(
         ) {
             collect_pipeline_source_images(
                 tables,
+                dev_handle,
                 bindings,
                 live_guest_mem,
                 desc_cache,
@@ -247,6 +267,15 @@ pub(super) fn collect_source_image_handles(
     for heap_h in bound_heaps {
         if let Some(heap) = tables.descriptor_heaps.get(&heap_h) {
             heap_handles.extend(heap.pending_uma_image_resources.iter().copied());
+            for &res_handle in heap.uav_image_slots.values() {
+                if is_cpu_dirty_handle(tables, dev_handle, res_handle) {
+                    heap_handles.push(res_handle);
+                }
+                let target = storage_image_resource(tables, res_handle);
+                if target != res_handle && is_cpu_dirty_handle(tables, dev_handle, target) {
+                    heap_handles.push(target);
+                }
+            }
         }
     }
     heap_handles.sort_unstable();

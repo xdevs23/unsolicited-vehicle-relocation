@@ -10,9 +10,8 @@ use uvr_runtime_core::ComDispatcher;
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12VertexBufferView, descriptor_increment_size,
 };
-use crate::descriptor_mem::{
-    DescriptorSlotState, ResolvedVaTarget, decode_raw_descriptor_bytes_with_va,
-};
+use crate::descriptor_mem::va_target::ResolvedVaTarget;
+use crate::descriptor_mem::{DescriptorSlotState, decode_raw_descriptor_bytes_with_va};
 use crate::state::CbvSrvUavDescriptor;
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{make_proxy, ptr_u64};

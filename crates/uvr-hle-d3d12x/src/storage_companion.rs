@@ -2,9 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use uvr_gfx_core::{ImageHandle, ImageViewSpec, PixelFormat};
+use uvr_gfx_core::{ImageHandle, ImageUsageFlags, ImageViewSpec, PixelFormat};
 
-use crate::abi::{D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12ResourceDesc};
+use crate::abi::{
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+    D3D12ResourceDesc,
+};
 use crate::depth_color_alias::{
     AliasAspect, DepthColorAliasTracker, DepthTexelWidth, classify_alias_resource,
 };
@@ -156,12 +159,20 @@ pub(crate) fn needs_storage_companion(tables: &ObjectTables, resource_handle: u6
 }
 
 #[must_use]
-pub(crate) fn can_bind_as_storage(
+pub(crate) const fn is_uav_only_raw_storage_resource(res: &ResourceState) -> bool {
+    let required =
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    (res.desc.flags & required) == required
+}
+
+#[must_use]
+pub(crate) fn can_bind_color_image_as_storage(
     res: &ResourceState,
     depth_aliases: &DepthColorAliasTracker,
 ) -> bool {
     (res.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
-        || companion_desc(res, depth_aliases).is_some()
+        && res.gpu_image_usage.contains(ImageUsageFlags::STORAGE)
+        && companion_desc(res, depth_aliases).is_none()
 }
 
 pub(crate) fn ensure_storage_companion(

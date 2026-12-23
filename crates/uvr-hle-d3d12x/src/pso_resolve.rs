@@ -333,6 +333,8 @@ fn apply_resolved_outcomes(
                     table_slot_limits,
                     sampler_table_slot_limits,
                     inline_samplers,
+                    sampled_image_bindings: resolver
+                        .pipeline_fixed_sampled_image_bindings(outcome.handle),
                     storage_image_bindings: resolver
                         .pipeline_fixed_storage_image_bindings(outcome.handle),
                     usage,

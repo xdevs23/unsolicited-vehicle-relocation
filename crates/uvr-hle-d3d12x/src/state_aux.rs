@@ -154,6 +154,7 @@ pub struct DescriptorHeapState {
     pub dirty_resource_slots: HashSet<u32>,
     pub pending_unmaterialized_slots: HashSet<u32>,
     pub unresolved_guest_slots: HashSet<u32>,
+    pub imperfect_tsharp_slots: HashMap<u32, u64>,
     pub synced_views_generation: Option<u64>,
     pub raw_heap_shadow_initialized: bool,
     pub raw_heap_wp_epoch: Option<u64>,
@@ -370,6 +371,11 @@ impl ResourceBackingFlags {
 
     pub const fn set_used_as_dsv(&mut self) {
         self.0 |= Self::USED_AS_DSV;
+    }
+
+    #[must_use]
+    pub const fn pending_cpu_image_dirty(self) -> bool {
+        (self.0 & Self::PENDING_CPU_IMAGE_DIRTY) != 0
     }
 
     pub const fn set_pending_cpu_image_dirty(&mut self) {

@@ -15,9 +15,8 @@ use crate::abi::{
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12ResourceDesc, D3D12SamplerDesc,
     D3D12StaticSamplerDescRaw, DxgiSampleDesc, descriptor_increment_size,
 };
-use crate::descriptor_mem::{
-    DescriptorSlotState, ResolvedVaTarget, decode_raw_descriptor_bytes_with_va,
-};
+use crate::descriptor_mem::va_target::ResolvedVaTarget;
+use crate::descriptor_mem::{DescriptorSlotState, decode_raw_descriptor_bytes_with_va};
 use crate::error::HRESULT_E_INVALIDARG;
 use crate::sampler_decode::{decode_d3d12_sampler_desc, decode_d3d12_static_sampler};
 use crate::srv_decode::{

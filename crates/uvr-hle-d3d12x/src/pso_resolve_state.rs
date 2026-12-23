@@ -142,6 +142,7 @@ pub(crate) struct ResolvedPipelineEntry {
     pub(crate) table_slot_limits: Option<Vec<(u32, u32)>>,
     pub(crate) sampler_table_slot_limits: Option<Vec<(u32, u32)>>,
     pub(crate) inline_samplers: Option<Vec<InlineSamplerBinding>>,
+    pub(crate) sampled_image_bindings: Vec<u32>,
     pub(crate) storage_image_bindings: Vec<u32>,
     pub(crate) usage: ResolvedPipelineUsage,
     pub(crate) workgroup_size: Option<[u32; 3]>,
@@ -190,6 +191,10 @@ pub(crate) fn apply_resolved_pipelines_on_tables(
         {
             dev.pipeline_inline_samplers
                 .extend([(entry.handle, inline_samplers)]);
+        }
+        if !entry.sampled_image_bindings.is_empty() {
+            dev.pipeline_sampled_image_bindings
+                .extend([(entry.handle, Arc::from(entry.sampled_image_bindings))]);
         }
         if !entry.storage_image_bindings.is_empty() {
             dev.pipeline_storage_image_bindings

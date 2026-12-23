@@ -21,9 +21,8 @@ use super::{BufferStrideBatch, sync_buffer_stride_table};
 use crate::abi::{
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12ResourceDesc, DxgiSampleDesc,
 };
-use crate::descriptor_mem::{
-    DescriptorSlotState, ResolvedVaTarget, decode_raw_descriptor_bytes_with_va,
-};
+use crate::descriptor_mem::va_target::ResolvedVaTarget;
+use crate::descriptor_mem::{DescriptorSlotState, decode_raw_descriptor_bytes_with_va};
 use crate::device_descriptors::handle_create_srv_or_uav;
 use crate::device_placed_srv::handle_create_placed_srv_x;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};

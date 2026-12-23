@@ -19,9 +19,8 @@ use crate::abi::{
     D3D12CommandQueueDesc, D3D12DescriptorHeapDesc, D3D12ResourceDesc, DxgiSampleDesc,
     descriptor_increment_size,
 };
-use crate::descriptor_mem::{
-    DescriptorSlotState, ResolvedVaTarget, decode_raw_descriptor_bytes_with_va,
-};
+use crate::descriptor_mem::va_target::ResolvedVaTarget;
+use crate::descriptor_mem::{DescriptorSlotState, decode_raw_descriptor_bytes_with_va};
 use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;

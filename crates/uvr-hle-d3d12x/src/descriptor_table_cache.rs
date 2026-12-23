@@ -235,7 +235,9 @@ impl DescriptorTableCache {
                 continue;
             };
             for &(slot_idx, desc) in descriptors.as_ref() {
-                visit(plan.resolve_raw_access(param_idx, slot_idx, desc))?;
+                for routed in plan.route_descriptor(param_idx, slot_idx, desc) {
+                    visit(routed)?;
+                }
             }
         }
         Ok(())

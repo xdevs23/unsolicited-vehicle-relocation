@@ -352,3 +352,20 @@ fn uma_prefix_uploads_advance_alias_version_without_marking_image_gpu_written() 
     assert_eq!(plan.written_images, Vec::new());
     assert_eq!(plan.refreshed_images, vec![depth]);
 }
+
+#[test]
+fn dual_sampled_and_storage_bind_on_same_alias_group_refreshes_before_write() {
+    let mut rig = AliasRig::flat();
+    let depth_pass = rig.pass(DEPTH_WRITING, &[]);
+    assert_eq!(rig.submit(depth_pass).len(), 5);
+
+    let mut ops = dispatch(&[
+        view(SAMPLED_IMAGE_SET, rig.depth),
+        view(STORAGE_IMAGE_SET, rig.color),
+    ]);
+    ops.extend(rig.pass(READ_ONLY_DEPTH, &[]));
+    let planned = rig.submit(ops);
+    assert_eq!(export_positions(&planned), vec![0, 4]);
+    assert_eq!(planned[0], rig.to_color());
+    assert_eq!(planned[4], rig.to_depth());
+}

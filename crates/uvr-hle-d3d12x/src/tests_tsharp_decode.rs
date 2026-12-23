@@ -2,9 +2,8 @@
 
 use uvr_gfx_core::{ComponentSwizzle, ImageViewSpec, PixelFormat};
 
-use crate::descriptor_mem::{
-    DescriptorSlotState, ResolvedVaTarget, decode_raw_descriptor_bytes_with_va,
-};
+use crate::descriptor_mem::va_target::ResolvedVaTarget;
+use crate::descriptor_mem::{DescriptorSlotState, decode_raw_descriptor_bytes_with_va};
 use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess};
 
 struct TsharpRawParams {

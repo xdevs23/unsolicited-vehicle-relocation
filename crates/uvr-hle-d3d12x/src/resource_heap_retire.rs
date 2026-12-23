@@ -12,7 +12,7 @@ use crate::state::{
     CbvSrvUavDescriptor, DescriptorHeapState, DeviceState, ImageDescriptorAccess, ObjectTables,
     evict_map_key, evict_set_key,
 };
-use crate::storage_companion::can_bind_as_storage;
+use crate::uma_image_sync::is_cpu_dirty_image_resource;
 
 fn detach_synced_slot_reverse(heap: &mut DescriptorHeapState, index: u32, prev: ResourceHeapSlot) {
     match prev {
@@ -92,6 +92,10 @@ pub(crate) fn mark_resource_heap_slots_dirty(
         .storage_companions
         .owner_of(resource_handle)
         .unwrap_or(resource_handle);
+    let is_cpu_dirty = tables
+        .resources
+        .get(&resource_handle)
+        .is_some_and(|res| is_cpu_dirty_image_resource(res, &dev.image_sync));
     let Some(refs) = dev.resource_to_heap_slots.get(&resource_handle) else {
         return;
     };
@@ -99,13 +103,18 @@ pub(crate) fn mark_resource_heap_slots_dirty(
     for (heap_handle, slot_idx) in targets {
         if let Some(heap) = tables.descriptor_heaps.get_mut(&heap_handle) {
             heap.dirty_resource_slots.extend([slot_idx]);
-            if matches!(
-                heap.decoded_guest_slots.get(&slot_idx),
+            let queue_uma = match heap.decoded_guest_slots.get(&slot_idx) {
                 Some(CbvSrvUavDescriptor::Image {
                     access: ImageDescriptorAccess::Srv | ImageDescriptorAccess::RawTSharp,
                     ..
-                })
-            ) {
+                }) => true,
+                Some(CbvSrvUavDescriptor::Image {
+                    access: ImageDescriptorAccess::Uav,
+                    ..
+                }) => is_cpu_dirty,
+                _ => false,
+            };
+            if queue_uma {
                 heap.pending_uma_image_resources.extend([resource_handle]);
             }
         }
@@ -123,27 +132,12 @@ pub(crate) fn track_resource_heap_storage_slots(
     let Some(refs) = dev.resource_to_heap_slots.get(&resource_handle) else {
         return;
     };
-    let binds_storage = tables
-        .resources
-        .get(&resource_handle)
-        .is_some_and(|res| can_bind_as_storage(res, &dev.depth_aliases));
     let targets: Vec<(u64, u32)> = refs.iter().copied().collect();
     for (heap_handle, slot_idx) in targets {
         let Some(heap) = tables.descriptor_heaps.get_mut(&heap_handle) else {
             continue;
         };
-        let gains_storage = binds_storage
-            && matches!(
-                heap.decoded_guest_slots.get(&slot_idx),
-                Some(CbvSrvUavDescriptor::Image {
-                    access: ImageDescriptorAccess::RawTSharp,
-                    ..
-                })
-            );
-        if gains_storage {
-            heap.uav_image_slots.extend([(slot_idx, resource_handle)]);
-            heap.dirty_resource_slots.extend([slot_idx]);
-        }
+        heap.dirty_resource_slots.extend([slot_idx]);
         if heap.uav_image_slots.contains_key(&slot_idx) {
             heap.pending_storage_companion_slots.extend([slot_idx]);
         }
@@ -311,6 +305,7 @@ pub(super) fn clear_slot_secondary_indices(heap: &mut DescriptorHeapState, slot_
     evict_map_key(&mut heap.buffer_slots, &slot_idx);
     evict_set_key(&mut heap.uncovered_raw_uma_slots, &slot_idx);
     evict_set_key(&mut heap.pending_unmaterialized_slots, &slot_idx);
+    evict_map_key(&mut heap.imperfect_tsharp_slots, &slot_idx);
 }
 
 pub(super) fn clear_all_decoded_slots(
@@ -335,6 +330,7 @@ pub(super) fn clear_all_decoded_slots(
     heap.pending_uma_image_resources.clear();
     heap.pending_unmaterialized_slots.clear();
     heap.unresolved_guest_slots.clear();
+    heap.imperfect_tsharp_slots.clear();
     heap.raw_heap_wp_epoch = None;
 }
 

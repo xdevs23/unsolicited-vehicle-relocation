@@ -36,16 +36,23 @@ pub(super) fn collect_heap_images(
         let Some(slots) = heap.image_to_synced_slots.get(&image) else {
             continue;
         };
-        let binds_image_as = |bound_image: fn(ResourceHeapSlot) -> Option<ImageHandle>| {
-            slots
-                .iter()
-                .filter_map(|slot| heap.synced_resources.get(slot).copied())
-                .any(|slot| bound_image(slot) == Some(image))
-        };
-        if binds_image_as(ResourceHeapSlot::sampled_image) {
+        let has_sampled = slots
+            .iter()
+            .filter_map(|slot_idx| heap.synced_resources.get(slot_idx).copied())
+            .any(|slot| slot.sampled_image() == Some(image));
+        let has_storage_writer = slots.iter().any(|slot_idx| {
+            heap.uav_image_slots.contains_key(slot_idx)
+                && heap
+                    .synced_resources
+                    .get(slot_idx)
+                    .copied()
+                    .and_then(ResourceHeapSlot::storage_image)
+                    == Some(image)
+        });
+        if has_sampled {
             out.sampled.push(image);
         }
-        if binds_image_as(ResourceHeapSlot::storage_image) {
+        if has_storage_writer {
             out.storage.push(image);
         }
     }

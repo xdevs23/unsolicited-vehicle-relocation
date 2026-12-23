@@ -156,6 +156,7 @@ fn new_descriptor_heap_state(
         dirty_resource_slots: HashSet::new(),
         pending_unmaterialized_slots: HashSet::new(),
         unresolved_guest_slots: HashSet::new(),
+        imperfect_tsharp_slots: HashMap::new(),
         synced_views_generation: None,
         raw_heap_shadow_initialized: false,
         raw_heap_wp_epoch: None,

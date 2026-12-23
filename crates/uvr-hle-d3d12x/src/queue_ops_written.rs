@@ -53,8 +53,8 @@ impl BufferPageSet {
 pub(crate) struct WrittenResources {
     seen_images: HashSet<ImageHandle>,
     images: Vec<ImageHandle>,
-    seen_definite_images: HashSet<ImageHandle>,
-    definite_images: Vec<ImageHandle>,
+    definite_image_order: HashMap<ImageHandle, u64>,
+    next_definite_seq: u64,
     buffer_pages: BufferPageSet,
     possible_buffer_pages: BufferPageSet,
     query_value_writes: Vec<(usize, PendingValueWrite)>,
@@ -71,12 +71,9 @@ impl WrittenResources {
 
     pub(crate) fn push_definite_image(&mut self, img: ImageHandle) {
         self.push_image(img);
-        if self.seen_definite_images.insert(img) {
-            self.definite_images.push(img);
-        } else if self.definite_images.last() != Some(&img) {
-            self.definite_images.retain(|&existing| existing != img);
-            self.definite_images.push(img);
-        }
+        let seq = self.next_definite_seq;
+        self.next_definite_seq = seq.saturating_add(1);
+        self.definite_image_order.extend([(img, seq)]);
     }
 
     pub(crate) fn push_buffer_range(&mut self, buf: BufferHandle, offset: u64, size: u64) {
@@ -146,11 +143,15 @@ impl WrittenResources {
         tables: &ObjectTables,
         dev_handle: u64,
     ) {
+        let mut seen_res = HashSet::new();
         for heap_h in std::mem::take(&mut self.used_resource_heap_storage_images) {
             if let Some(heap) = tables.descriptor_heaps.get(&heap_h)
                 && heap.device_handle == dev_handle
             {
                 for &res_handle in heap.uav_image_slots.values() {
+                    if !seen_res.insert(res_handle) {
+                        continue;
+                    }
                     let target = storage_image_resource(tables, res_handle);
                     if let Some(img) = tables.resources.get(&target).and_then(|r| r.gpu_image) {
                         self.push_definite_image(img);
@@ -199,10 +200,18 @@ impl WrittenResources {
         deferred_draws: u64,
         used_global_va_table: bool,
     ) -> TranslatedOps {
+        let mut ordered_definite: Vec<(u64, ImageHandle)> = self
+            .definite_image_order
+            .into_iter()
+            .map(|(img, seq)| (seq, img))
+            .collect();
+        ordered_definite.sort_unstable_by_key(|&(seq, _)| seq);
+        let definite_written_images: Vec<ImageHandle> =
+            ordered_definite.into_iter().map(|(_, img)| img).collect();
         TranslatedOps {
             ops,
             written_images: self.images,
-            definite_written_images: self.definite_images,
+            definite_written_images,
             written_buffer_pages: self.buffer_pages.into_coalesced(),
             possibly_written_buffer_pages: self.possible_buffer_pages.into_coalesced(),
             used_global_va_table,

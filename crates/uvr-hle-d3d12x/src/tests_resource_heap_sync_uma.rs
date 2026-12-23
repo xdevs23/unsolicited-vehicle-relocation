@@ -79,7 +79,7 @@ fn materializes_flushes_buffers_uploads_uma_images_and_tracks_uav_writes_via_res
         .iter()
         .filter(|op| matches!(op, RecordedGpuOp::CopyBufferToImage(_)))
         .count();
-    assert_eq!(copy_to_img_count, 1);
+    assert_eq!(copy_to_img_count, 2);
 
     mock.clear_submitted_ops();
     write_tex_srv_live(&module, dev, uav_tex, heap_cpu + 3 * 32);

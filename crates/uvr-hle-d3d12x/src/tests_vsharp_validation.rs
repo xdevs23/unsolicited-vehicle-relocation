@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-use crate::descriptor_mem::{
-    DescriptorSlotState, ResolvedVaTarget, decode_raw_descriptor_bytes_with_va,
-};
+use crate::descriptor_mem::va_target::ResolvedVaTarget;
+use crate::descriptor_mem::{DescriptorSlotState, decode_raw_descriptor_bytes_with_va};
 use crate::state::CbvSrvUavDescriptor;
 use crate::tests_buffer_element::packed_float_element;
 

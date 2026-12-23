@@ -323,6 +323,9 @@ mod tests_submit_pipeline;
 mod tests_tsharp_decode;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_uav_routing_regressions;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_uma_dirty_track;
 #[cfg(test)]
 mod tests_uma_dirty_track_alias;

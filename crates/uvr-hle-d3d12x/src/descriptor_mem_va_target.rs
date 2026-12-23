@@ -61,6 +61,9 @@ impl ShapeFit {
             matches_mip_levels: shape.mip_levels == mip_levels,
         }
     }
+    const fn is_exact(&self) -> bool {
+        self.contains_subresources && self.matches_extent && self.matches_mip_levels
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -71,7 +74,7 @@ pub(crate) struct DescriptorVaResolver<'a> {
 }
 
 impl DescriptorVaResolver<'_> {
-    fn best_image_at(self, gpu_va: u64, shape: TSharpShape) -> Option<u64> {
+    fn best_image_at(self, gpu_va: u64, shape: TSharpShape) -> Option<(u64, bool)> {
         self.va_map
             .entries_at(gpu_va)
             .filter_map(|(entry, is_committed)| {
@@ -82,23 +85,27 @@ impl DescriptorVaResolver<'_> {
                 .then(|| (ShapeFit::new(shape, &res.desc), is_committed, handle))
             })
             .max()
-            .map(|(_, _, handle)| handle)
+            .map(|(fit, _, handle)| (handle, fit.is_exact()))
     }
 
-    pub(crate) fn resolve(self, query: DescriptorVaQuery) -> Option<ResolvedVaTarget> {
+    pub(crate) fn resolve_with_exactness(
+        self,
+        query: DescriptorVaQuery,
+    ) -> Option<(ResolvedVaTarget, bool)> {
         let image = query
             .image_shape
             .and_then(|shape| self.best_image_at(query.gpu_va, shape));
-        let (resource_handle, offset, entry_size) = if let Some(handle) = image {
-            (handle, 0, 0)
-        } else {
-            let (entry, offset) = self.va_map.resolve(query.gpu_va)?;
-            let handle = self
-                .companions
-                .owner_of(entry.resource_handle)
-                .unwrap_or(entry.resource_handle);
-            (handle, offset, entry.size)
-        };
+        let (resource_handle, offset, entry_size, exact_shape_match) =
+            if let Some((handle, is_exact)) = image {
+                (handle, 0, 0, is_exact)
+            } else {
+                let (entry, offset) = self.va_map.resolve(query.gpu_va)?;
+                let handle = self
+                    .companions
+                    .owner_of(entry.resource_handle)
+                    .unwrap_or(entry.resource_handle);
+                (handle, offset, entry.size, query.image_shape.is_none())
+            };
         let (byte_size, is_image, resource_format) = self.resources.get(&resource_handle).map_or(
             (entry_size, false, PixelFormat::Unknown),
             |res| {
@@ -109,12 +116,19 @@ impl DescriptorVaResolver<'_> {
                 )
             },
         );
-        Some(ResolvedVaTarget {
-            resource_handle,
-            offset,
-            byte_size,
-            is_image,
-            resource_format,
-        })
+        Some((
+            ResolvedVaTarget {
+                resource_handle,
+                offset,
+                byte_size,
+                is_image,
+                resource_format,
+            },
+            exact_shape_match,
+        ))
+    }
+
+    pub(crate) fn resolve(self, query: DescriptorVaQuery) -> Option<ResolvedVaTarget> {
+        self.resolve_with_exactness(query).map(|(target, _)| target)
     }
 }

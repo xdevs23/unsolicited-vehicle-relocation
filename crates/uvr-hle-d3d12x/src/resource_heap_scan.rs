@@ -13,7 +13,6 @@ use super::retire::{
     clear_all_decoded_slots, clear_slot_secondary_indices, remove_resource_reverse_ref,
 };
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, descriptor_increment_size};
-use crate::depth_color_alias::DepthColorAliasTracker;
 use crate::descriptor_mem::{
     DescriptorSlotState, DescriptorVaResolver, decode_raw_descriptor_bytes_with_va, read_heap_page,
     read_heap_slot_raw_bytes,
@@ -23,10 +22,10 @@ use crate::raw_uma_heap_buffers::RawUmaHeapBufferPool;
 use crate::resource_image_upgrade::resource_needs_image_upgrade;
 use crate::state::{
     CbvSrvUavDescriptor, DescriptorHeapState, DeviceState, ImageDescriptorAccess, ImageSyncState,
-    ResourceState, StorageCompanionMap, evict_set_key,
+    ResourceState, StorageCompanionMap, evict_map_key, evict_set_key,
 };
-use crate::storage_companion::can_bind_as_storage;
-use crate::uma_image_sync::is_pending_uma_image_resource;
+use crate::storage_companion::is_uav_only_raw_storage_resource;
+use crate::uma_image_sync::{is_cpu_dirty_image_resource, is_pending_uma_image_resource};
 use crate::va_map::GpuVaMap;
 
 pub(super) const RESOURCE_SLOT_BYTES: usize = 32;
@@ -60,7 +59,6 @@ struct SlotScanCtx<'a> {
     raw_uma_pool: &'a mut RawUmaHeapBufferPool,
     image_sync: &'a HashMap<ImageHandle, ImageSyncState>,
     companions: &'a StorageCompanionMap,
-    depth_aliases: &'a DepthColorAliasTracker,
 }
 
 impl SlotScanCtx<'_> {
@@ -74,9 +72,7 @@ impl SlotScanCtx<'_> {
         let binds_storage = match access {
             ImageDescriptorAccess::Srv => false,
             ImageDescriptorAccess::Uav => true,
-            ImageDescriptorAccess::RawTSharp => {
-                res.is_some_and(|r| can_bind_as_storage(r, self.depth_aliases))
-            }
+            ImageDescriptorAccess::RawTSharp => res.is_some_and(is_uav_only_raw_storage_resource),
         };
         if binds_storage {
             self.heap
@@ -84,9 +80,15 @@ impl SlotScanCtx<'_> {
                 .extend([(slot_idx, resource_handle)]);
             self.heap.pending_storage_companion_slots.extend([slot_idx]);
         }
-        if access != ImageDescriptorAccess::Uav
-            && res.is_some_and(|r| is_pending_uma_image_resource(r, self.image_sync))
-        {
+        let queue_uma = match access {
+            ImageDescriptorAccess::Srv | ImageDescriptorAccess::RawTSharp => {
+                res.is_some_and(|r| is_pending_uma_image_resource(r, self.image_sync))
+            }
+            ImageDescriptorAccess::Uav => {
+                res.is_some_and(|r| is_cpu_dirty_image_resource(r, self.image_sync))
+            }
+        };
+        if queue_uma {
             self.heap
                 .pending_uma_image_resources
                 .extend([resource_handle]);
@@ -193,9 +195,25 @@ impl SlotScanCtx<'_> {
             resources: self.resources,
             companions: self.companions,
         };
-        let decoded = decode_raw_descriptor_bytes_with_va(raw, |query| va_resolver.resolve(query));
+        let mut imperfect_va = None;
+        let decoded = decode_raw_descriptor_bytes_with_va(raw, |query| {
+            let (target, exact) = va_resolver.resolve_with_exactness(query)?;
+            if query.image_shape.is_some() && !exact {
+                imperfect_va = Some(query.gpu_va);
+            }
+            Some(target)
+        });
         match decoded {
-            Some(DescriptorSlotState::Valid(desc)) => self.set_decoded_slot(slot_idx, desc),
+            Some(DescriptorSlotState::Valid(desc)) => {
+                self.set_decoded_slot(slot_idx, desc);
+                if let Some(gpu_va) = imperfect_va {
+                    self.heap
+                        .imperfect_tsharp_slots
+                        .extend([(slot_idx, gpu_va)]);
+                } else {
+                    evict_map_key(&mut self.heap.imperfect_tsharp_slots, &slot_idx);
+                }
+            }
             other => {
                 let (explicit_null, unresolved) = match other {
                     Some(DescriptorSlotState::Null) => (true, false),
@@ -207,29 +225,58 @@ impl SlotScanCtx<'_> {
         }
     }
 
+    fn shadow_slot_bytes(
+        &self,
+        slot_idx: u32,
+        slot_limit: u32,
+    ) -> Option<[u8; RESOURCE_SLOT_BYTES]> {
+        (slot_idx < slot_limit)
+            .then(|| {
+                usize::try_from(slot_idx)
+                    .ok()?
+                    .checked_mul(RESOURCE_SLOT_BYTES)
+            })
+            .flatten()
+            .and_then(|off| {
+                self.heap
+                    .raw_heap_shadow
+                    .get(off..off + RESOURCE_SLOT_BYTES)
+            })
+            .and_then(|slice| <[u8; RESOURCE_SLOT_BYTES]>::try_from(slice).ok())
+    }
+
     fn retry_unresolved(&mut self, slot_limit: u32) {
         if self.heap.unresolved_guest_slots.is_empty() {
             return;
         }
         let pending: Vec<u32> = self.heap.unresolved_guest_slots.iter().copied().collect();
         for slot_idx in pending {
-            let raw = (slot_idx < slot_limit)
-                .then(|| {
-                    usize::try_from(slot_idx)
-                        .ok()?
-                        .checked_mul(RESOURCE_SLOT_BYTES)
-                })
-                .flatten()
-                .and_then(|off| {
-                    self.heap
-                        .raw_heap_shadow
-                        .get(off..off + RESOURCE_SLOT_BYTES)
-                })
-                .and_then(|slice| <[u8; RESOURCE_SLOT_BYTES]>::try_from(slice).ok());
-            if let Some(raw) = raw {
+            if let Some(raw) = self.shadow_slot_bytes(slot_idx, slot_limit) {
                 self.apply_raw_slot(slot_idx, raw);
             } else {
                 evict_set_key(&mut self.heap.unresolved_guest_slots, &slot_idx);
+            }
+        }
+    }
+
+    fn retry_imperfect_tsharps(&mut self, slot_limit: u32) {
+        if self.heap.imperfect_tsharp_slots.is_empty() {
+            return;
+        }
+        let pending: Vec<(u32, u64)> = self
+            .heap
+            .imperfect_tsharp_slots
+            .iter()
+            .map(|(&slot, &va)| (slot, va))
+            .collect();
+        for (slot_idx, gpu_va) in pending {
+            if !self.va_map.entries_at(gpu_va).any(|_| true) {
+                continue;
+            }
+            if let Some(raw) = self.shadow_slot_bytes(slot_idx, slot_limit) {
+                self.apply_raw_slot(slot_idx, raw);
+            } else {
+                evict_map_key(&mut self.heap.imperfect_tsharp_slots, &slot_idx);
             }
         }
     }
@@ -358,7 +405,6 @@ pub(super) fn refresh_live_guest_heap(
         image_sync,
         uma_dirty_tracker,
         storage_companions,
-        depth_aliases,
         ..
     } = dev;
     let max_span = heap.cpu_end.saturating_sub(heap.cpu_start);
@@ -409,13 +455,13 @@ pub(super) fn refresh_live_guest_heap(
         raw_uma_pool: raw_uma_heap_buffers,
         image_sync,
         companions: storage_companions,
-        depth_aliases,
     };
     ctx.scan_shadow_va_ranges(total_bytes, &scan_ranges)?;
     ctx.heap.raw_heap_wp_epoch = next_epoch;
     let va_gen = ctx.va_map.generation();
     if va_gen != ctx.heap.last_unresolved_retry_va_gen {
         ctx.retry_unresolved(slot_limit);
+        ctx.retry_imperfect_tsharps(slot_limit);
         ctx.heap.last_unresolved_retry_va_gen = va_gen;
     }
     Ok(())

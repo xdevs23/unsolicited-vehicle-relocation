@@ -66,7 +66,6 @@ pub(in crate::resource_heap_sync) fn refresh_tracked_views_heap(
         raw_uma_heap_buffers,
         image_sync,
         storage_companions,
-        depth_aliases,
         ..
     } = dev;
     let (desired_valid, desired_nulls) = collect_tracked_view_slots(
@@ -92,7 +91,6 @@ pub(in crate::resource_heap_sync) fn refresh_tracked_views_heap(
         raw_uma_pool: raw_uma_heap_buffers,
         image_sync,
         companions: storage_companions,
-        depth_aliases,
     };
     for slot_idx in stale_slots {
         ctx.clear_decoded_slot(slot_idx, false, false);
@@ -104,5 +102,6 @@ pub(in crate::resource_heap_sync) fn refresh_tracked_views_heap(
         ctx.clear_decoded_slot(slot_idx, true, false);
     }
     ctx.heap.unresolved_guest_slots.clear();
+    ctx.heap.imperfect_tsharp_slots.clear();
     ctx.heap.synced_views_generation = Some(*cbv_srv_uav_views_generation);
 }

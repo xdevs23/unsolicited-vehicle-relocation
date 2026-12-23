@@ -30,6 +30,7 @@ use crate::fast_cmd_ops::PipelinedCmdOp;
 use crate::fast_views::FastTableViews;
 use crate::global_va_table::GlobalVaTableState;
 use crate::guids::Guid;
+pub(crate) use crate::image_descriptor_access::FixedImageBindings;
 pub use crate::image_descriptor_access::ImageDescriptorAccess;
 use crate::pso_record::ShaderBytecodeStore;
 use crate::raw_uma_heap_buffers::RawUmaHeapBufferPool;
@@ -96,6 +97,7 @@ pub struct DeviceState {
     pub pipeline_table_slot_limits: HashMap<PipelineHandle, Vec<(u32, u32)>>,
     pub pipeline_sampler_table_slot_limits: HashMap<PipelineHandle, Vec<(u32, u32)>>,
     pub pipeline_inline_samplers: HashMap<PipelineHandle, Vec<InlineSamplerBinding>>,
+    pub pipeline_sampled_image_bindings: HashMap<PipelineHandle, Arc<[u32]>>,
     pub pipeline_storage_image_bindings: HashMap<PipelineHandle, Arc<[u32]>>,
     pub pipeline_uses_sampler_heap: HashMap<PipelineHandle, bool>,
     pub pipeline_uses_resource_heap: HashMap<PipelineHandle, bool>,
@@ -186,6 +188,7 @@ impl DeviceState {
             pipeline_table_slot_limits: HashMap::new(),
             pipeline_sampler_table_slot_limits: HashMap::new(),
             pipeline_inline_samplers: HashMap::new(),
+            pipeline_sampled_image_bindings: HashMap::new(),
             pipeline_storage_image_bindings: HashMap::new(),
             pipeline_uses_sampler_heap: HashMap::new(),
             pipeline_uses_resource_heap: HashMap::new(),
@@ -244,10 +247,17 @@ impl DeviceState {
     }
 
     #[must_use]
-    pub(crate) fn storage_image_bindings(&self, pipeline: PipelineHandle) -> &[u32] {
-        self.pipeline_storage_image_bindings
-            .get(&pipeline)
-            .map_or(&[], AsRef::as_ref)
+    pub(crate) fn fixed_image_bindings(&self, pipeline: PipelineHandle) -> FixedImageBindings<'_> {
+        FixedImageBindings {
+            sampled: self
+                .pipeline_sampled_image_bindings
+                .get(&pipeline)
+                .map_or(&[], AsRef::as_ref),
+            storage: self
+                .pipeline_storage_image_bindings
+                .get(&pipeline)
+                .map_or(&[], AsRef::as_ref),
+        }
     }
 
     #[must_use]

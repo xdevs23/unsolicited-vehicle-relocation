@@ -95,6 +95,7 @@ pub(crate) fn make_resource_heap(dev_handle: u64, num_descriptors: u32) -> Descr
         dirty_resource_slots: HashSet::new(),
         pending_unmaterialized_slots: HashSet::new(),
         unresolved_guest_slots: HashSet::new(),
+        imperfect_tsharp_slots: HashMap::new(),
         synced_views_generation: None,
         raw_heap_shadow_initialized: false,
         raw_heap_wp_epoch: None,
@@ -476,12 +477,8 @@ fn copy_memory_flushes_raw_uma_heap_source_without_bound_resource_heap() {
         uvr_bridge_abi::ComInterfaceId::D3D12CommandAllocator,
         alloc.handle,
     );
-    ok_slot(
-        &module,
-        cmd,
-        10,
-        &[crate::tests::ptr_u64(&raw const alloc_p), 0],
-    );
+    let alloc_ptr = crate::tests::ptr_u64(&raw const alloc_p);
+    ok_slot(&module, cmd, 10, &[alloc_ptr, 0]);
     ok_slot(&module, cmd, 62, &[dst_mem.addr(), raw_va, 64, 0]);
     ok_slot(&module, cmd, 9, &[]);
     submit_list_live(&module, queue, cmd);

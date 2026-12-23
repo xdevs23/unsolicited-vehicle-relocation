@@ -37,9 +37,13 @@ const RED_REPLICATED: [ComponentSwizzle; 4] = [
     ComponentSwizzle::One,
 ];
 
-pub(crate) fn encode_red_tsharp(gpu_va: u64, format: u32) -> [u8; TSHARP_BYTES] {
+pub(crate) fn encode_red_tsharp_sized(
+    gpu_va: u64,
+    format: u32,
+    width: u32,
+    height: u32,
+) -> [u8; TSHARP_BYTES] {
     let addr256 = gpu_va >> 8;
-    let (width, height) = (64u32, 32u32);
     let low = u32::try_from(addr256 & 0xFFFF_FFFF).unwrap_or(0);
     let high = u32::try_from((addr256 >> 32) & 0xFF).unwrap_or(0);
     let words = [
@@ -57,6 +61,10 @@ pub(crate) fn encode_red_tsharp(gpu_va: u64, format: u32) -> [u8; TSHARP_BYTES] 
         *chunk = word.to_le_bytes();
     }
     out
+}
+
+pub(crate) fn encode_red_tsharp(gpu_va: u64, format: u32) -> [u8; TSHARP_BYTES] {
+    encode_red_tsharp_sized(gpu_va, format, 64, 32)
 }
 
 struct RawScene {
@@ -304,9 +312,27 @@ fn heap_tsharp_binds_both_ways_only_when_the_resource_supports_storage() {
 }
 
 #[test]
-fn heap_tsharp_on_depth_samples_depth_and_stores_to_its_companion() {
+fn heap_tsharp_on_depth_stays_sampled_only_unless_uav_only() {
+    for flags in [DSV, DSV | UAV] {
+        let s = RawScene::new(HEAP_MARKER);
+        let depth = s.place(D16_UNORM_S8, flags);
+        s.write_slot(0, TSHARP_R16_UNORM);
+        assert_eq!(image_writes(&s.dispatch()), Vec::new());
+        let created = s.mock.snapshot().created_image_formats;
+        assert!(
+            !created.iter().any(|(_, fmt)| *fmt == PixelFormat::R16Unorm),
+            "raw T# on depth without DENY_SRV must not create R16 companion"
+        );
+        let expected = ResourceHeapSlot::SampledImage {
+            image: s.image_with_format(PixelFormat::D16UnormS8Uint),
+            view: Some(red_view(PixelFormat::R16Unorm, RED_REPLICATED)),
+        };
+        assert_eq!(s.heap_slots(), vec![expected]);
+        s.release(&[depth]);
+    }
+
     let s = RawScene::new(HEAP_MARKER);
-    let depth = s.place(D16_UNORM_S8, DSV);
+    let depth = s.place(D16_UNORM_S8, DSV | UAV | DENY_SRV);
     s.write_slot(0, TSHARP_R16_UNORM);
     assert_eq!(image_writes(&s.dispatch()), Vec::new());
     let expected = ResourceHeapSlot::SampledAndStorageImage {

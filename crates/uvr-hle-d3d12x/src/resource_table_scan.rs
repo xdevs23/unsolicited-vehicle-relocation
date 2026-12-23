@@ -2,7 +2,7 @@
 
 use uvr_gfx_core::RootArgumentLayout;
 
-use crate::state::{CbvSrvUavDescriptor, ObjectTables, RootBindingView};
+use crate::state::{CbvSrvUavDescriptor, FixedImageBindings, ObjectTables, RootBindingView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableScanLimit {
@@ -55,20 +55,20 @@ pub struct ResourceTableScanPlan<'a> {
     root_layout: Option<&'a RootArgumentLayout>,
     table_slot_limits: Option<&'a [(u32, u32)]>,
     legacy_slot_limit: Option<u32>,
-    storage_image_bindings: &'a [u32],
+    image_bindings: FixedImageBindings<'a>,
 }
 
 impl ResourceTableScanPlan<'_> {
-    pub(crate) fn resolve_raw_access(
+    pub(crate) fn route_descriptor(
         self,
         param_idx: u32,
         slot_idx: u32,
         desc: CbvSrvUavDescriptor,
-    ) -> CbvSrvUavDescriptor {
+    ) -> impl Iterator<Item = CbvSrvUavDescriptor> {
         let binding = self.root_layout.map_or(Some(slot_idx), |layout| {
             layout.table_binding(param_idx, slot_idx)
         });
-        desc.resolve_raw_access_at_binding(binding, self.storage_image_bindings)
+        desc.route_at_binding(binding, self.image_bindings)
     }
 
     #[must_use]
@@ -115,7 +115,7 @@ impl ObjectTables {
                 .get(&pipeline)
                 .map(Vec::as_slice),
             legacy_slot_limit: dev.pipeline_descriptor_slots.get(&pipeline).copied(),
-            storage_image_bindings: dev.storage_image_bindings(pipeline),
+            image_bindings: dev.fixed_image_bindings(pipeline),
         })
     }
 }

@@ -22,9 +22,8 @@ use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12DescriptorHeapDesc, descriptor_increment_size,
 };
-use crate::descriptor_mem::{
-    DescriptorSlotState, ResolvedVaTarget, decode_raw_descriptor_bytes_with_va,
-};
+use crate::descriptor_mem::va_target::ResolvedVaTarget;
+use crate::descriptor_mem::{DescriptorSlotState, decode_raw_descriptor_bytes_with_va};
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;

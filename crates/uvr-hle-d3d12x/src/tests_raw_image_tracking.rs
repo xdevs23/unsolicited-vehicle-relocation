@@ -11,8 +11,8 @@ use uvr_runtime_core::CreatedComObject;
 
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12ResourceDesc,
-    descriptor_increment_size,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12ResourceDesc, descriptor_increment_size,
 };
 use crate::descriptor_mem::{
     DescriptorSlotState, DescriptorVaResolver, decode_raw_descriptor_bytes_with_va,
@@ -84,7 +84,7 @@ impl TrackingRig {
         self.dt.create_com_obj(self.dev, 133, &args).handle
     }
 
-    fn set_raw_slot(&mut self, slot: u64, resource_handle: u64) {
+    fn set_slot(&mut self, slot: u64, resource_handle: u64, access: ImageDescriptorAccess) {
         let inc = u64::from(descriptor_increment_size(
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
         ));
@@ -96,11 +96,15 @@ impl TrackingRig {
             cpu,
             Some(CbvSrvUavDescriptor::Image {
                 resource_handle,
-                access: ImageDescriptorAccess::RawTSharp,
+                access,
                 view: None,
             }),
             false,
         );
+    }
+
+    fn set_raw_slot(&mut self, slot: u64, resource_handle: u64) {
+        self.set_slot(slot, resource_handle, ImageDescriptorAccess::RawTSharp);
     }
 
     fn storage_slots(&mut self) -> Vec<(u32, u64)> {
@@ -204,19 +208,107 @@ fn only_raw_images_at_storage_bindings_count_as_definite_writes() {
 }
 
 #[test]
-fn raw_heap_slots_track_storage_capable_resources_including_late_depth_use() {
+fn load_only_tagged_uav_is_not_marked_as_definite_write() {
+    let mut rig = TrackingRig::new();
+    let (loaded, _) = rig.texture(R16_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 1);
+    rig.set_slot(0, loaded, ImageDescriptorAccess::Uav);
+    let layout = RootArgumentLayout::new(vec![RootArgumentKind::DescriptorTable {
+        num_descriptors: Some(1),
+        is_sampler: false,
+    }]);
+    let Some(binding) = layout.table_binding(0, 0) else {
+        panic!("table slot must have a binding");
+    };
+    let digest = ContentDigest::from_bytes([9; 32]);
+    let variant = DrawVariantKey::default();
+    let pipeline = PipelineHandle::new(NonZeroU64::MIN);
+    let dev_handle = rig.dev.handle;
+    if let Some(dev) = rig.dt.tables.devices.get_mut(&dev_handle) {
+        dev.resolved_pipelines
+            .extend([((digest, variant.clone()), pipeline)]);
+        dev.pipeline_sampled_image_bindings
+            .extend([(pipeline, Arc::from([binding]))]);
+    }
+    let root_tables = [(0, rig.gpu_start)];
+    let mut written = WrittenResources::default();
+    collect_uav_writes(
+        &rig.dt.tables,
+        dev_handle,
+        &mut DescriptorTableCache::new(&rig.dt.tables, dev_handle),
+        &PooledRawUmaBindings::default(),
+        RootBindingView {
+            pipeline_digest: digest,
+            variant: &variant,
+            root_views: &[],
+            root_tables: &root_tables,
+            root_signature: None,
+            pso_root_layout: Some(&layout),
+            bound_resource_heap: None,
+        },
+        false,
+        &mut written,
+    );
+    let translated = written.into_translated(Vec::new(), 0, false);
+    assert_eq!(translated.definite_written_images, Vec::new());
+    assert_eq!(translated.written_images, Vec::new());
+}
+
+#[test]
+fn raw_heap_slots_track_only_explicit_storage_writers_and_late_depth_uavs() {
     let mut rig = TrackingRig::new();
     let (plain, _) = rig.texture(R16_UNORM, 0, 1);
     let (unordered, _) = rig.texture(R16_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 2);
-    let (typeless, _) = rig.texture(R16_TYPELESS, 0, 3);
+    let (uav_only, _) = rig.texture(
+        R16_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+        3,
+    );
+    let (typeless, _) = rig.texture(R16_TYPELESS, 0, 4);
     rig.set_raw_slot(0, plain);
     rig.set_raw_slot(1, unordered);
-    rig.set_raw_slot(2, typeless);
-    assert_eq!(rig.storage_slots(), vec![(1, unordered)]);
+    rig.set_raw_slot(2, uav_only);
+    rig.set_raw_slot(3, typeless);
+    assert_eq!(rig.storage_slots(), vec![(2, uav_only)]);
 
     mark_resource_attachment_usage(&mut rig.dt.tables, typeless, true);
     mark_resource_attachment_usage(&mut rig.dt.tables, plain, false);
-    assert_eq!(rig.storage_slots(), vec![(1, unordered), (2, typeless)]);
+    assert_eq!(rig.storage_slots(), vec![(2, uav_only)]);
+
+    rig.set_slot(3, typeless, ImageDescriptorAccess::Uav);
+    assert_eq!(rig.storage_slots(), vec![(2, uav_only), (3, typeless)]);
+}
+
+#[test]
+fn push_definite_image_preserves_last_write_order_at_scale() {
+    let img = |id: u64| {
+        let Some(nz) = NonZeroU64::new(id) else {
+            panic!("non-zero image id required");
+        };
+        ImageHandle::new(nz)
+    };
+    let mut written = WrittenResources::default();
+    for id in [1, 2, 3, 1, 2] {
+        written.push_definite_image(img(id));
+    }
+    let translated = written.into_translated(Vec::new(), 0, false);
+    assert_eq!(
+        translated.definite_written_images,
+        vec![img(3), img(1), img(2)]
+    );
+    assert_eq!(translated.written_images, vec![img(1), img(2), img(3)]);
+
+    let mut scaled = WrittenResources::default();
+    for round in 0..10u64 {
+        for id in 1..=2_000u64 {
+            let shifted = ((id + round * 13) % 2_000) + 1;
+            scaled.push_definite_image(img(shifted));
+        }
+    }
+    let scaled_out = scaled.into_translated(Vec::new(), 0, false);
+    let expected: Vec<ImageHandle> = (1..=2_000u64)
+        .map(|id| img(((id + 9 * 13) % 2_000) + 1))
+        .collect();
+    assert_eq!(scaled_out.definite_written_images, expected);
 }
 
 #[test]
