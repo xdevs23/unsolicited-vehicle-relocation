@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use uvr_actor::{Actor, ConsistentCell, ReactorWaker, ThreadSchedulingClass};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_runtime_core::{
-    AudioBackend, AudioBackendConsumer, AudioBuffer, AudioDemandListener, AudioDemandSource,
-    AudioPacing, CarrierHost, CarrierHostConsumer, ComDispatcher, OUTPUT_CHANNELS, RuntimeError,
+    AudioBackend, AudioBackendConsumer, AudioBuffer, AudioDemandCadence, AudioDemandListener,
+    AudioDemandSource, AudioPacing, CarrierHost, CarrierHostConsumer, ComDispatcher,
+    OUTPUT_CHANNELS, RuntimeError,
 };
 
 use crate::error::HRESULT_S_OK;
@@ -31,21 +32,21 @@ use crate::xaudio2_mixer_reactor::MIXER_DEMAND_SOURCE_ID;
 use crate::xaudio2_render_clock::RenderClock;
 
 #[derive(Clone, Default)]
-struct DeviceLog {
-    source: Option<(u64, Arc<dyn AudioDemandListener>)>,
+pub(super) struct DeviceLog {
+    pub(super) source: Option<(u64, AudioDemandCadence, Arc<dyn AudioDemandListener>)>,
     detached: Vec<u64>,
     activated: Vec<u64>,
     deactivated: Vec<u64>,
     quanta: Vec<(u64, u64, usize)>,
 }
 
-struct DemandingDevice {
-    log: ConsistentCell<DeviceLog>,
+pub(super) struct DemandingDevice {
+    pub(super) log: ConsistentCell<DeviceLog>,
     changed: EventFdWaker,
 }
 
 impl DemandingDevice {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let changed = match EventFdWaker::new() {
             Ok(waker) => waker,
             Err(err) => panic!("device eventfd creation failed: {err}"),
@@ -76,8 +77,14 @@ impl DemandingDevice {
         }
     }
 
-    fn attached_source(&self) -> (u64, Arc<dyn AudioDemandListener>) {
-        self.wait_for(|log| log.source.clone())
+    pub(super) fn attached_source(&self) -> (u64, Arc<dyn AudioDemandListener>) {
+        let (source_id, _, listener) = self.wait_for(|log| log.source.clone());
+        (source_id, listener)
+    }
+
+    pub(super) fn attached_cadence(&self) -> (u64, AudioDemandCadence) {
+        let (source_id, cadence, _) = self.wait_for(|log| log.source.clone());
+        (source_id, cadence)
     }
 }
 
@@ -109,7 +116,13 @@ impl AudioBackend for DemandingDevice {
 
     fn attach_demand_source(&self, source: AudioDemandSource) -> Result<(), RuntimeError> {
         source.listener.pacing_changed(AudioPacing::DeviceDemand);
-        self.update(|log| log.source = Some((source.source_id, Arc::clone(&source.listener))));
+        self.update(|log| {
+            log.source = Some((
+                source.source_id,
+                source.cadence,
+                Arc::clone(&source.listener),
+            ));
+        });
         Ok(())
     }
 

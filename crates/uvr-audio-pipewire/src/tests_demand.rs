@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use uvr_actor::SpscRing;
-use uvr_runtime_core::{AudioDemandListener, AudioDemandSource, AudioPacing};
+use uvr_runtime_core::{AudioDemandCadence, AudioDemandListener, AudioDemandSource, AudioPacing};
 
 use crate::cushion::frames_in;
 use crate::feeder::{MixFeeder, RingFeed};
@@ -117,6 +117,7 @@ impl Simulation {
         self.feeder.attach_source(AudioDemandSource {
             source_id: voice,
             period_frames: PERIOD_FRAMES,
+            cadence: AudioDemandCadence::OnDemand,
             listener: Arc::clone(&event) as Arc<dyn AudioDemandListener>,
         });
         assert!(event.device_paced.load(Ordering::Acquire));

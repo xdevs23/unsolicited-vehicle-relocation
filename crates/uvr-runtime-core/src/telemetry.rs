@@ -129,6 +129,7 @@ pub struct AudioPlaybackTelemetry {
     pub tick_to_submit_us: u64,
     pub late_ticks: u64,
     pub lost_ticks: u64,
+    pub silent_gap_blocks: u64,
 }
 
 pub trait TelemetrySink: Send + Sync {

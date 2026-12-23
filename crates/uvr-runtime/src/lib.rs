@@ -46,6 +46,8 @@ mod tests_guest_clock;
 #[cfg(test)]
 mod tests_monitor;
 #[cfg(test)]
+mod tests_monitor_audio;
+#[cfg(test)]
 mod tests_monitor_hud;
 #[cfg(test)]
 mod tests_monitor_socket;

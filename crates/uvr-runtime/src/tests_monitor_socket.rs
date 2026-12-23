@@ -15,7 +15,7 @@ use serde::Deserialize;
 use uvr_bridge_abi::BridgeStatus;
 use uvr_runtime_core::{
     AudioPlaybackTelemetry, DxMetricKind, DxTraceEvent, IoMetricKind, MissingApiEvent,
-    MissingApiKind, TelemetryConsumerSlot, TelemetrySink,
+    MissingApiKind, TelemetrySink,
 };
 
 use crate::monitor::LiveMonitor;
@@ -41,22 +41,23 @@ struct WireIoTotals {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
-struct WireAudioTotals {
-    underruns: u64,
-    ring_fill_frames: u64,
-    ring_target_frames: u64,
-    tick_to_submit_us: u64,
-    late_ticks: u64,
-    lost_ticks: u64,
+pub(super) struct WireAudioTotals {
+    pub(super) underruns: u64,
+    pub(super) ring_fill_frames: u64,
+    pub(super) ring_target_frames: u64,
+    pub(super) tick_to_submit_us: u64,
+    pub(super) late_ticks: u64,
+    pub(super) lost_ticks: u64,
+    pub(super) silent_gap_blocks: u64,
 }
 
 #[derive(Debug, Deserialize)]
-struct WireMetricsMsg {
+pub(super) struct WireMetricsMsg {
     #[serde(rename = "type")]
     msg_type: String,
     dx: WireDxTotals,
     io: WireIoTotals,
-    audio: WireAudioTotals,
+    pub(super) audio: WireAudioTotals,
     xcrd_inflight: u64,
     dx_trace_dropped: u64,
     missing_api_unique: usize,
@@ -79,7 +80,7 @@ struct WireMissingMsg {
     entries: Vec<PersistedMissingEntry>,
 }
 
-fn connect_client(sock_path: &Path) -> (UnixStream, BufReader<UnixStream>) {
+pub(super) fn connect_client(sock_path: &Path) -> (UnixStream, BufReader<UnixStream>) {
     let writer = match UnixStream::connect(sock_path) {
         Ok(stream) => stream,
         Err(err) => panic!("failed connecting to monitor socket: {err}"),
@@ -94,13 +95,13 @@ fn connect_client(sock_path: &Path) -> (UnixStream, BufReader<UnixStream>) {
     (writer, BufReader::new(reader_stream))
 }
 
-fn write_checked(stream: &mut UnixStream, bytes: &[u8]) {
+pub(super) fn write_checked(stream: &mut UnixStream, bytes: &[u8]) {
     if let Err(err) = stream.write_all(bytes) {
         panic!("failed writing to monitor socket: {err}");
     }
 }
 
-fn read_line_checked(reader: &mut BufReader<UnixStream>) -> String {
+pub(super) fn read_line_checked(reader: &mut BufReader<UnixStream>) -> String {
     let mut line = String::new();
     match reader.read_line(&mut line) {
         Ok(0) => panic!("unexpected EOF from monitor socket"),
@@ -109,11 +110,11 @@ fn read_line_checked(reader: &mut BufReader<UnixStream>) -> String {
     }
 }
 
-fn start_socket_monitor(sock_path: PathBuf) -> Arc<LiveMonitor> {
+pub(super) fn start_socket_monitor(sock_path: PathBuf) -> Arc<LiveMonitor> {
     start_monitor(Some(sock_path), None)
 }
 
-fn close_and_wait_server_eof(writer: UnixStream, mut reader: BufReader<UnixStream>) {
+pub(super) fn close_and_wait_server_eof(writer: UnixStream, mut reader: BufReader<UnixStream>) {
     if let Err(err) = writer.shutdown(Shutdown::Write) {
         panic!("failed shutting down client write half: {err}");
     }
@@ -150,6 +151,7 @@ fn live_monitor_socket_streams_metrics_dx_trace_missing_and_cleans_up() {
         tick_to_submit_us: 1500,
         late_ticks: 2,
         lost_ticks: 1,
+        silent_gap_blocks: 6,
     });
     monitor.record_missing_api(MissingApiEvent {
         module: "custom.dll",
@@ -176,6 +178,7 @@ fn live_monitor_socket_streams_metrics_dx_trace_missing_and_cleans_up() {
             tick_to_submit_us: 1500,
             late_ticks: 2,
             lost_ticks: 1,
+            silent_gap_blocks: 6,
         }
     );
     assert_eq!(initial.xcrd_inflight, 1);
@@ -419,75 +422,6 @@ fn live_monitor_socket_discards_overlong_command_through_newline() {
 
     drop(reader);
     drop(writer);
-    monitor.shutdown();
-    assert!(!sock_path.exists());
-}
-
-#[test]
-fn audio_telemetry_consumer_wires_to_live_monitor_and_serializes_nonzero_updates() {
-    let dir = TempMonitorDir::new("audio_e2e");
-    let sock_path = dir.path.join("monitor.sock");
-    let monitor = start_socket_monitor(sock_path.clone());
-
-    let store = uvr_hle_registry::build_store();
-    let consumers = match store.all::<TelemetryConsumerSlot>() {
-        Ok(list) => list,
-        Err(err) => panic!("failed querying telemetry consumers: {err}"),
-    };
-    assert!(!consumers.is_empty());
-    let sink: Arc<dyn TelemetrySink> = Arc::clone(&monitor) as Arc<dyn TelemetrySink>;
-    for consumer in &consumers {
-        consumer.attach_telemetry(Arc::clone(&sink));
-    }
-
-    let first = AudioPlaybackTelemetry {
-        underruns: 2,
-        ring_fill_frames: 1536,
-        ring_target_frames: 5120,
-        tick_to_submit_us: 8250,
-        late_ticks: 4,
-        lost_ticks: 1,
-    };
-    sink.record_audio_playback(first);
-
-    let (mut writer, mut reader) = connect_client(&sock_path);
-    let msg1: WireMetricsMsg = parse_json(&read_line_checked(&mut reader));
-    assert_eq!(
-        msg1.audio,
-        WireAudioTotals {
-            underruns: 2,
-            ring_fill_frames: 1536,
-            ring_target_frames: 5120,
-            tick_to_submit_us: 8250,
-            late_ticks: 4,
-            lost_ticks: 1,
-        }
-    );
-
-    let updated = AudioPlaybackTelemetry {
-        underruns: 5,
-        ring_fill_frames: 4096,
-        ring_target_frames: 8192,
-        tick_to_submit_us: 12_400,
-        late_ticks: 7,
-        lost_ticks: 2,
-    };
-    sink.record_audio_playback(updated);
-    write_checked(&mut writer, b"snapshot\n");
-    let msg2: WireMetricsMsg = parse_json(&read_line_checked(&mut reader));
-    assert_eq!(
-        msg2.audio,
-        WireAudioTotals {
-            underruns: 5,
-            ring_fill_frames: 4096,
-            ring_target_frames: 8192,
-            tick_to_submit_us: 12_400,
-            late_ticks: 7,
-            lost_ticks: 2,
-        }
-    );
-
-    close_and_wait_server_eof(writer, reader);
     monitor.shutdown();
     assert!(!sock_path.exists());
 }

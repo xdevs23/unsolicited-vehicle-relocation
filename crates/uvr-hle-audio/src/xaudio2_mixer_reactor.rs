@@ -8,7 +8,9 @@ use uvr_actor::{
     ActorHandle, AskError, ConsistentReader, Flow, Intake, OnceInit, ReactorBackend, ReactorHandle,
     ThreadSchedulingClass, WeakActorHandle, WeakReactorHandle, spawn_reactor_with_weak,
 };
-use uvr_runtime_core::{AudioBackend, AudioDemandListener, AudioDemandSource, AudioPacing};
+use uvr_runtime_core::{
+    AudioBackend, AudioDemandCadence, AudioDemandListener, AudioDemandSource, AudioPacing,
+};
 
 use crate::quantum_cadence::{DemandSignal, QuantumCadence};
 use crate::reactor_wake::EventFdWaker;
@@ -102,6 +104,7 @@ impl MixerReactor {
         match backend.attach_demand_source(AudioDemandSource {
             source_id: MIXER_DEMAND_SOURCE_ID,
             period_frames: usize::try_from(WASAPI_OUTPUT_QUANTUM_FRAMES).unwrap_or(usize::MAX),
+            cadence: AudioDemandCadence::OnDemand,
             listener: Arc::new(MixerDemandListener {
                 reactor: self.own_handle.clone(),
                 generation,

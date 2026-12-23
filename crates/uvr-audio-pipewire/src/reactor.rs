@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::time::Instant;
 
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, read, write};
 use uvr_actor::{Flow, ReactorBackend, ReactorWaker, ReplySender, ThreadSchedulingClass};
 use uvr_runtime_core::{AudioDemandSource, AudioPacing, RuntimeError, TelemetrySink};
@@ -149,8 +149,13 @@ impl PipeWireReactor {
         self.feeder.submit(source_id, voices, now, device_clock);
     }
 
+    fn time_until_next_service(&self) -> Option<Timespec> {
+        let deadline = self.feeder.next_service_deadline()?;
+        Timespec::try_from(deadline.saturating_duration_since(Instant::now())).ok()
+    }
+
     fn flush(&mut self) {
-        self.feeder.ring.flush();
+        self.feeder.flush();
         if let Some(feed) = self.transport.feed() {
             feed.meters.begin_flush();
         }
@@ -239,7 +244,8 @@ impl ReactorBackend for PipeWireReactor {
         }
 
         let mut fds = [PollFd::new(&self.wake_fd, PollFlags::IN)];
-        let ready = poll(&mut fds, None).map_err(io::Error::from)?;
+        let ready =
+            poll(&mut fds, self.time_until_next_service().as_ref()).map_err(io::Error::from)?;
         self.wake_armed.store(false, Ordering::Release);
         if ready > 0 {
             let mut counter = [0u8; 8];

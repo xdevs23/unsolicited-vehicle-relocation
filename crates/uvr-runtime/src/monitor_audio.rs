@@ -13,6 +13,7 @@ pub(crate) struct AudioTotals {
     pub(crate) tick_to_submit_us: u64,
     pub(crate) late_ticks: u64,
     pub(crate) lost_ticks: u64,
+    pub(crate) silent_gap_blocks: u64,
 }
 
 impl From<AudioPlaybackTelemetry> for AudioTotals {
@@ -24,6 +25,7 @@ impl From<AudioPlaybackTelemetry> for AudioTotals {
             tick_to_submit_us: playback.tick_to_submit_us,
             late_ticks: playback.late_ticks,
             lost_ticks: playback.lost_ticks,
+            silent_gap_blocks: playback.silent_gap_blocks,
         }
     }
 }

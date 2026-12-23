@@ -13,7 +13,8 @@ use uvr_actor::{
     ReactorHandle, ReplySender, SpawnError, ThreadSchedulingClass, spawn_reactor,
 };
 use uvr_runtime_core::{
-    AudioBackend, AudioDemandSource, AudioPacing, CarrierHost, CarrierVmError, EventLane,
+    AudioBackend, AudioDemandCadence, AudioDemandSource, AudioPacing, CarrierHost, CarrierVmError,
+    EventLane,
 };
 
 use crate::quantum_cadence::{DemandRelay, DemandSignal, QuantumCadence};
@@ -325,11 +326,14 @@ impl QuantumPacer {
         *self.playback.load()
     }
 
-    fn attach_demand(&self, backend: &Arc<dyn AudioBackend>) {
+    fn attach_demand(&self, backend: &Arc<dyn AudioBackend>, started_at: Instant) {
         self.detach_demand();
         match backend.attach_demand_source(AudioDemandSource {
             source_id: self.source_id,
             period_frames: usize::try_from(WASAPI_OUTPUT_QUANTUM_FRAMES).unwrap_or(usize::MAX),
+            cadence: AudioDemandCadence::PeriodPaced {
+                last_tick_at: Some(started_at),
+            },
             listener: Arc::new(DemandRelay::new(self.handle.downgrade())),
         }) {
             Ok(()) => drop(
@@ -364,7 +368,8 @@ impl QuantumPacer {
         {
             eprintln!("uvr-hle-audio: initial WASAPI event signal failed: {err}");
         }
-        self.attach_demand(backend);
+        let started_at = Instant::now();
+        self.attach_demand(backend, started_at);
         Ok(())
     }
 

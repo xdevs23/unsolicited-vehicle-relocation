@@ -21,8 +21,8 @@ pub use api::{
 };
 pub use audio::{
     AudioBackend, AudioBackendConsumer, AudioBackendConsumerSlot, AudioBackendSlot, AudioBuffer,
-    AudioDemandListener, AudioDemandSource, AudioFormat, AudioPacing, OUTPUT_CHANNELS,
-    OUTPUT_SAMPLE_RATE_HZ,
+    AudioDemandCadence, AudioDemandListener, AudioDemandSource, AudioFormat, AudioPacing,
+    OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE_HZ,
 };
 pub use carrier::{
     CarrierHost, CarrierHostConsumer, CarrierHostConsumerSlot, CarrierVmError, EventLane,

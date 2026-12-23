@@ -15,6 +15,12 @@ pub(crate) fn frames_in(elapsed: Duration) -> usize {
     usize::try_from(frames).unwrap_or(usize::MAX)
 }
 
+#[must_use]
+pub(crate) fn playback_time(frames: usize) -> Duration {
+    let frames = u32::try_from(frames).unwrap_or(u32::MAX);
+    Duration::from_secs(1).saturating_mul(frames) / OUTPUT_SAMPLE_RATE_HZ
+}
+
 pub(crate) struct LatencyCushion {
     capacity: usize,
     held_latency: usize,

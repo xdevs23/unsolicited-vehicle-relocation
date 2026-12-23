@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use uvr_registry_core::Capability;
 
@@ -39,9 +40,16 @@ pub trait AudioDemandListener: Send + Sync {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioDemandCadence {
+    OnDemand,
+    PeriodPaced { last_tick_at: Option<Instant> },
+}
+
 pub struct AudioDemandSource {
     pub source_id: u64,
     pub period_frames: usize,
+    pub cadence: AudioDemandCadence,
     pub listener: Arc<dyn AudioDemandListener>,
 }
 

@@ -27,6 +27,9 @@ mod tests_audio_pipeline;
 #[cfg(test)]
 mod tests_chad;
 #[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_demand_cadence;
+#[cfg(test)]
 mod tests_demand_pacing;
 #[cfg(test)]
 mod tests_shape_xma;

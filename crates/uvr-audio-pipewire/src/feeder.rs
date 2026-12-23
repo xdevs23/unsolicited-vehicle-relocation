@@ -13,6 +13,7 @@ use crate::demand::{DemandBoard, FillState};
 use crate::meters::StreamMeters;
 use crate::ring::AudioMixRing;
 use crate::rt_process::{DEFAULT_QUANTUM_FRAMES, RT_RING_CAPACITY, STEREO_CHANNELS, TaggedFrame};
+use crate::silent_gaps::SilentGapMeter;
 
 pub(crate) struct RingFeed {
     pub(crate) pcm_tx: SpscProducer<TaggedFrame>,
@@ -41,6 +42,7 @@ pub(crate) struct MixFeeder {
     demand: DemandBoard,
     active_streams: BTreeSet<u64>,
     cushion: LatencyCushion,
+    silent_gaps: SilentGapMeter,
     mix_buf: Vec<f32>,
 }
 
@@ -52,6 +54,7 @@ impl MixFeeder {
             demand: DemandBoard::new(),
             active_streams: BTreeSet::new(),
             cushion: LatencyCushion::new(RT_RING_CAPACITY.get()),
+            silent_gaps: SilentGapMeter::new(),
             mix_buf: Vec::new(),
         }
     }
@@ -62,6 +65,7 @@ impl MixFeeder {
 
     pub(crate) fn detach_source(&mut self, source_id: u64) {
         self.demand.detach(source_id);
+        self.silent_gaps.forget_source(source_id);
     }
 
     pub(crate) fn activate_stream(&mut self, source_id: u64) {
@@ -70,15 +74,25 @@ impl MixFeeder {
 
     pub(crate) fn deactivate_stream(&mut self, source_id: u64) {
         self.active_streams.retain(|&id| id != source_id);
+        self.silent_gaps.forget_source(source_id);
     }
 
     pub(crate) fn detach_all_sources(&mut self) {
         self.demand.clear();
         self.active_streams.clear();
+        self.silent_gaps.forget_all_sources();
     }
 
     pub(crate) fn set_pacing(&mut self, pacing: AudioPacing) {
+        if self.demand.pacing() != pacing {
+            self.silent_gaps.forget_all_sources();
+        }
         self.demand.set_pacing(pacing);
+    }
+
+    pub(crate) fn flush(&mut self) {
+        self.ring.flush();
+        self.silent_gaps.forget_all_sources();
     }
 
     #[must_use]
@@ -89,6 +103,11 @@ impl MixFeeder {
     #[must_use]
     pub(crate) fn is_live(&self) -> bool {
         self.demand.expects_audio() || !self.active_streams.is_empty() || self.ring.has_audio()
+    }
+
+    #[must_use]
+    pub(crate) fn next_service_deadline(&self) -> Option<Instant> {
+        self.demand.next_tick_deadline()
     }
 
     #[must_use]
@@ -112,10 +131,12 @@ impl MixFeeder {
             .iter()
             .any(|(_, samples)| samples.len() >= STEREO_CHANNELS);
         if has_audio {
+            self.silent_gaps.record_block(source_id, voices, now);
             self.ring.push_source_quantum(source_id, voices);
             self.demand
                 .record_submission(source_id, now, &mut self.cushion);
         } else {
+            self.silent_gaps.forget_source(source_id);
             self.demand
                 .record_empty_quantum(source_id, now, device_clock, &mut self.cushion);
         }
@@ -200,6 +221,7 @@ impl MixFeeder {
                 .unwrap_or(u64::MAX),
             late_ticks: self.demand.late_ticks(),
             lost_ticks: self.demand.lost_ticks(),
+            silent_gap_blocks: self.silent_gaps.gap_blocks(),
         }
     }
 

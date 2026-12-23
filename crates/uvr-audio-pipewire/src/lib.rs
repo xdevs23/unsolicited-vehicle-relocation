@@ -21,6 +21,8 @@ mod reactor;
 mod ring;
 mod rt_process;
 #[forbid(unsafe_code)]
+mod silent_gaps;
+#[forbid(unsafe_code)]
 mod spa;
 #[cfg(test)]
 #[forbid(unsafe_code)]
@@ -33,7 +35,15 @@ mod tests_demand;
 mod tests_demand_regressions;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_demand_sim;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_paced_mixer;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_rt;
+#[forbid(unsafe_code)]
+mod tick_pacer;
 #[forbid(unsafe_code)]
 mod transport;
 
