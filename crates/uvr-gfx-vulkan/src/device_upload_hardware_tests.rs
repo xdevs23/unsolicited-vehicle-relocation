@@ -437,3 +437,6 @@ mod command_slots;
 
 #[path = "image_export_hardware_tests.rs"]
 mod image_export;
+
+#[path = "resource_heap_hardware_tests.rs"]
+mod resource_heap;

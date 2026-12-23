@@ -74,6 +74,16 @@ pub struct ImageViewSpec {
     pub view_kind: Option<ImageViewKind>,
 }
 
+impl ImageViewSpec {
+    #[must_use]
+    pub const fn with_identity_swizzle(self) -> Self {
+        Self {
+            swizzle: [ComponentSwizzle::Identity; 4],
+            ..self
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ImageDesc {
     pub dimension: ImageDimension,

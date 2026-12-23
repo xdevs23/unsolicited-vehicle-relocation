@@ -75,8 +75,33 @@ pub enum ResourceHeapSlot {
     },
     SampledAndStorageImage {
         image: ImageHandle,
+        storage_image: ImageHandle,
         view: Option<ImageViewSpec>,
     },
+}
+
+impl ResourceHeapSlot {
+    #[must_use]
+    pub const fn sampled_image(self) -> Option<ImageHandle> {
+        match self {
+            Self::SampledImage { image, .. } | Self::SampledAndStorageImage { image, .. } => {
+                Some(image)
+            }
+            Self::Empty | Self::Buffer { .. } | Self::StorageImage { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn storage_image(self) -> Option<ImageHandle> {
+        match self {
+            Self::StorageImage { image, .. }
+            | Self::SampledAndStorageImage {
+                storage_image: image,
+                ..
+            } => Some(image),
+            Self::Empty | Self::Buffer { .. } | Self::SampledImage { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

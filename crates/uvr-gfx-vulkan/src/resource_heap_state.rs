@@ -12,6 +12,7 @@ use uvr_gfx_core::{
 
 use crate::error::VulkanError;
 use crate::queue_tickets::QueueTicketSet;
+use crate::resource_heap_slot_images::{HeapImageRef, HeapSlotImages};
 
 #[must_use]
 pub(crate) const fn image_heap_target_layout(
@@ -171,10 +172,8 @@ pub(crate) enum SlotOccupancyChange {
         offset_shift: u32,
     },
     Image {
-        image: ImageHandle,
-        sampled: bool,
-        storage: bool,
-        needs_layout_transition: bool,
+        images: HeapSlotImages,
+        pending_layouts: HeapSlotImages,
     },
 }
 
@@ -186,38 +185,66 @@ pub(crate) struct SlotTransitionActions {
     pub meta_write: Option<[u32; 2]>,
     pub evicted_buffer: Option<BufferHandle>,
     pub inserted_buffer: Option<BufferHandle>,
-    pub refcount_decrement: Option<(ImageHandle, bool, bool)>,
-    pub refcount_increment: Option<(ImageHandle, bool, bool)>,
+    pub evicted_images: HeapSlotImages,
+    pub inserted_images: HeapSlotImages,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SlotRefTarget {
     Buffer(BufferHandle),
-    Image {
-        image: ImageHandle,
-        sampled: bool,
-        storage: bool,
-    },
+    Images(HeapSlotImages),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageOccupant {
+    Vacant,
+    Live(ImageHandle),
+    Destroyed,
+}
+
+impl ImageOccupant {
+    fn new(image: Option<ImageHandle>) -> Self {
+        image.map_or(Self::Vacant, Self::Live)
+    }
+
+    const fn is_occupied(self) -> bool {
+        !matches!(self, Self::Vacant)
+    }
+
+    const fn live(self) -> Option<ImageHandle> {
+        match self {
+            Self::Live(image) => Some(image),
+            Self::Vacant | Self::Destroyed => None,
+        }
+    }
+
+    fn mark_destroyed(&mut self, image: ImageHandle) {
+        if *self == Self::Live(image) {
+            *self = Self::Destroyed;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OccupiedSlot {
     Buffer(BufferHandle),
-    Image {
-        image: ImageHandle,
-        sampled: bool,
-        storage: bool,
+    Images {
+        sampled: ImageOccupant,
+        storage: ImageOccupant,
     },
-    DestroyedResource {
-        had_buffer: bool,
-        had_sampled: bool,
-        had_storage: bool,
-    },
+    DestroyedBuffer,
+}
+
+const fn live_images(sampled: ImageOccupant, storage: ImageOccupant) -> HeapSlotImages {
+    HeapSlotImages {
+        sampled: sampled.live(),
+        storage: storage.live(),
+    }
 }
 
 pub(crate) struct DrainedHeapResources {
     pub buffers: Vec<(BufferHandle, u32)>,
-    pub images: Vec<(ImageHandle, bool, bool)>,
+    pub images: Vec<HeapImageRef>,
 }
 
 #[derive(Default)]
@@ -264,16 +291,11 @@ impl ResourceHeapSlotTracker {
     pub(crate) fn slot_ref_target(&self, index: u32) -> Option<SlotRefTarget> {
         match self.slots.get(&index).copied() {
             Some(OccupiedSlot::Buffer(buffer)) => Some(SlotRefTarget::Buffer(buffer)),
-            Some(OccupiedSlot::Image {
-                image,
-                sampled,
-                storage,
-            }) => Some(SlotRefTarget::Image {
-                image,
-                sampled,
-                storage,
-            }),
-            None | Some(OccupiedSlot::DestroyedResource { .. }) => None,
+            Some(OccupiedSlot::Images { sampled, storage }) => {
+                let images = live_images(sampled, storage);
+                (!images.is_empty()).then_some(SlotRefTarget::Images(images))
+            }
+            None | Some(OccupiedSlot::DestroyedBuffer) => None,
         }
     }
 
@@ -283,36 +305,31 @@ impl ResourceHeapSlotTracker {
         next: SlotOccupancyChange,
     ) -> SlotTransitionActions {
         let prev = self.slots.remove(&index);
-        let (had_buffer, had_sampled, had_storage, evicted_buffer, refcount_decrement) = match prev
-        {
-            None => (false, false, false, None, None),
+        let no_images = HeapSlotImages::default();
+        let (had_buffer, had_sampled, had_storage, evicted_buffer, evicted_images) = match prev {
+            None => (false, false, false, None, no_images),
             Some(OccupiedSlot::Buffer(old_buf)) => {
                 dec_refcount(&mut self.buffer_refcounts, old_buf);
-                (true, false, false, Some(old_buf), None)
+                (true, false, false, Some(old_buf), no_images)
             }
-            Some(OccupiedSlot::Image {
-                image,
-                sampled,
-                storage,
-            }) => {
-                dec_refcount(&mut self.image_refcounts, image);
+            Some(OccupiedSlot::Images { sampled, storage }) => {
+                let images = live_images(sampled, storage);
+                for entry in images.refs() {
+                    dec_refcount(&mut self.image_refcounts, entry.image);
+                }
                 (
                     false,
-                    sampled,
-                    storage,
+                    sampled.is_occupied(),
+                    storage.is_occupied(),
                     None,
-                    Some((image, sampled, storage)),
+                    images,
                 )
             }
-            Some(OccupiedSlot::DestroyedResource {
-                had_buffer,
-                had_sampled,
-                had_storage,
-            }) => (had_buffer, had_sampled, had_storage, None, None),
+            Some(OccupiedSlot::DestroyedBuffer) => (true, false, false, None, no_images),
         };
         let mut actions = SlotTransitionActions {
             evicted_buffer,
-            refcount_decrement,
+            evicted_images,
             ..SlotTransitionActions::default()
         };
 
@@ -338,31 +355,29 @@ impl ResourceHeapSlotTracker {
                 actions.clear_storage_image = had_storage;
             }
             SlotOccupancyChange::Image {
-                image,
-                sampled,
-                storage,
-                needs_layout_transition,
+                images,
+                pending_layouts,
             } => {
                 if had_buffer {
                     actions.clear_buffer = true;
                     actions.meta_write = Some([0, 0]);
                 }
-                actions.clear_sampled_image = had_sampled && !sampled;
-                actions.clear_storage_image = had_storage && !storage;
-                if sampled || storage {
+                actions.clear_sampled_image = had_sampled && images.sampled.is_none();
+                actions.clear_storage_image = had_storage && images.storage.is_none();
+                if !images.is_empty() {
                     self.slots.extend([(
                         index,
-                        OccupiedSlot::Image {
-                            image,
-                            sampled,
-                            storage,
+                        OccupiedSlot::Images {
+                            sampled: ImageOccupant::new(images.sampled),
+                            storage: ImageOccupant::new(images.storage),
                         },
                     )]);
-                    inc_refcount(&mut self.image_refcounts, image);
-                    actions.refcount_increment = Some((image, sampled, storage));
-                    if needs_layout_transition {
-                        self.pending_layout_images.extend([image]);
+                    for entry in images.refs() {
+                        inc_refcount(&mut self.image_refcounts, entry.image);
                     }
+                    actions.inserted_images = images;
+                    self.pending_layout_images
+                        .extend(pending_layouts.refs().map(|entry| entry.image));
                 }
             }
         }
@@ -375,13 +390,8 @@ impl ResourceHeapSlotTracker {
         self.image_refcounts.clear();
         let mut images = Vec::new();
         for (_, slot) in self.slots.drain() {
-            if let OccupiedSlot::Image {
-                image,
-                sampled,
-                storage,
-            } = slot
-            {
-                images.push((image, sampled, storage));
+            if let OccupiedSlot::Images { sampled, storage } = slot {
+                images.extend(live_images(sampled, storage).refs());
             }
         }
         DrainedHeapResources { buffers, images }
@@ -407,11 +417,7 @@ impl ResourceHeapSlotTracker {
         }
         for slot in self.slots.values_mut() {
             if *slot == OccupiedSlot::Buffer(buffer) {
-                *slot = OccupiedSlot::DestroyedResource {
-                    had_buffer: true,
-                    had_sampled: false,
-                    had_storage: false,
-                };
+                *slot = OccupiedSlot::DestroyedBuffer;
             }
         }
     }
@@ -422,18 +428,9 @@ impl ResourceHeapSlotTracker {
             return;
         }
         for slot in self.slots.values_mut() {
-            if let OccupiedSlot::Image {
-                image: slot_image,
-                sampled,
-                storage,
-            } = *slot
-                && slot_image == image
-            {
-                *slot = OccupiedSlot::DestroyedResource {
-                    had_buffer: false,
-                    had_sampled: sampled,
-                    had_storage: storage,
-                };
+            if let OccupiedSlot::Images { sampled, storage } = slot {
+                sampled.mark_destroyed(image);
+                storage.mark_destroyed(image);
             }
         }
     }

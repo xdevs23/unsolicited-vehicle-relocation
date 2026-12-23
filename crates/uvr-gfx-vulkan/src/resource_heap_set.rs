@@ -117,9 +117,9 @@ impl ResourceHeapSetPool {
             }
             buffers.record_tickets(buf_handle, entry.tickets);
         }
-        for (img_handle, sampled, storage) in drained.images {
-            images.record_tickets(img_handle, entry.tickets);
-            if let Err(err) = decrement_image_refs(images, img_handle, sampled, storage)
+        for image_ref in drained.images {
+            images.record_tickets(image_ref.image, entry.tickets);
+            if let Err(err) = decrement_image_refs(images, image_ref)
                 && refcount_err.is_none()
             {
                 refcount_err = Some(err);
@@ -311,9 +311,9 @@ impl ResourceHeapSetPool {
                 }
                 buffers.record_tickets(buf_handle, entry.tickets);
             }
-            for (img_handle, sampled, storage) in drained.images {
-                images.record_tickets(img_handle, entry.tickets);
-                if let Err(err) = decrement_image_refs(images, img_handle, sampled, storage) {
+            for image_ref in drained.images {
+                images.record_tickets(image_ref.image, entry.tickets);
+                if let Err(err) = decrement_image_refs(images, image_ref) {
                     eprintln!("uvr-gfx-vulkan: fallback heap refcount cleanup failed: {err}");
                 }
             }
@@ -332,9 +332,9 @@ impl ResourceHeapSetPool {
                 }
                 buffers.record_tickets(buf_handle, entry.tickets);
             }
-            for (img_handle, sampled, storage) in drained.images {
-                images.record_tickets(img_handle, entry.tickets);
-                if let Err(err) = decrement_image_refs(images, img_handle, sampled, storage) {
+            for image_ref in drained.images {
+                images.record_tickets(image_ref.image, entry.tickets);
+                if let Err(err) = decrement_image_refs(images, image_ref) {
                     eprintln!(
                         "uvr-gfx-vulkan: heap refcount cleanup failed during teardown: {err}"
                     );

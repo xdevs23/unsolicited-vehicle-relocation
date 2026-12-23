@@ -12,6 +12,7 @@ use super::{BufferRecord, BufferTable};
 use crate::image::ImageTable;
 use crate::queue_tickets::QueueTicketSet;
 use crate::resource_heap_commit::apply_slot_changes_atomically;
+use crate::resource_heap_slot_images::HeapSlotImages;
 use crate::resource_heap_state::{ResourceHeapSlotTracker, SlotOccupancyChange, SlotRefTarget};
 use crate::slab::{AllocationBacking, DedicatedBlock, MemoryAllocation};
 
@@ -423,10 +424,11 @@ fn atomic_slot_changes_leave_tracker_and_refcounts_untouched_on_underflow_or_mis
                 (
                     5,
                     SlotOccupancyChange::Image {
-                        image: missing_img,
-                        sampled: true,
-                        storage: false,
-                        needs_layout_transition: false,
+                        images: HeapSlotImages {
+                            sampled: Some(missing_img),
+                            storage: None,
+                        },
+                        pending_layouts: HeapSlotImages::default(),
                     },
                 ),
             ],

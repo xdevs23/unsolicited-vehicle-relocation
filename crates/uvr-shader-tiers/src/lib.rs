@@ -108,6 +108,8 @@ mod tests_snapshot_worker;
 #[cfg(test)]
 mod tests_stage_abi;
 #[cfg(test)]
+mod tests_storage_image_bindings;
+#[cfg(test)]
 mod tests_tier2;
 #[cfg(test)]
 mod tests_tier2_cost_model;

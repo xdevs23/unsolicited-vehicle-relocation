@@ -12,13 +12,15 @@ use crate::buffer::BufferTable;
 use crate::command_descriptor_bind::make_buffer_descriptor_info;
 use crate::command_record::{BufferDescriptorLimits, NullDescriptorSupport};
 use crate::error::VulkanError;
-use crate::image::ImageTable;
+use crate::image::{ImageRecord, ImageTable};
+use crate::image_diagnostics::StorageViewLocation;
 use crate::resource_heap_batch::{
     DescriptorWritePayload, HeapSetKind, PendingHeapWrite, coalesce_descriptor_write_runs,
     for_each_contiguous_meta_run,
 };
 use crate::resource_heap_commit::apply_slot_changes_atomically;
 use crate::resource_heap_raw::ResourceHeapSetEntry;
+use crate::resource_heap_slot_images::HeapSlotImages;
 use crate::resource_heap_state::{
     SlotOccupancyChange, buffer_descriptor_offset_shift, collect_occupied_overwrite_wait_tickets,
     compute_meta_flush_span, validate_resource_heap_index,
@@ -34,12 +36,27 @@ enum ResolvedSlotUpdate {
         offset_shift: u32,
     },
     Image {
-        image: ImageHandle,
-        sampled_view: Option<vk::ImageView>,
-        storage_view: Option<vk::ImageView>,
-        target_layout: vk::ImageLayout,
-        needs_layout_transition: bool,
+        sampled: Option<ResolvedHeapImageView>,
+        storage: Option<ResolvedHeapImageView>,
     },
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedHeapImageView {
+    image: ImageHandle,
+    view: vk::ImageView,
+    layout: vk::ImageLayout,
+    needs_layout_transition: bool,
+}
+
+impl ResolvedHeapImageView {
+    const fn descriptor_info(self) -> vk::DescriptorImageInfo {
+        vk::DescriptorImageInfo {
+            sampler: vk::Sampler::null(),
+            image_view: self.view,
+            image_layout: self.layout,
+        }
+    }
 }
 
 pub(crate) struct ResourceHeapUpdateContext<'a> {
@@ -65,18 +82,23 @@ fn resolved_to_occupancy_change(item: &ResolvedSlotUpdate) -> SlotOccupancyChang
             element,
             offset_shift,
         },
-        ResolvedSlotUpdate::Image {
-            image,
-            sampled_view,
-            storage_view,
-            needs_layout_transition,
-            ..
-        } => SlotOccupancyChange::Image {
-            image,
-            sampled: sampled_view.is_some(),
-            storage: storage_view.is_some(),
-            needs_layout_transition,
-        },
+        ResolvedSlotUpdate::Image { sampled, storage } => {
+            let pending_image = |resolved: Option<ResolvedHeapImageView>| {
+                resolved
+                    .filter(|entry| entry.needs_layout_transition)
+                    .map(|entry| entry.image)
+            };
+            SlotOccupancyChange::Image {
+                images: HeapSlotImages {
+                    sampled: sampled.map(|entry| entry.image),
+                    storage: storage.map(|entry| entry.image),
+                },
+                pending_layouts: HeapSlotImages {
+                    sampled: pending_image(sampled),
+                    storage: pending_image(storage),
+                },
+            }
+        }
     }
 }
 
@@ -94,23 +116,61 @@ fn resolve_optional_heap_view(
     }
 }
 
+fn resolved_heap_image_view(
+    record: &ImageRecord,
+    image: ImageHandle,
+    view: vk::ImageView,
+) -> ResolvedHeapImageView {
+    let layout = record.heap_target_layout();
+    ResolvedHeapImageView {
+        image,
+        view,
+        layout,
+        needs_layout_transition: record.current_layout != layout,
+    }
+}
+
+fn resolve_heap_sampled_view(
+    ctx: &mut ResourceHeapUpdateContext<'_>,
+    image: ImageHandle,
+    view: Option<ImageViewSpec>,
+) -> Result<Option<ResolvedHeapImageView>, VulkanError> {
+    let expected_view_kind = view.and_then(|v| v.view_kind);
+    let record = ctx.images.get_mut(image)?;
+    let sampled_view = resolve_optional_heap_view(record.get_or_create_sampled_view(
+        ctx.device,
+        image,
+        view,
+        None,
+        expected_view_kind,
+    ))?;
+    Ok(sampled_view.map(|view| resolved_heap_image_view(record, image, view)))
+}
+
 fn resolve_heap_storage_view(
     ctx: &mut ResourceHeapUpdateContext<'_>,
     image: ImageHandle,
     view: Option<ImageViewSpec>,
-) -> Result<Option<vk::ImageView>, VulkanError> {
+) -> Result<Option<ResolvedHeapImageView>, VulkanError> {
+    let view = view.map(ImageViewSpec::with_identity_swizzle);
     let expected_view_kind = view.and_then(|v| v.view_kind);
-    let storage_view =
-        resolve_optional_heap_view(ctx.images.get_mut(image)?.get_or_create_storage_view(
-            ctx.device,
+    let record = ctx.images.get_mut(image)?;
+    let storage_view = resolve_optional_heap_view(record.get_or_create_storage_view(
+        ctx.device,
+        image,
+        view,
+        None,
+        expected_view_kind,
+    ))?
+    .map(|view| resolved_heap_image_view(record, image, view));
+    if storage_view.is_none() {
+        ctx.images.note_dropped_storage_view(
+            StorageViewLocation::ResourceHeap,
             image,
             view,
             None,
             expected_view_kind,
-        ))?;
-    if storage_view.is_none() {
-        ctx.images
-            .note_dropped_storage_view(image, view, None, expected_view_kind);
+        );
     }
     Ok(storage_view)
 }
@@ -149,60 +209,22 @@ fn resolve_slot_updates(
                     offset_shift,
                 }
             }
-            ResourceHeapSlot::SampledImage { image, view } => {
-                let img = ctx.images.get_mut(image)?;
-                let expected_view_kind = view.and_then(|v| v.view_kind);
-                let sampled_view = resolve_optional_heap_view(img.get_or_create_sampled_view(
-                    ctx.device,
-                    image,
-                    view,
-                    None,
-                    expected_view_kind,
-                ))?;
-                let target_layout = img.heap_target_layout();
-                let needs_layout_transition = img.current_layout != target_layout;
-                ResolvedSlotUpdate::Image {
-                    image,
-                    sampled_view,
-                    storage_view: None,
-                    target_layout,
-                    needs_layout_transition,
-                }
-            }
-            ResourceHeapSlot::StorageImage { image, view } => {
-                let storage_view = resolve_heap_storage_view(ctx, image, view)?;
-                let img = ctx.images.get(image)?;
-                let target_layout = img.heap_target_layout();
-                let needs_layout_transition = img.current_layout != target_layout;
-                ResolvedSlotUpdate::Image {
-                    image,
-                    sampled_view: None,
-                    storage_view,
-                    target_layout,
-                    needs_layout_transition,
-                }
-            }
-            ResourceHeapSlot::SampledAndStorageImage { image, view } => {
-                let storage_view = resolve_heap_storage_view(ctx, image, view)?;
-                let img = ctx.images.get_mut(image)?;
-                let expected_view_kind = view.and_then(|v| v.view_kind);
-                let sampled_view = resolve_optional_heap_view(img.get_or_create_sampled_view(
-                    ctx.device,
-                    image,
-                    view,
-                    None,
-                    expected_view_kind,
-                ))?;
-                let target_layout = img.heap_target_layout();
-                let needs_layout_transition = img.current_layout != target_layout;
-                ResolvedSlotUpdate::Image {
-                    image,
-                    sampled_view,
-                    storage_view,
-                    target_layout,
-                    needs_layout_transition,
-                }
-            }
+            ResourceHeapSlot::SampledImage { image, view } => ResolvedSlotUpdate::Image {
+                sampled: resolve_heap_sampled_view(ctx, image, view)?,
+                storage: None,
+            },
+            ResourceHeapSlot::StorageImage { image, view } => ResolvedSlotUpdate::Image {
+                sampled: None,
+                storage: resolve_heap_storage_view(ctx, image, view)?,
+            },
+            ResourceHeapSlot::SampledAndStorageImage {
+                image,
+                storage_image,
+                view,
+            } => ResolvedSlotUpdate::Image {
+                storage: resolve_heap_storage_view(ctx, storage_image, view)?,
+                sampled: resolve_heap_sampled_view(ctx, image, view)?,
+            },
         };
         resolved.push((update.index, item));
     }
@@ -329,32 +351,17 @@ fn queue_resolved_slot_write(
                 PendingHeapWrite::Buffer(info),
             )]);
         }
-        ResolvedSlotUpdate::Image {
-            sampled_view,
-            storage_view,
-            target_layout,
-            ..
-        } => {
-            if let Some(view) = sampled_view {
-                pending_writes.extend([(
-                    (HeapSetKind::SampledImage, index),
-                    PendingHeapWrite::Image(
-                        vk::DescriptorImageInfo::default()
-                            .image_view(view)
-                            .image_layout(target_layout),
-                    ),
-                )]);
-            }
-            if let Some(view) = storage_view {
-                pending_writes.extend([(
-                    (HeapSetKind::StorageImage, index),
-                    PendingHeapWrite::Image(
-                        vk::DescriptorImageInfo::default()
-                            .image_view(view)
-                            .image_layout(target_layout),
-                    ),
-                )]);
-            }
+        ResolvedSlotUpdate::Image { sampled, storage } => {
+            let writes = [
+                (HeapSetKind::SampledImage, sampled),
+                (HeapSetKind::StorageImage, storage),
+            ];
+            pending_writes.extend(writes.into_iter().filter_map(|(kind, resolved)| {
+                Some((
+                    (kind, index),
+                    PendingHeapWrite::Image(resolved?.descriptor_info()),
+                ))
+            }));
         }
     }
 }

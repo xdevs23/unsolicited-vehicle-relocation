@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
-
 use ash::vk;
 use uvr_gfx_core::{
     DescriptorBindingKind, DescriptorBindingShape, DescriptorBindingSpec, DescriptorBindingWrite,
@@ -75,32 +73,14 @@ where
     unclaimed
 }
 
-fn next_cycled_matching(
-    pool: &[DescriptorResourceRef],
-    cursor: &mut usize,
-    mut matches: impl FnMut(DescriptorResourceRef) -> bool,
-) -> Option<DescriptorResourceRef> {
-    let len = pool.len();
-    if len == 0 {
-        return None;
-    }
-    for step in 0..len {
-        let idx = cursor.wrapping_add(step) % len;
-        if let Some(&candidate) = pool.get(idx)
-            && matches(candidate)
-        {
-            *cursor = idx.wrapping_add(1);
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 fn next_cycled(
     pool: &[DescriptorResourceRef],
     cursor: &mut usize,
 ) -> Option<DescriptorResourceRef> {
-    next_cycled_matching(pool, cursor, |_| true)
+    let idx = cursor.checked_rem(pool.len())?;
+    let candidate = pool.get(idx).copied()?;
+    *cursor = idx.wrapping_add(1);
+    Some(candidate)
 }
 
 #[must_use]
@@ -212,16 +192,10 @@ pub fn resolve_descriptor_bindings(
     let buffer_pool = build_ordered_pool(writes, &claimed, |write| {
         matches!(write.resource, DescriptorResourceRef::Buffer { .. })
     });
-    let any_image_pool = build_ordered_pool(writes, &claimed, |write| {
-        matches!(write.resource, DescriptorResourceRef::Image { .. })
-    });
     let sampler_pool = build_ordered_pool(writes, &claimed, |write| {
         matches!(write.resource, DescriptorResourceRef::Sampler(_))
     });
-    let mut per_set_image_pools: BTreeMap<u32, (Vec<DescriptorResourceRef>, usize)> =
-        BTreeMap::new();
     let mut buffer_cursor = 0usize;
-    let mut any_image_cursor = 0usize;
     let mut sampler_cursor = 0usize;
 
     let mut resolved = Vec::with_capacity(specs.len());
@@ -230,23 +204,7 @@ pub fn resolve_descriptor_bindings(
             DescriptorBindingKind::UniformBuffer | DescriptorBindingKind::StorageBuffer => {
                 next_cycled(&buffer_pool, &mut buffer_cursor)
             }
-            DescriptorBindingKind::SampledTexture | DescriptorBindingKind::StorageTexture => {
-                let (set_pool, set_cursor) =
-                    per_set_image_pools.entry(spec.set).or_insert_with(|| {
-                        (
-                            build_ordered_pool(writes, &claimed, |write| {
-                                write.set == spec.set
-                                    && matches!(write.resource, DescriptorResourceRef::Image { .. })
-                            }),
-                            0,
-                        )
-                    });
-                let mut matches_spec =
-                    |resource: DescriptorResourceRef| resource_matches_spec(&spec, resource);
-                next_cycled_matching(set_pool, set_cursor, &mut matches_spec).or_else(|| {
-                    next_cycled_matching(&any_image_pool, &mut any_image_cursor, matches_spec)
-                })
-            }
+            DescriptorBindingKind::SampledTexture | DescriptorBindingKind::StorageTexture => None,
             DescriptorBindingKind::Sampler => next_cycled(&sampler_pool, &mut sampler_cursor),
         });
         if let Some(resource) = resource {

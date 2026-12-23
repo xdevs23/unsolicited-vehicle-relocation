@@ -5,13 +5,19 @@ use std::num::NonZeroU64;
 use ash::vk;
 use uvr_gfx_core::{GfxError, ImageHandle, PixelFormat};
 
-use super::{DroppedStorageView, ImageDiagnostics, storage_view_incompatibility};
+use super::{
+    DroppedStorageView, ImageDiagnostics, StorageViewLocation, storage_view_incompatibility,
+};
 use crate::image_views_custom::{ImageViewIncompatibility, ImageViewPlan};
 
 #[test]
-fn dropped_storage_view_is_reported_once_per_format_pair_and_reason() {
+fn dropped_storage_view_is_reported_once_per_location_format_pair_and_reason() {
     let mut diagnostics = ImageDiagnostics::default();
     let dropped = DroppedStorageView {
+        location: StorageViewLocation::FixedBinding {
+            set: 3,
+            binding: 10,
+        },
         resource_format: PixelFormat::D16UnormS8Uint,
         view_format: PixelFormat::R16Unorm,
         reason: ImageViewIncompatibility::MissingUsage,
@@ -19,6 +25,14 @@ fn dropped_storage_view_is_reported_once_per_format_pair_and_reason() {
     assert!(diagnostics.is_first_dropped_storage_view(dropped));
     assert!(!diagnostics.is_first_dropped_storage_view(dropped));
     for other in [
+        DroppedStorageView {
+            location: StorageViewLocation::FixedBinding { set: 3, binding: 5 },
+            ..dropped
+        },
+        DroppedStorageView {
+            location: StorageViewLocation::ResourceHeap,
+            ..dropped
+        },
         DroppedStorageView {
             resource_format: PixelFormat::D32Float,
             ..dropped

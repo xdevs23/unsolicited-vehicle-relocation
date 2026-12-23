@@ -10,6 +10,7 @@ use crate::buffer::BufferTable;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
 use crate::queue_tickets::QueueTicketSet;
+use crate::resource_heap_slot_images::HeapImageRef;
 use crate::resource_heap_state::{
     ResourceHeapSlotTracker, SlotOccupancyChange, SlotRefTarget, SlotTransitionActions,
     decrement_refcount_pair, increment_refcount_pair,
@@ -17,31 +18,24 @@ use crate::resource_heap_state::{
 
 pub(crate) fn decrement_image_refs(
     images: &mut ImageTable,
-    handle: ImageHandle,
-    sampled: bool,
-    storage: bool,
+    entry: HeapImageRef,
 ) -> Result<(), VulkanError> {
-    let record = images.get_mut(handle)?;
+    let record = images.get_mut(entry.image)?;
     decrement_refcount_pair(
         &mut record.resource_heap_sampled_refs,
         &mut record.resource_heap_storage_refs,
-        sampled,
-        storage,
+        entry.sampled,
+        entry.storage,
     )
 }
 
-fn increment_image_refs(
-    images: &mut ImageTable,
-    handle: ImageHandle,
-    sampled: bool,
-    storage: bool,
-) -> Result<(), VulkanError> {
-    let record = images.get_mut(handle)?;
+fn increment_image_refs(images: &mut ImageTable, entry: HeapImageRef) -> Result<(), VulkanError> {
+    let record = images.get_mut(entry.image)?;
     increment_refcount_pair(
         &mut record.resource_heap_sampled_refs,
         &mut record.resource_heap_storage_refs,
-        sampled,
-        storage,
+        entry.sampled,
+        entry.storage,
     )
 }
 
@@ -95,13 +89,11 @@ pub(crate) fn validate_slot_changes_refcounts(
                     .checked_sub(1)
                     .ok_or_else(|| VulkanError::from(GfxError::AllocatorStateCorrupted))?;
             }
-            Some(SlotRefTarget::Image {
-                image,
-                sampled,
-                storage,
-            }) => {
-                let (s, u) = sim_image_refs(&mut sim_img_refs, images, image)?;
-                decrement_refcount_pair(s, u, sampled, storage)?;
+            Some(SlotRefTarget::Images(old_images)) => {
+                for entry in old_images.refs() {
+                    let (s, u) = sim_image_refs(&mut sim_img_refs, images, entry.image)?;
+                    decrement_refcount_pair(s, u, entry.sampled, entry.storage)?;
+                }
             }
             None => {}
         }
@@ -115,20 +107,15 @@ pub(crate) fn validate_slot_changes_refcounts(
                 Some(SlotRefTarget::Buffer(buffer))
             }
             SlotOccupancyChange::Image {
-                image,
-                sampled,
-                storage,
-                ..
-            } if sampled || storage => {
-                let (s, u) = sim_image_refs(&mut sim_img_refs, images, image)?;
-                increment_refcount_pair(s, u, sampled, storage)?;
-                Some(SlotRefTarget::Image {
-                    image,
-                    sampled,
-                    storage,
-                })
+                images: new_images, ..
+            } => {
+                for entry in new_images.refs() {
+                    let (s, u) = sim_image_refs(&mut sim_img_refs, images, entry.image)?;
+                    increment_refcount_pair(s, u, entry.sampled, entry.storage)?;
+                }
+                Some(SlotRefTarget::Images(new_images))
             }
-            SlotOccupancyChange::Empty | SlotOccupancyChange::Image { .. } => None,
+            SlotOccupancyChange::Empty => None,
         };
         sim_slots.extend([(index, next_slot)]);
     }
@@ -153,12 +140,12 @@ pub(crate) fn apply_slot_changes_atomically(
         if let Some(new_buf) = actions.inserted_buffer {
             buffers.increment_resource_heap_refs(new_buf)?;
         }
-        if let Some((old_img, old_sampled, old_storage)) = actions.refcount_decrement {
-            images.record_tickets(old_img, heap_tickets);
-            decrement_image_refs(images, old_img, old_sampled, old_storage)?;
+        for entry in actions.evicted_images.refs() {
+            images.record_tickets(entry.image, heap_tickets);
+            decrement_image_refs(images, entry)?;
         }
-        if let Some((new_img, new_sampled, new_storage)) = actions.refcount_increment {
-            increment_image_refs(images, new_img, new_sampled, new_storage)?;
+        for entry in actions.inserted_images.refs() {
+            increment_image_refs(images, entry)?;
         }
         applied.push((index, actions));
     }

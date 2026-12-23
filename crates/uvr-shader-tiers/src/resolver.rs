@@ -409,6 +409,11 @@ impl PipelineResolver for Tier1PipelineResolver {
         self.pipeline_meta(handle, |meta| meta.inline_samplers.clone())
     }
 
+    fn pipeline_fixed_storage_image_bindings(&self, handle: PipelineHandle) -> Vec<u32> {
+        self.pipeline_meta(handle, |meta| meta.fixed_storage_image_bindings.clone())
+            .unwrap_or_default()
+    }
+
     fn pipeline_uses_sampler_heap(&self, handle: PipelineHandle) -> bool {
         self.pipeline_meta(handle, |meta| {
             meta.layout_flags

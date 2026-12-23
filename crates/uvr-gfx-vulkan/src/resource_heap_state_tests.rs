@@ -10,7 +10,7 @@ use uvr_gfx_core::{
 };
 
 use super::{
-    ResourceHeapSlotTracker, SlotOccupancyChange, buffer_descriptor_offset_shift,
+    ResourceHeapSlotTracker, SlotOccupancyChange, SlotRefTarget, buffer_descriptor_offset_shift,
     collect_occupied_overwrite_wait_tickets, compute_meta_flush_span, decrement_refcount_pair,
     image_heap_target_layout, increment_refcount_pair, validate_resource_heap_index,
 };
@@ -19,6 +19,7 @@ use crate::command_record::NullDescriptorSupport;
 use crate::image::ImageTable;
 use crate::queue_tickets::QueueTicketSet;
 use crate::resource_heap_commit::decrement_image_refs;
+use crate::resource_heap_slot_images::{HeapImageRef, HeapSlotImages};
 
 fn raw_element(stride: u32) -> BufferElement {
     let Some(element) = BufferElement::new(stride, BufferFormat::RAW) else {
@@ -39,6 +40,20 @@ fn img(id: u64) -> ImageHandle {
         panic!("test image id must be non-zero");
     };
     ImageHandle::new(nz)
+}
+
+const fn slot_images(sampled: Option<ImageHandle>, storage: Option<ImageHandle>) -> HeapSlotImages {
+    HeapSlotImages { sampled, storage }
+}
+
+fn release_image_refs(
+    refs: &mut HashMap<ImageHandle, (u32, u32)>,
+    released: impl Iterator<Item = HeapImageRef>,
+) {
+    for old in released {
+        let (sampled, storage) = refs.entry(old.image).or_insert((0, 0));
+        assert!(decrement_refcount_pair(sampled, storage, old.sampled, old.storage).is_ok());
+    }
 }
 
 fn ticket(role: QueueRole, raw: u64) -> SubmissionTicket {
@@ -100,13 +115,10 @@ fn slot_tracker_maintains_refcounts_evictions_meta_writes_and_destroyed_tombston
                  index: u32,
                  change: SlotOccupancyChange| {
         let actions = tracker.apply_slot_change(index, change);
-        if let Some((h, s, u)) = actions.refcount_decrement {
-            let entry = refs.entry(h).or_insert((0, 0));
-            assert!(decrement_refcount_pair(&mut entry.0, &mut entry.1, s, u).is_ok());
-        }
-        if let Some((h, s, u)) = actions.refcount_increment {
-            let entry = refs.entry(h).or_insert((0, 0));
-            assert!(increment_refcount_pair(&mut entry.0, &mut entry.1, s, u).is_ok());
+        release_image_refs(refs, actions.evicted_images.refs());
+        for new in actions.inserted_images.refs() {
+            let (sampled, storage) = refs.entry(new.image).or_insert((0, 0));
+            assert!(increment_refcount_pair(sampled, storage, new.sampled, new.storage).is_ok());
         }
         actions
     };
@@ -138,10 +150,8 @@ fn slot_tracker_maintains_refcounts_evictions_meta_writes_and_destroyed_tombston
         &mut refs,
         0,
         SlotOccupancyChange::Image {
-            image: img_a,
-            sampled: true,
-            storage: true,
-            needs_layout_transition: true,
+            images: slot_images(Some(img_a), Some(img_a)),
+            pending_layouts: slot_images(Some(img_a), Some(img_a)),
         },
     );
     assert!(a2.clear_buffer);
@@ -157,15 +167,13 @@ fn slot_tracker_maintains_refcounts_evictions_meta_writes_and_destroyed_tombston
         &mut refs,
         0,
         SlotOccupancyChange::Image {
-            image: img_b,
-            sampled: true,
-            storage: false,
-            needs_layout_transition: false,
+            images: slot_images(Some(img_b), None),
+            pending_layouts: HeapSlotImages::default(),
         },
     );
     assert!(!a3.clear_sampled_image);
     assert!(a3.clear_storage_image);
-    assert_eq!(a3.refcount_decrement, Some((img_a, true, true)));
+    assert_eq!(a3.evicted_images, slot_images(Some(img_a), Some(img_a)));
     assert_eq!(refs.get(&img_a), Some(&(0, 0)));
     assert_eq!(refs.get(&img_b), Some(&(1, 0)));
 
@@ -190,13 +198,65 @@ fn slot_tracker_maintains_refcounts_evictions_meta_writes_and_destroyed_tombston
 
     let drained = tracker.drain_all_resources();
     assert_eq!(drained.buffers, []);
-    assert_eq!(drained.images, vec![(img_b, true, false)]);
-    for (h, s, u) in drained.images {
-        let entry = refs.entry(h).or_insert((0, 0));
-        assert!(decrement_refcount_pair(&mut entry.0, &mut entry.1, s, u).is_ok());
-    }
+    assert_eq!(
+        drained.images,
+        vec![HeapImageRef {
+            image: img_b,
+            sampled: true,
+            storage: false,
+        }]
+    );
+    release_image_refs(&mut refs, drained.images.into_iter());
     assert_eq!(refs.get(&img_b), Some(&(0, 0)));
     assert!(tracker.pending_layout_images().is_empty());
+}
+
+#[test]
+fn slot_with_separate_sampled_and_storage_images_tracks_and_tombstones_each_side() {
+    let mut tracker = ResourceHeapSlotTracker::new();
+    let (depth, companion) = (img(1), img(2));
+    let split = slot_images(Some(depth), Some(companion));
+    let inserted = tracker.apply_slot_change(
+        0,
+        SlotOccupancyChange::Image {
+            images: split,
+            pending_layouts: slot_images(None, Some(companion)),
+        },
+    );
+    let refs: Vec<HeapImageRef> = inserted.inserted_images.refs().collect();
+    assert_eq!(
+        refs,
+        vec![
+            HeapImageRef {
+                image: depth,
+                sampled: true,
+                storage: false,
+            },
+            HeapImageRef {
+                image: companion,
+                sampled: false,
+                storage: true,
+            },
+        ]
+    );
+    assert!(tracker.contains_image(depth) && tracker.contains_image(companion));
+    assert!(!tracker.pending_layout_images().contains(&depth));
+    assert!(tracker.pending_layout_images().contains(&companion));
+
+    tracker.on_image_destroyed(companion);
+    assert_eq!(
+        tracker.slot_ref_target(0),
+        Some(SlotRefTarget::Images(slot_images(Some(depth), None)))
+    );
+    let replaced = tracker.apply_slot_change(
+        0,
+        SlotOccupancyChange::Image {
+            images: slot_images(Some(depth), None),
+            pending_layouts: HeapSlotImages::default(),
+        },
+    );
+    assert!(replaced.clear_storage_image && !replaced.clear_sampled_image);
+    assert_eq!(replaced.evicted_images, slot_images(Some(depth), None));
 }
 
 #[test]
@@ -353,7 +413,15 @@ fn offset_shift_coalesced_meta_flush_span_and_refcount_errors_are_exact() {
     let mut empty_images = ImageTable::new();
     let missing = img(99);
     assert_eq!(
-        decrement_image_refs(&mut empty_images, missing, true, false).map_err(GfxError::from),
+        decrement_image_refs(
+            &mut empty_images,
+            HeapImageRef {
+                image: missing,
+                sampled: true,
+                storage: false,
+            },
+        )
+        .map_err(GfxError::from),
         Err(GfxError::InvalidImageHandle { handle: missing })
     );
 }

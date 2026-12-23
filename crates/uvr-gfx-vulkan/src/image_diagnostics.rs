@@ -15,7 +15,14 @@ use crate::image_export::ImageExportIncompatibility;
 use crate::image_views_custom::{ImageViewIncompatibility, ImageViewPlan};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum StorageViewLocation {
+    FixedBinding { set: u32, binding: u32 },
+    ResourceHeap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct DroppedStorageView {
+    location: StorageViewLocation,
     resource_format: PixelFormat,
     view_format: PixelFormat,
     reason: ImageViewIncompatibility,
@@ -72,6 +79,7 @@ pub(crate) fn storage_view_incompatibility(
 impl ImageTable {
     pub(crate) fn note_dropped_storage_view(
         &mut self,
+        location: StorageViewLocation,
         image: ImageHandle,
         view: Option<ImageViewSpec>,
         expected_component: Option<ImageComponentType>,
@@ -86,6 +94,7 @@ impl ImageTable {
         };
         let resource_format = record.pixel_format;
         let dropped = DroppedStorageView {
+            location,
             resource_format,
             view_format: view
                 .map(|spec| spec.format)
@@ -95,8 +104,8 @@ impl ImageTable {
         };
         if self.diagnostics.is_first_dropped_storage_view(dropped) {
             eprintln!(
-                "uvr-gfx-vulkan: storage image binding dropped: resource_format={:?} view_format={:?} reason={:?}",
-                dropped.resource_format, dropped.view_format, dropped.reason
+                "uvr-gfx-vulkan: storage image binding dropped: location={:?} resource_format={:?} view_format={:?} reason={:?}",
+                dropped.location, dropped.resource_format, dropped.view_format, dropped.reason
             );
         }
     }
@@ -128,6 +137,10 @@ impl ImageTable {
             });
             if !is_bound {
                 self.note_dropped_storage_view(
+                    StorageViewLocation::FixedBinding {
+                        set: spec.set,
+                        binding: spec.binding,
+                    },
                     image,
                     view,
                     spec.image_component_type,

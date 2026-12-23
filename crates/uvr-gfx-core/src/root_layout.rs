@@ -2,6 +2,7 @@
 
 use crate::pipeline::PipelineStageMask;
 
+pub const STORAGE_IMAGE_SET: u32 = 3;
 pub const SAMPLER_HEAP_DESCRIPTOR_SET: u32 = 4;
 pub const SAMPLER_HEAP_BINDING: u32 = 0;
 pub const D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE: u32 = 2048;

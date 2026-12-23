@@ -79,6 +79,7 @@ mod resource_heap_batch;
 mod resource_heap_commit;
 mod resource_heap_raw;
 mod resource_heap_set;
+mod resource_heap_slot_images;
 mod resource_heap_state;
 mod resource_heap_update;
 mod sampler;

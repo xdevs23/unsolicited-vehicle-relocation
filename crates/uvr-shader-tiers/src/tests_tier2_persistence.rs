@@ -442,6 +442,7 @@ fn prewarmed_pipeline_with_stored_tier2_winner_stays_unpublished_until_first_use
                 table_slot_limits: Vec::new(),
                 sampler_table_slot_limits: Vec::new(),
                 inline_samplers: Vec::new(),
+                fixed_storage_image_bindings: Vec::new(),
                 layout_flags: PipelineLayoutFlags::empty(),
                 compute_workgroup_size: Some([32, 1, 1]),
             },
