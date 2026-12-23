@@ -9,6 +9,7 @@ use uvr_gfx_core::{
 };
 
 use crate::error::D3D12XError;
+use crate::image_descriptor_access::ImageDescriptorAccess;
 use crate::queue_ops_query::QueryType;
 use crate::state::{CommandListState, ObjectMeta};
 
@@ -209,7 +210,7 @@ pub enum CbvSrvUavDescriptor {
     },
     Image {
         resource_handle: u64,
-        is_uav: bool,
+        access: ImageDescriptorAccess,
         view: Option<ImageViewSpec>,
     },
 }

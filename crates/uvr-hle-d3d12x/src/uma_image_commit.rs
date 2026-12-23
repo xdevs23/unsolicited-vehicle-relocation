@@ -3,7 +3,10 @@
 use uvr_gfx_core::ImageHandle;
 
 use super::{ImageDigestCommit, ImageUnreadableCommit};
-use crate::state::{CbvSrvUavDescriptor, DeviceState, ImageSyncState, ObjectTables, evict_set_key};
+use crate::state::{
+    CbvSrvUavDescriptor, DeviceState, ImageDescriptorAccess, ImageSyncState, ObjectTables,
+    evict_set_key,
+};
 
 fn forget_uploaded_digests(sync: &mut ImageSyncState) {
     sync.last_uma_image_digest = None;
@@ -110,7 +113,7 @@ fn requeue_image_in_descriptor_heaps(tables: &mut ObjectTables, dev_handle: u64,
             for &slot_idx in slots {
                 if let Some(&CbvSrvUavDescriptor::Image {
                     resource_handle,
-                    is_uav: false,
+                    access: ImageDescriptorAccess::Srv | ImageDescriptorAccess::RawTSharp,
                     ..
                 }) = heap.decoded_guest_slots.get(&slot_idx)
                 {

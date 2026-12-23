@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::resource_heap_sync::collect_resource_heap_handles;
 use crate::state::{
-    CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, RecordedIndirectTarget, RootBindingView,
-    RootViewSource,
+    CbvSrvUavDescriptor, ImageDescriptorAccess, ObjectTables, RecordedCmdOp,
+    RecordedIndirectTarget, RootBindingView, RootViewSource,
 };
 use crate::storage_companion::storage_image_resource;
 
@@ -31,11 +31,11 @@ fn collect_pipeline_source_images(
     desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| {
         if let CbvSrvUavDescriptor::Image {
             resource_handle,
-            is_uav,
+            access,
             ..
         } = desc
         {
-            if is_uav {
+            if access == ImageDescriptorAccess::Uav {
                 uav_refs.push(storage_image_resource(tables, resource_handle));
             } else {
                 out.push(resource_handle);

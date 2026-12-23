@@ -20,7 +20,7 @@ use crate::abi::{
 };
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::guids::IID_ID3D12DEVICE;
-use crate::state::CbvSrvUavDescriptor;
+use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess};
 use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::render_present_tests::ok_slot;
@@ -242,7 +242,7 @@ fn bounded_descriptor_table_scan_skips_non_descriptor_slots_and_reads_following_
             1,
             CbvSrvUavDescriptor::Image {
                 resource_handle: tex.handle,
-                is_uav: false,
+                access: ImageDescriptorAccess::Srv,
                 view: None,
             }
         )]

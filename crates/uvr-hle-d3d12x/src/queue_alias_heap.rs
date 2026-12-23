@@ -36,28 +36,16 @@ pub(super) fn collect_heap_images(
         let Some(slots) = heap.image_to_synced_slots.get(&image) else {
             continue;
         };
-        let has = |pred: fn(&ResourceHeapSlot) -> bool| {
+        let binds_image_as = |bound_image: fn(ResourceHeapSlot) -> Option<ImageHandle>| {
             slots
                 .iter()
-                .filter_map(|slot| heap.synced_resources.get(slot))
-                .any(pred)
+                .filter_map(|slot| heap.synced_resources.get(slot).copied())
+                .any(|slot| bound_image(slot) == Some(image))
         };
-        if has(|s| {
-            matches!(
-                s,
-                ResourceHeapSlot::SampledImage { .. }
-                    | ResourceHeapSlot::SampledAndStorageImage { .. }
-            )
-        }) {
+        if binds_image_as(ResourceHeapSlot::sampled_image) {
             out.sampled.push(image);
         }
-        if has(|s| {
-            matches!(
-                s,
-                ResourceHeapSlot::StorageImage { .. }
-                    | ResourceHeapSlot::SampledAndStorageImage { .. }
-            )
-        }) {
+        if binds_image_as(ResourceHeapSlot::storage_image) {
             out.storage.push(image);
         }
     }

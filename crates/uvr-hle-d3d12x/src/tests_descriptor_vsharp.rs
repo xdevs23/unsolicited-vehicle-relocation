@@ -28,7 +28,7 @@ use crate::descriptor_mem::{
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::HRESULT_S_OK;
 use crate::guids::IID_ID3D12DEVICE;
-use crate::state::CbvSrvUavDescriptor;
+use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess};
 use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::render_present_tests::{ok_slot, tex2d_desc};
@@ -217,14 +217,13 @@ fn decode_gfx10_vsharp_with_stride_zero_stride_and_vertex_rejection() {
     let va = 0x0000_1234_5678_9000u64;
     let raw_strided = encode_vsharp(va, 16, 30, 0x0002_403C);
 
-    let mapped = decode_raw_descriptor_bytes_with_va(raw_strided, |addr| {
-        assert_eq!(addr, va);
+    let mapped = decode_raw_descriptor_bytes_with_va(raw_strided, |query| {
+        assert_eq!((query.gpu_va, query.image_shape), (va, None));
         Some(ResolvedVaTarget {
             resource_handle: 77,
             offset: 128,
             byte_size: 4096,
             is_image: false,
-            is_uav: false,
             resource_format: uvr_gfx_core::PixelFormat::Unknown,
         })
     });
@@ -321,7 +320,7 @@ fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounde
     };
     let img_entry = CbvSrvUavDescriptor::Image {
         resource_handle: srv_tex.handle,
-        is_uav: false,
+        access: ImageDescriptorAccess::Srv,
         view: None,
     };
     let expected = vec![(1, img_entry), (2, buf_entry(64, 480, 16))];

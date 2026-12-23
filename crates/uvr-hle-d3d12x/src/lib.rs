@@ -69,6 +69,8 @@ mod global_va_table;
 mod guids;
 mod heap_com;
 #[forbid(unsafe_code)]
+mod image_descriptor_access;
+#[forbid(unsafe_code)]
 mod module_dispatch;
 mod object_com;
 #[forbid(unsafe_code)]
@@ -142,6 +144,8 @@ mod resource_materialize_batch;
 #[forbid(unsafe_code)]
 mod resource_materialize_ops;
 mod resource_subresource;
+#[forbid(unsafe_code)]
+mod resource_table_scan;
 #[forbid(unsafe_code)]
 mod rootsig;
 #[forbid(unsafe_code)]
@@ -266,6 +270,12 @@ mod tests_pso_metrics;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_queue_sync;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_raw_image_routing;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_raw_image_tracking;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_raw_uma_bound_fixture;

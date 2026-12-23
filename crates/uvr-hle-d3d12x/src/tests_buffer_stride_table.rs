@@ -327,7 +327,6 @@ fn decode_gfx10_vsharp_extracts_stride_for_all_oob_select_modes() {
         offset: 64,
         byte_size: 1024,
         is_image: false,
-        is_uav: false,
         resource_format: uvr_gfx_core::PixelFormat::Unknown,
     };
     let expected_buf = |size, stride| {

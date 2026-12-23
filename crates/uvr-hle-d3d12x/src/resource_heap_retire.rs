@@ -9,9 +9,10 @@ use uvr_gfx_core::{
 
 use super::scan::{RESOURCE_SLOT_BYTES, descriptor_resource_handle};
 use crate::state::{
-    CbvSrvUavDescriptor, DescriptorHeapState, DeviceState, ObjectTables, evict_map_key,
-    evict_set_key,
+    CbvSrvUavDescriptor, DescriptorHeapState, DeviceState, ImageDescriptorAccess, ObjectTables,
+    evict_map_key, evict_set_key,
 };
+use crate::storage_companion::can_bind_as_storage;
 
 fn detach_synced_slot_reverse(heap: &mut DescriptorHeapState, index: u32, prev: ResourceHeapSlot) {
     match prev {
@@ -24,13 +25,18 @@ fn detach_synced_slot_reverse(heap: &mut DescriptorHeapState, index: u32, prev: 
                 }
             }
         }
-        ResourceHeapSlot::SampledImage { image, .. }
-        | ResourceHeapSlot::StorageImage { image, .. }
-        | ResourceHeapSlot::SampledAndStorageImage { image, .. } => {
-            if let Some(indices) = heap.image_to_synced_slots.get_mut(&image) {
-                evict_set_key(indices, &index);
-                if indices.is_empty() {
-                    evict_map_key(&mut heap.image_to_synced_slots, &image);
+        ResourceHeapSlot::SampledImage { .. }
+        | ResourceHeapSlot::StorageImage { .. }
+        | ResourceHeapSlot::SampledAndStorageImage { .. } => {
+            for image in [prev.sampled_image(), prev.storage_image()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(indices) = heap.image_to_synced_slots.get_mut(&image) {
+                    evict_set_key(indices, &index);
+                    if indices.is_empty() {
+                        evict_map_key(&mut heap.image_to_synced_slots, &image);
+                    }
                 }
             }
         }
@@ -52,13 +58,18 @@ pub(super) fn set_synced_slot(heap: &mut DescriptorHeapState, index: u32, slot: 
                 .or_default()
                 .extend([index]);
         }
-        ResourceHeapSlot::SampledImage { image, .. }
-        | ResourceHeapSlot::StorageImage { image, .. }
-        | ResourceHeapSlot::SampledAndStorageImage { image, .. } => {
-            heap.image_to_synced_slots
-                .entry(image)
-                .or_default()
-                .extend([index]);
+        ResourceHeapSlot::SampledImage { .. }
+        | ResourceHeapSlot::StorageImage { .. }
+        | ResourceHeapSlot::SampledAndStorageImage { .. } => {
+            for image in [slot.sampled_image(), slot.storage_image()]
+                .into_iter()
+                .flatten()
+            {
+                heap.image_to_synced_slots
+                    .entry(image)
+                    .or_default()
+                    .extend([index]);
+            }
         }
     }
 }
@@ -90,7 +101,10 @@ pub(crate) fn mark_resource_heap_slots_dirty(
             heap.dirty_resource_slots.extend([slot_idx]);
             if matches!(
                 heap.decoded_guest_slots.get(&slot_idx),
-                Some(CbvSrvUavDescriptor::Image { is_uav: false, .. })
+                Some(CbvSrvUavDescriptor::Image {
+                    access: ImageDescriptorAccess::Srv | ImageDescriptorAccess::RawTSharp,
+                    ..
+                })
             ) {
                 heap.pending_uma_image_resources.extend([resource_handle]);
             }
@@ -98,23 +112,39 @@ pub(crate) fn mark_resource_heap_slots_dirty(
     }
 }
 
-pub(crate) fn mark_resource_heap_uav_companions_pending(
+pub(crate) fn track_resource_heap_storage_slots(
     tables: &mut ObjectTables,
     dev_handle: u64,
     resource_handle: u64,
 ) {
-    let Some(refs) = tables
-        .devices
-        .get(&dev_handle)
-        .and_then(|dev| dev.resource_to_heap_slots.get(&resource_handle))
-    else {
+    let Some(dev) = tables.devices.get(&dev_handle) else {
         return;
     };
+    let Some(refs) = dev.resource_to_heap_slots.get(&resource_handle) else {
+        return;
+    };
+    let binds_storage = tables
+        .resources
+        .get(&resource_handle)
+        .is_some_and(|res| can_bind_as_storage(res, &dev.depth_aliases));
     let targets: Vec<(u64, u32)> = refs.iter().copied().collect();
     for (heap_handle, slot_idx) in targets {
-        if let Some(heap) = tables.descriptor_heaps.get_mut(&heap_handle)
-            && heap.uav_image_slots.contains_key(&slot_idx)
-        {
+        let Some(heap) = tables.descriptor_heaps.get_mut(&heap_handle) else {
+            continue;
+        };
+        let gains_storage = binds_storage
+            && matches!(
+                heap.decoded_guest_slots.get(&slot_idx),
+                Some(CbvSrvUavDescriptor::Image {
+                    access: ImageDescriptorAccess::RawTSharp,
+                    ..
+                })
+            );
+        if gains_storage {
+            heap.uav_image_slots.extend([(slot_idx, resource_handle)]);
+            heap.dirty_resource_slots.extend([slot_idx]);
+        }
+        if heap.uav_image_slots.contains_key(&slot_idx) {
             heap.pending_storage_companion_slots.extend([slot_idx]);
         }
     }

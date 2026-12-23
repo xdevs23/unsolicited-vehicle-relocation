@@ -7,13 +7,12 @@ use uvr_gfx_core::{
     BindDescriptorsOp, BufferHandle, BufferImageCopyOp, ClearDepthStencilOp,
     ClearDepthStencilSubresourceOp, DescriptorBindingWrite, DescriptorResourceRef, DispatchOp,
     DrawOp, ExportImageOp, ImageHandle, ImageSubresourceRange, PipelineHandle, RecordedGpuOp,
-    RenderingPassOp, ScissorOp,
+    RenderingPassOp, STORAGE_IMAGE_SET, ScissorOp,
 };
 
 use super::{WHOLE_IMAGE, insert_alias_exports};
 use crate::abi::D3D12ResourceDesc;
 use crate::depth_color_alias::AliasIdentity;
-use crate::queue_ops_descriptors::STORAGE_IMAGE_SET;
 use crate::state::ObjectTables;
 use crate::tests::direct::DirectTables;
 use crate::tests::render_present_tests::tex2d_desc;

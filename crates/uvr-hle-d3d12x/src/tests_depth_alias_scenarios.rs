@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 
-use uvr_gfx_core::{ImageUsageFlags, PixelFormat, RecordedGpuOp, ResourceHeapSlot};
+use uvr_gfx_core::{
+    ImageUsageFlags, PixelFormat, RecordedGpuOp, ResourceHeapSlot, STORAGE_IMAGE_SET,
+};
 use uvr_runtime_core::ComDispatcher;
 
 use crate::abi::{
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
 };
-use crate::queue_ops_descriptors::STORAGE_IMAGE_SET;
 use crate::srv_decode::{
     D3D12_SRV_DIMENSION_TEXTURE2D, D3D12PlacementUavDescRaw, D3D12UnorderedAccessViewDescRaw,
 };

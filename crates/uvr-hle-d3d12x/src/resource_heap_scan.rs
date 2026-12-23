@@ -1,25 +1,31 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "resource_heap_tracked_views.rs"]
+mod tracked_views;
+
 use std::collections::{HashMap, HashSet};
 
 use uvr_gfx_core::ImageHandle;
 use uvr_runtime_core::PhysicalPageStore;
 
+pub(super) use self::tracked_views::refresh_tracked_views_heap;
 use super::retire::{
     clear_all_decoded_slots, clear_slot_secondary_indices, remove_resource_reverse_ref,
 };
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, descriptor_increment_size};
+use crate::depth_color_alias::DepthColorAliasTracker;
 use crate::descriptor_mem::{
-    DescriptorSlotState, decode_raw_descriptor_bytes_with_va, read_heap_page,
-    read_heap_slot_raw_bytes, resolve_va_target,
+    DescriptorSlotState, DescriptorVaResolver, decode_raw_descriptor_bytes_with_va, read_heap_page,
+    read_heap_slot_raw_bytes,
 };
 use crate::error::D3D12XError;
 use crate::raw_uma_heap_buffers::RawUmaHeapBufferPool;
 use crate::resource_image_upgrade::resource_needs_image_upgrade;
 use crate::state::{
-    CbvSrvUavDescriptor, DescriptorHeapState, DeviceState, ImageSyncState, ResourceState,
-    evict_set_key,
+    CbvSrvUavDescriptor, DescriptorHeapState, DeviceState, ImageDescriptorAccess, ImageSyncState,
+    ResourceState, StorageCompanionMap, evict_set_key,
 };
+use crate::storage_companion::can_bind_as_storage;
 use crate::uma_image_sync::is_pending_uma_image_resource;
 use crate::va_map::GpuVaMap;
 
@@ -53,9 +59,40 @@ struct SlotScanCtx<'a> {
     resources: &'a HashMap<u64, ResourceState>,
     raw_uma_pool: &'a mut RawUmaHeapBufferPool,
     image_sync: &'a HashMap<ImageHandle, ImageSyncState>,
+    companions: &'a StorageCompanionMap,
+    depth_aliases: &'a DepthColorAliasTracker,
 }
 
 impl SlotScanCtx<'_> {
+    fn track_image_slot(
+        &mut self,
+        slot_idx: u32,
+        resource_handle: u64,
+        access: ImageDescriptorAccess,
+    ) {
+        let res = self.resources.get(&resource_handle);
+        let binds_storage = match access {
+            ImageDescriptorAccess::Srv => false,
+            ImageDescriptorAccess::Uav => true,
+            ImageDescriptorAccess::RawTSharp => {
+                res.is_some_and(|r| can_bind_as_storage(r, self.depth_aliases))
+            }
+        };
+        if binds_storage {
+            self.heap
+                .uav_image_slots
+                .extend([(slot_idx, resource_handle)]);
+            self.heap.pending_storage_companion_slots.extend([slot_idx]);
+        }
+        if access != ImageDescriptorAccess::Uav
+            && res.is_some_and(|r| is_pending_uma_image_resource(r, self.image_sync))
+        {
+            self.heap
+                .pending_uma_image_resources
+                .extend([resource_handle]);
+        }
+    }
+
     fn set_decoded_slot(&mut self, slot_idx: u32, desc: CbvSrvUavDescriptor) {
         evict_set_key(&mut self.heap.explicit_null_slots, &slot_idx);
         evict_set_key(&mut self.heap.unresolved_guest_slots, &slot_idx);
@@ -92,16 +129,6 @@ impl SlotScanCtx<'_> {
                     .buffer_slots
                     .extend([(slot_idx, (resource_handle, offset, size))]);
             }
-            CbvSrvUavDescriptor::Image {
-                resource_handle,
-                is_uav: true,
-                ..
-            } => {
-                self.heap
-                    .uav_image_slots
-                    .extend([(slot_idx, resource_handle)]);
-                self.heap.pending_storage_companion_slots.extend([slot_idx]);
-            }
             CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size, .. } => {
                 if self
                     .raw_uma_pool
@@ -113,19 +140,9 @@ impl SlotScanCtx<'_> {
             }
             CbvSrvUavDescriptor::Image {
                 resource_handle,
-                is_uav: false,
+                access,
                 ..
-            } => {
-                if self
-                    .resources
-                    .get(&resource_handle)
-                    .is_some_and(|r| is_pending_uma_image_resource(r, self.image_sync))
-                {
-                    self.heap
-                        .pending_uma_image_resources
-                        .extend([resource_handle]);
-                }
-            }
+            } => self.track_image_slot(slot_idx, resource_handle, access),
         }
         if let Some(res_h) = descriptor_resource_handle(desc) {
             self.reverse
@@ -171,9 +188,12 @@ impl SlotScanCtx<'_> {
             self.clear_decoded_slot(slot_idx, false, false);
             return;
         }
-        let decoded = decode_raw_descriptor_bytes_with_va(raw, |va| {
-            resolve_va_target(self.va_map, self.resources, va)
-        });
+        let va_resolver = DescriptorVaResolver {
+            va_map: self.va_map,
+            resources: self.resources,
+            companions: self.companions,
+        };
+        let decoded = decode_raw_descriptor_bytes_with_va(raw, |query| va_resolver.resolve(query));
         match decoded {
             Some(DescriptorSlotState::Valid(desc)) => self.set_decoded_slot(slot_idx, desc),
             other => {
@@ -337,6 +357,8 @@ pub(super) fn refresh_live_guest_heap(
         raw_uma_heap_buffers,
         image_sync,
         uma_dirty_tracker,
+        storage_companions,
+        depth_aliases,
         ..
     } = dev;
     let max_span = heap.cpu_end.saturating_sub(heap.cpu_start);
@@ -386,6 +408,8 @@ pub(super) fn refresh_live_guest_heap(
         resources,
         raw_uma_pool: raw_uma_heap_buffers,
         image_sync,
+        companions: storage_companions,
+        depth_aliases,
     };
     ctx.scan_shadow_va_ranges(total_bytes, &scan_ranges)?;
     ctx.heap.raw_heap_wp_epoch = next_epoch;
@@ -395,101 +419,4 @@ pub(super) fn refresh_live_guest_heap(
         ctx.heap.last_unresolved_retry_va_gen = va_gen;
     }
     Ok(())
-}
-
-fn collect_tracked_view_slots(
-    heap: &DescriptorHeapState,
-    views: &HashMap<u64, CbvSrvUavDescriptor>,
-    explicit_nulls: &HashSet<u64>,
-    inc: u64,
-    slot_limit: u32,
-) -> (HashMap<u32, CbvSrvUavDescriptor>, HashSet<u32>) {
-    let slot_for = |cpu_handle: u64| -> Option<u32> {
-        if cpu_handle < heap.cpu_start || cpu_handle >= heap.cpu_end {
-            return None;
-        }
-        let offset = cpu_handle - heap.cpu_start;
-        offset
-            .is_multiple_of(inc)
-            .then(|| u32::try_from(offset / inc).ok())
-            .flatten()
-            .filter(|&s| s < slot_limit)
-    };
-    let mut desired_valid = HashMap::new();
-    for (&cpu_handle, &desc) in views {
-        if let Some(slot_idx) = slot_for(cpu_handle) {
-            desired_valid.extend([(slot_idx, desc)]);
-        }
-    }
-    let mut desired_nulls = HashSet::new();
-    for &cpu_handle in explicit_nulls {
-        if let Some(slot_idx) = slot_for(cpu_handle)
-            && !desired_valid.contains_key(&slot_idx)
-        {
-            desired_nulls.extend([slot_idx]);
-        }
-    }
-    (desired_valid, desired_nulls)
-}
-
-pub(super) fn refresh_tracked_views_heap(
-    heap_handle: u64,
-    heap: &mut DescriptorHeapState,
-    dev: &mut DeviceState,
-    resources: &HashMap<u64, ResourceState>,
-    slot_limit: u32,
-) {
-    if heap.synced_views_generation == Some(dev.cbv_srv_uav_views_generation) {
-        return;
-    }
-    let inc = u64::from(descriptor_increment_size(
-        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-    ));
-    if inc == 0 {
-        return;
-    }
-    let DeviceState {
-        va_map,
-        cbv_srv_uav_views,
-        explicit_null_cbv_srv_uav_views,
-        cbv_srv_uav_views_generation,
-        resource_to_heap_slots,
-        raw_uma_heap_buffers,
-        image_sync,
-        ..
-    } = dev;
-    let (desired_valid, desired_nulls) = collect_tracked_view_slots(
-        heap,
-        cbv_srv_uav_views,
-        explicit_null_cbv_srv_uav_views,
-        inc,
-        slot_limit,
-    );
-    let stale_slots: Vec<u32> = heap
-        .decoded_guest_slots
-        .keys()
-        .chain(heap.explicit_null_slots.iter())
-        .copied()
-        .filter(|idx| !desired_valid.contains_key(idx) && !desired_nulls.contains(idx))
-        .collect();
-    let mut ctx = SlotScanCtx {
-        heap_handle,
-        heap,
-        va_map,
-        reverse: resource_to_heap_slots,
-        resources,
-        raw_uma_pool: raw_uma_heap_buffers,
-        image_sync,
-    };
-    for slot_idx in stale_slots {
-        ctx.clear_decoded_slot(slot_idx, false, false);
-    }
-    for (slot_idx, desc) in desired_valid {
-        ctx.set_decoded_slot(slot_idx, desc);
-    }
-    for slot_idx in desired_nulls {
-        ctx.clear_decoded_slot(slot_idx, true, false);
-    }
-    ctx.heap.unresolved_guest_slots.clear();
-    ctx.heap.synced_views_generation = Some(*cbv_srv_uav_views_generation);
 }

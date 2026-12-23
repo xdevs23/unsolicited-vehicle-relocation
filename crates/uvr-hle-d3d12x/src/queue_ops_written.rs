@@ -9,8 +9,8 @@ use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::queue_write_value::PendingValueWrite;
 use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::state::{
-    CbvSrvUavDescriptor, ObjectTables, RecordedDrawState, RootBindingView, RootViewKind,
-    RootViewSource,
+    CbvSrvUavDescriptor, ImageDescriptorAccess, ObjectTables, RecordedDrawState, RootBindingView,
+    RootViewKind, RootViewSource,
 };
 use crate::storage_companion::storage_image_resource;
 
@@ -239,7 +239,7 @@ pub(crate) fn collect_uav_writes(
     desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| match desc {
         CbvSrvUavDescriptor::Image {
             resource_handle,
-            is_uav: true,
+            access: ImageDescriptorAccess::Uav,
             ..
         } => {
             let target = storage_image_resource(tables, resource_handle);

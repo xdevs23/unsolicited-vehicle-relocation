@@ -18,7 +18,7 @@ use crate::abi::{
 };
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::HRESULT_S_OK;
-use crate::state::CbvSrvUavDescriptor;
+use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess};
 use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::MockGpuHandle;
 use crate::tests::render_present_tests::{ok_slot, tex2d_desc};
@@ -385,7 +385,7 @@ fn copy_descriptors_and_simple_copy_live_guest_memory_bytes() {
         },
         CbvSrvUavDescriptor::Image {
             resource_handle: srv_tex.handle,
-            is_uav: false,
+            access: ImageDescriptorAccess::Srv,
             view: None,
         },
     );

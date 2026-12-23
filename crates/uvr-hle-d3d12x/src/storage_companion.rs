@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use uvr_gfx_core::{ImageHandle, ImageViewSpec, PixelFormat};
 
 use crate::abi::{D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12ResourceDesc};
-use crate::depth_color_alias::{AliasAspect, DepthTexelWidth, classify_alias_resource};
+use crate::depth_color_alias::{
+    AliasAspect, DepthColorAliasTracker, DepthTexelWidth, classify_alias_resource,
+};
 use crate::device_resources::create_companion_resource;
 use crate::pso_enums::encode_dxgi_format;
 use crate::resource_heap_sync::mark_resource_heap_slots_dirty;
@@ -77,14 +79,13 @@ pub(crate) fn depth_storage_format(
     }
 }
 
-fn companion_desc(tables: &ObjectTables, res: &ResourceState) -> Option<D3D12ResourceDesc> {
+fn companion_desc(
+    res: &ResourceState,
+    depth_aliases: &DepthColorAliasTracker,
+) -> Option<D3D12ResourceDesc> {
     let shares_depth_image = || {
-        res.gpu_image.is_some_and(|image| {
-            tables
-                .devices
-                .get(&res.device_handle)
-                .is_some_and(|dev| dev.depth_aliases.aspect(image) == Some(AliasAspect::Depth))
-        })
+        res.gpu_image
+            .is_some_and(|image| depth_aliases.aspect(image) == Some(AliasAspect::Depth))
     };
     let used_as_dsv = res.backing_flags.used_as_dsv() || shares_depth_image();
     let format = depth_storage_format(&res.desc, used_as_dsv)?;
@@ -123,6 +124,11 @@ pub(crate) fn resolve_bound_image(
     };
     let image = tables.resources.get(&bound)?.gpu_image?;
     let view = view.map(|spec| {
+        let spec = if is_uav {
+            spec.with_identity_swizzle()
+        } else {
+            spec
+        };
         if bound != resource_handle && spec.format.is_depth_stencil() {
             ImageViewSpec {
                 format: PixelFormat::Unknown,
@@ -135,12 +141,27 @@ pub(crate) fn resolve_bound_image(
     Some((image, view))
 }
 
+fn required_companion(
+    tables: &ObjectTables,
+    resource_handle: u64,
+) -> Option<(u64, D3D12ResourceDesc)> {
+    let res = tables.resources.get(&resource_handle)?;
+    let dev = tables.devices.get(&res.device_handle)?;
+    Some((res.device_handle, companion_desc(res, &dev.depth_aliases)?))
+}
+
 #[must_use]
 pub(crate) fn needs_storage_companion(tables: &ObjectTables, resource_handle: u64) -> bool {
-    tables
-        .resources
-        .get(&resource_handle)
-        .is_some_and(|res| companion_desc(tables, res).is_some())
+    required_companion(tables, resource_handle).is_some()
+}
+
+#[must_use]
+pub(crate) fn can_bind_as_storage(
+    res: &ResourceState,
+    depth_aliases: &DepthColorAliasTracker,
+) -> bool {
+    (res.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
+        || companion_desc(res, depth_aliases).is_some()
 }
 
 pub(crate) fn ensure_storage_companion(
@@ -148,10 +169,7 @@ pub(crate) fn ensure_storage_companion(
     tables: &mut ObjectTables,
     resource_handle: u64,
 ) -> Option<u64> {
-    let (device_handle, desc) = tables
-        .resources
-        .get(&resource_handle)
-        .and_then(|res| Some((res.device_handle, companion_desc(tables, res)?)))?;
+    let (device_handle, desc) = required_companion(tables, resource_handle)?;
     if let Some(dev) = tables.devices.get(&device_handle) {
         if let Some(existing) = dev.storage_companions.companion_of(resource_handle) {
             return Some(existing);

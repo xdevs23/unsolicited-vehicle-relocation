@@ -28,7 +28,7 @@ use crate::pso_abi::D3D12GraphicsPipelineStateDescRaw;
 use crate::srv_decode::{
     D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12ShaderResourceViewDescRaw,
 };
-use crate::state::CbvSrvUavDescriptor;
+use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess};
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
 use crate::tests::render_present_tests::{committed_resource, ok_slot, tex2d_desc};
@@ -235,14 +235,13 @@ fn encode_tsharp(gpu_va: u64, rsrc_type: u32, dst_sel: [u32; 4]) -> [u8; 32] {
 fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
     let img_va = 0x0000_2345_6789_0000u64;
     let raw_tsharp = encode_tsharp(img_va, 9, [1, 1, 1, 4]);
-    let decoded = decode_raw_descriptor_bytes_with_va(raw_tsharp, |va| {
-        assert_eq!(va, img_va);
+    let decoded = decode_raw_descriptor_bytes_with_va(raw_tsharp, |query| {
+        assert_eq!(query.gpu_va, img_va);
         Some(ResolvedVaTarget {
             resource_handle: 55,
             offset: 0,
             byte_size: 0,
             is_image: true,
-            is_uav: false,
             resource_format: PixelFormat::Unknown,
         })
     });
@@ -250,7 +249,7 @@ fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
         decoded,
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
             resource_handle: 55,
-            is_uav: false,
+            access: ImageDescriptorAccess::RawTSharp,
             view: Some(ImageViewSpec {
                 format: PixelFormat::Unknown,
                 swizzle: [
@@ -275,12 +274,11 @@ fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
             offset: 0,
             byte_size: 0,
             is_image: true,
-            is_uav: false,
             resource_format: PixelFormat::Unknown,
         })),
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
             resource_handle: 56,
-            is_uav: false,
+            access: ImageDescriptorAccess::RawTSharp,
             view: None,
         }))
     );
@@ -290,7 +288,6 @@ fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
             offset: 0,
             byte_size: 0,
             is_image: false,
-            is_uav: false,
             resource_format: PixelFormat::Unknown,
         })),
         None
@@ -302,7 +299,6 @@ fn decodes_raw_gfx10_tsharp_image_descriptors_and_rejects_buffers() {
                 offset: 0,
                 byte_size: 0,
                 is_image: true,
-                is_uav: false,
                 resource_format: PixelFormat::Unknown,
             })
         }),

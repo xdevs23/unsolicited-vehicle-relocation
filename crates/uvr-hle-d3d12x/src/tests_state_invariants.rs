@@ -24,7 +24,7 @@ use crate::srv_decode::{
     D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12ShaderResourceViewDescRaw,
     D3D12UnorderedAccessViewDescRaw, decode_shader_4_component_mapping,
 };
-use crate::state::CbvSrvUavDescriptor;
+use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess};
 use crate::tests::render_present_tests::{committed_resource, ok_slot};
 use crate::tests::{make_proxy, ptr_u64};
 use crate::tests_buffer_element::packed_float_element;
@@ -74,7 +74,6 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
             offset: 0,
             byte_size: 0,
             is_image: true,
-            is_uav: true,
             resource_format: PixelFormat::Unknown,
         })
     });
@@ -82,7 +81,7 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
         decoded,
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
             resource_handle: 91,
-            is_uav: true,
+            access: ImageDescriptorAccess::RawTSharp,
             view: Some(ImageViewSpec {
                 format: PixelFormat::Unknown,
                 swizzle: [ComponentSwizzle::Identity; 4],
@@ -106,12 +105,11 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
             offset: 0,
             byte_size: 0,
             is_image: true,
-            is_uav: false,
             resource_format: PixelFormat::Unknown,
         })),
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
             resource_handle: 92,
-            is_uav: false,
+            access: ImageDescriptorAccess::RawTSharp,
             view: None,
         }))
     );

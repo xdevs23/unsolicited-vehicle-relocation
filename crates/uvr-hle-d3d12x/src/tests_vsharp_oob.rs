@@ -74,7 +74,6 @@ fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid()
             offset: 256,
             byte_size: 4096,
             is_image: false,
-            is_uav: false,
             resource_format: uvr_gfx_core::PixelFormat::Unknown,
         })),
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Buffer {

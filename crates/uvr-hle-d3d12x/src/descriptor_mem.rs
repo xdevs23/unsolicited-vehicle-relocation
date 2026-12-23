@@ -3,10 +3,14 @@
 #[path = "descriptor_mem_decode.rs"]
 #[forbid(unsafe_code)]
 mod decode;
+#[path = "descriptor_mem_tsharp.rs"]
+#[forbid(unsafe_code)]
+mod tsharp;
+#[path = "descriptor_mem_va_target.rs"]
+#[forbid(unsafe_code)]
+mod va_target;
 
-use std::collections::HashMap;
-
-use uvr_gfx_core::{PixelFormat, SamplerDesc};
+use uvr_gfx_core::SamplerDesc;
 use uvr_gfx10_desc::encode_gfx10_sampler_descriptor;
 use uvr_guest_mem::{read_bytes, write_bytes, write_unaligned};
 
@@ -14,16 +18,13 @@ use self::decode::TaggedGuestDescriptor;
 #[cfg(test)]
 pub(crate) use self::decode::encode_tagged_descriptor_bytes;
 pub(crate) use self::decode::{
-    DescriptorSlotState, ResolvedVaTarget, SamplerSlotState, decode_raw_descriptor_bytes_with_va,
+    DescriptorSlotState, SamplerSlotState, decode_raw_descriptor_bytes_with_va,
     decode_raw_sampler_bytes,
 };
-use crate::abi::{
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
-};
-use crate::pso_enums::decode_dxgi_format;
-use crate::state::{CbvSrvUavDescriptor, DescriptorHeapState, ResourceState};
-use crate::va_map::GpuVaMap;
+pub(crate) use self::va_target::DescriptorVaResolver;
+#[cfg(test)]
+pub(crate) use self::va_target::ResolvedVaTarget;
+use crate::state::{CbvSrvUavDescriptor, DescriptorHeapState};
 
 /// # Safety
 ///
@@ -108,35 +109,6 @@ pub(crate) unsafe fn write_raw_sampler_bytes(cpu_handle: u64, bytes: [u8; 16]) {
     unsafe { write_raw_slot_bytes(cpu_handle, bytes, "sampler") }
 }
 
-pub(crate) fn resolve_va_target(
-    va_map: &GpuVaMap,
-    resources: &HashMap<u64, ResourceState>,
-    va: u64,
-) -> Option<ResolvedVaTarget> {
-    let (entry, offset) = va_map.resolve(va)?;
-    let (byte_size, is_image, is_uav, resource_format) = resources
-        .get(&entry.resource_handle)
-        .map_or((entry.size, false, false, PixelFormat::Unknown), |res| {
-            let image = res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
-            let uav_only = (res.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
-                && (res.desc.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0;
-            (
-                res.byte_size,
-                image,
-                uav_only,
-                decode_dxgi_format(res.desc.format),
-            )
-        });
-    Some(ResolvedVaTarget {
-        resource_handle: entry.resource_handle,
-        offset,
-        byte_size,
-        is_image,
-        is_uav,
-        resource_format,
-    })
-}
-
 fn read_heap_slot_raw<const N: usize>(
     heap: &DescriptorHeapState,
     cpu_handle: u64,
@@ -172,13 +144,12 @@ pub(crate) fn read_heap_slot_raw_bytes(
 
 pub(crate) fn read_heap_slot_descriptor(
     heap: &DescriptorHeapState,
-    dev_va_map: &GpuVaMap,
-    resources: &HashMap<u64, ResourceState>,
+    va_resolver: DescriptorVaResolver<'_>,
     cpu_handle: u64,
     live_guest_mem: bool,
 ) -> Option<DescriptorSlotState> {
     let bytes = read_heap_slot_raw::<32>(heap, cpu_handle, live_guest_mem)?;
-    decode_raw_descriptor_bytes_with_va(bytes, |va| resolve_va_target(dev_va_map, resources, va))
+    decode_raw_descriptor_bytes_with_va(bytes, |query| va_resolver.resolve(query))
 }
 
 pub(crate) fn read_heap_slot_sampler(

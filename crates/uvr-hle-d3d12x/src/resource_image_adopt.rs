@@ -3,7 +3,7 @@
 use uvr_gfx_core::ImageHandle;
 
 use crate::depth_color_alias::{AliasAspect, AliasIdentity};
-use crate::resource_heap_sync::mark_resource_heap_uav_companions_pending;
+use crate::resource_heap_sync::track_resource_heap_storage_slots;
 use crate::state::ObjectTables;
 
 #[derive(Clone, Copy)]
@@ -39,7 +39,7 @@ pub(crate) fn adopt_image_backing(tables: &mut ObjectTables, adopted: AdoptedIma
         dev.image_sync.entry(image).or_default().gpu_written = true;
     }
     if identity.aspect == AliasAspect::Depth {
-        mark_resource_heap_uav_companions_pending(tables, device_handle, resource_handle);
+        track_resource_heap_storage_slots(tables, device_handle, resource_handle);
     }
 }
 

@@ -11,15 +11,14 @@ use crate::global_va_table::recorded_ops_use_global_va_table;
 use crate::queue_ops_query::collect_copy_memory_unmaterialized;
 use crate::raw_uma_bindings::{BoundRawUmaSlices, raw_descriptor_offset_align};
 use crate::raw_uma_heap_buffers::{UncoveredHeapStaging, materialize_resource_heap_raw_uma_spans};
-use crate::resource_heap_sync::{
-    mark_resource_heap_uav_companions_pending, refresh_bound_resource_heaps,
-};
+use crate::resource_heap_sync::{refresh_bound_resource_heaps, track_resource_heap_storage_slots};
 use crate::resource_image_upgrade::resource_needs_image_upgrade;
 use crate::resource_materialize::ensure_resource_backing_gpu;
 use crate::resource_materialize_batch::materialize_resource_batch;
 use crate::state::{
-    BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp,
-    RecordedDrawState, RecordedIndirectTarget, RootBindingView, RootViewSource,
+    BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, D3D12XInner, ImageDescriptorAccess,
+    ObjectTables, RecordedCmdOp, RecordedDrawState, RecordedIndirectTarget, RootBindingView,
+    RootViewSource,
 };
 use crate::state_services::D3D12XServices;
 use crate::storage_companion::{ensure_storage_companion, needs_storage_companion};
@@ -41,7 +40,7 @@ pub(crate) fn mark_resource_attachment_usage(
         }
     });
     if let Some(dev_handle) = newly_dsv {
-        mark_resource_heap_uav_companions_pending(tables, dev_handle, resource_handle);
+        track_resource_heap_storage_slots(tables, dev_handle, resource_handle);
     }
 }
 
@@ -75,11 +74,11 @@ fn collect_root_binding_resources(
         } => out.handles.push(resource_handle),
         CbvSrvUavDescriptor::Image {
             resource_handle,
-            is_uav,
+            access,
             ..
         } => {
             out.handles.push(resource_handle);
-            if is_uav {
+            if access == ImageDescriptorAccess::Uav {
                 out.storage_images.push(resource_handle);
             }
         }

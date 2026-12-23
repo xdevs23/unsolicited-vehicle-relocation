@@ -5,7 +5,7 @@ use uvr_gfx_core::{ComponentSwizzle, ImageViewSpec, PixelFormat};
 use crate::descriptor_mem::{
     DescriptorSlotState, ResolvedVaTarget, decode_raw_descriptor_bytes_with_va,
 };
-use crate::state::CbvSrvUavDescriptor;
+use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess};
 
 struct TsharpRawParams {
     gpu_va: u64,
@@ -44,7 +44,6 @@ const fn image_target(resource_handle: u64, resource_format: PixelFormat) -> Res
         offset: 0,
         byte_size: 0,
         is_image: true,
-        is_uav: false,
         resource_format,
     }
 }
@@ -69,7 +68,7 @@ fn tsharp_decodes_base_array_at_word4_bit_16_and_ignores_bits_13_to_15() {
         ))),
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
             resource_handle: 101,
-            is_uav: false,
+            access: ImageDescriptorAccess::RawTSharp,
             view: Some(ImageViewSpec {
                 format: PixelFormat::Unknown,
                 swizzle: [ComponentSwizzle::Identity; 4],
@@ -99,7 +98,7 @@ fn tsharp_decodes_base_array_at_word4_bit_16_and_ignores_bits_13_to_15() {
         ))),
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
             resource_handle: 102,
-            is_uav: false,
+            access: ImageDescriptorAccess::RawTSharp,
             view: None,
         }))
     );
@@ -125,7 +124,7 @@ fn tsharp_uses_word5_bits_7_to_4_for_max_mip_fallback_not_array_pitch() {
         ))),
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
             resource_handle: 201,
-            is_uav: false,
+            access: ImageDescriptorAccess::RawTSharp,
             view: None,
         }))
     );
@@ -147,7 +146,7 @@ fn tsharp_uses_word5_bits_7_to_4_for_max_mip_fallback_not_array_pitch() {
         ))),
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
             resource_handle: 202,
-            is_uav: false,
+            access: ImageDescriptorAccess::RawTSharp,
             view: Some(ImageViewSpec {
                 format: PixelFormat::Unknown,
                 swizzle: [ComponentSwizzle::Identity; 4],
@@ -194,7 +193,7 @@ fn assert_tsharp_cases(
             decode_raw_descriptor_bytes_with_va(raw, |_| Some(image_target(handle, res_fmt))),
             Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
                 resource_handle: handle,
-                is_uav: false,
+                access: ImageDescriptorAccess::RawTSharp,
                 view: expected_view,
             }))
         );
@@ -368,7 +367,7 @@ fn tsharp_msaa_descriptors_ignore_sample_count_in_mip_fields() {
         ))),
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
             resource_handle: 401,
-            is_uav: false,
+            access: ImageDescriptorAccess::RawTSharp,
             view: None,
         }))
     );
@@ -390,7 +389,7 @@ fn tsharp_msaa_descriptors_ignore_sample_count_in_mip_fields() {
         ))),
         Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
             resource_handle: 402,
-            is_uav: false,
+            access: ImageDescriptorAccess::RawTSharp,
             view: Some(ImageViewSpec {
                 format: PixelFormat::Unknown,
                 swizzle: [ComponentSwizzle::Identity; 4],

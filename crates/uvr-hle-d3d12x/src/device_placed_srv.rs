@@ -12,11 +12,12 @@ use crate::device_resources::create_placed_uma_resource;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::fast_views::ResourceFastInfo;
 use crate::object_com::{com_err, com_ok};
+use crate::resource_heap_sync::track_resource_heap_storage_slots;
 use crate::srv_decode::{
     BufferViewRange, D3D12PlacementSrvDescRaw, D3D12PlacementUavDescRaw, decode_buffer_srv_range,
     decode_buffer_uav_range, decode_image_srv_view, decode_image_uav_view,
 };
-use crate::state::{CbvSrvUavDescriptor, ObjectTables};
+use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess, ObjectTables};
 use crate::state_services::D3D12XServices;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -164,6 +165,7 @@ fn resolve_or_create_placed_image(
                     heap_flags: res.heap_flags,
                 };
                 tables.fast_views.insert_resource(existing, fast_info);
+                track_resource_heap_storage_slots(tables, device_handle, existing);
             }
         }
         return Ok(existing);
@@ -270,7 +272,7 @@ pub fn handle_create_placed_srv_x(
     };
     let descriptor = Some(CbvSrvUavDescriptor::Image {
         resource_handle,
-        is_uav: false,
+        access: ImageDescriptorAccess::Srv,
         view: Some(view),
     });
     commit_placed_descriptor(
@@ -333,7 +335,7 @@ pub fn handle_create_placed_uav_x(
     };
     let descriptor = Some(CbvSrvUavDescriptor::Image {
         resource_handle,
-        is_uav: true,
+        access: ImageDescriptorAccess::Uav,
         view: Some(view),
     });
     commit_placed_descriptor(

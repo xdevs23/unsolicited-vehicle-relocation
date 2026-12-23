@@ -24,7 +24,7 @@ use crate::srv_decode::{
     D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12PlacementSrvDescRaw,
     D3D12PlacementUavDescRaw, D3D12ShaderResourceViewDescRaw, D3D12UnorderedAccessViewDescRaw,
 };
-use crate::state::CbvSrvUavDescriptor;
+use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess};
 use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::{create_device_with_iid, ptr_u64};
@@ -327,7 +327,7 @@ fn placed_uav_image_reuses_and_upgrades_srv_cached_image_to_storage() {
     );
     let Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
         resource_handle: srv_handle,
-        is_uav: false,
+        access: ImageDescriptorAccess::Srv,
         ..
     })) = decode_slot(&heap_mem, 0)
     else {
@@ -357,7 +357,7 @@ fn placed_uav_image_reuses_and_upgrades_srv_cached_image_to_storage() {
     };
     let expected_uav = CbvSrvUavDescriptor::Image {
         resource_handle: srv_handle,
-        is_uav: true,
+        access: ImageDescriptorAccess::Uav,
         view: Some(expected_view),
     };
     assert_eq!(

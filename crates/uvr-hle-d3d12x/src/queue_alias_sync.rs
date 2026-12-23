@@ -7,13 +7,12 @@ use std::collections::{HashMap, HashSet};
 
 use uvr_gfx_core::{
     BindDescriptorsOp, DescriptorResourceRef, ExportImageOp, ImageHandle, ImageSubresourceRange,
-    PipelineHandle, RecordedGpuOp, ResourceHeapSetHandle,
+    PipelineHandle, RecordedGpuOp, ResourceHeapSetHandle, STORAGE_IMAGE_SET,
 };
 
 use self::heap::{HeapPairedImages, HeapScopeAccess, collect_heap_images};
 
 use crate::depth_color_alias::{AliasGroupKey, AliasGroupUndo, DepthColorAliasTracker};
-use crate::queue_ops_descriptors::STORAGE_IMAGE_SET;
 use crate::state::{DeviceState, ObjectTables};
 
 const WHOLE_IMAGE: ImageSubresourceRange = ImageSubresourceRange {

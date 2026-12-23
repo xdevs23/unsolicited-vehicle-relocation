@@ -30,15 +30,17 @@ use crate::fast_cmd_ops::PipelinedCmdOp;
 use crate::fast_views::FastTableViews;
 use crate::global_va_table::GlobalVaTableState;
 use crate::guids::Guid;
+pub use crate::image_descriptor_access::ImageDescriptorAccess;
 use crate::pso_record::ShaderBytecodeStore;
 use crate::raw_uma_heap_buffers::RawUmaHeapBufferPool;
+pub use crate::resource_table_scan::{TableScanLimit, resource_table_scan_limit, table_scan_limit};
 pub(crate) use crate::state_aux::UmaStagingSlotState;
 pub use crate::state_aux::{
     BlobState, BufferSyncState, CommandSignatureState, DeferredFenceSignal, DescriptorHeapState,
     DeserializerState, FenceState, IndirectActionKind, IndirectArgumentDesc,
     IndirectDiagnosticState, PendingFenceSignal, PipelineState, QueryHeapState,
-    ResourceBackingFlags, RootSignatureState, TableScanLimit, UmaStagingSlot,
-    VersionedDeserializerState, alloc_guest_arena, resource_table_scan_limit, table_scan_limit,
+    ResourceBackingFlags, RootSignatureState, UmaStagingSlot, VersionedDeserializerState,
+    alloc_guest_arena,
 };
 pub use crate::state_inner::D3D12XInner;
 pub use crate::state_ops::{
@@ -94,6 +96,7 @@ pub struct DeviceState {
     pub pipeline_table_slot_limits: HashMap<PipelineHandle, Vec<(u32, u32)>>,
     pub pipeline_sampler_table_slot_limits: HashMap<PipelineHandle, Vec<(u32, u32)>>,
     pub pipeline_inline_samplers: HashMap<PipelineHandle, Vec<InlineSamplerBinding>>,
+    pub pipeline_storage_image_bindings: HashMap<PipelineHandle, Arc<[u32]>>,
     pub pipeline_uses_sampler_heap: HashMap<PipelineHandle, bool>,
     pub pipeline_uses_resource_heap: HashMap<PipelineHandle, bool>,
     pub pipeline_uses_resource_heap_sampled_images: HashMap<PipelineHandle, bool>,
@@ -183,6 +186,7 @@ impl DeviceState {
             pipeline_table_slot_limits: HashMap::new(),
             pipeline_sampler_table_slot_limits: HashMap::new(),
             pipeline_inline_samplers: HashMap::new(),
+            pipeline_storage_image_bindings: HashMap::new(),
             pipeline_uses_sampler_heap: HashMap::new(),
             pipeline_uses_resource_heap: HashMap::new(),
             pipeline_uses_resource_heap_sampled_images: HashMap::new(),
@@ -237,6 +241,13 @@ impl DeviceState {
             }
         }
         self.cbv_srv_uav_views_generation = self.cbv_srv_uav_views_generation.wrapping_add(1);
+    }
+
+    #[must_use]
+    pub(crate) fn storage_image_bindings(&self, pipeline: PipelineHandle) -> &[u32] {
+        self.pipeline_storage_image_bindings
+            .get(&pipeline)
+            .map_or(&[], AsRef::as_ref)
     }
 
     #[must_use]

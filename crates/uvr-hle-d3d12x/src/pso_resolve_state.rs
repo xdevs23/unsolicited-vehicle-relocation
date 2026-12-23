@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use uvr_gfx_core::{
     ContentDigest, DepthStencilFlags, DrawVariantKey, InlineSamplerBinding, PipelineHandle,
@@ -141,6 +142,7 @@ pub(crate) struct ResolvedPipelineEntry {
     pub(crate) table_slot_limits: Option<Vec<(u32, u32)>>,
     pub(crate) sampler_table_slot_limits: Option<Vec<(u32, u32)>>,
     pub(crate) inline_samplers: Option<Vec<InlineSamplerBinding>>,
+    pub(crate) storage_image_bindings: Vec<u32>,
     pub(crate) usage: ResolvedPipelineUsage,
     pub(crate) workgroup_size: Option<[u32; 3]>,
 }
@@ -188,6 +190,10 @@ pub(crate) fn apply_resolved_pipelines_on_tables(
         {
             dev.pipeline_inline_samplers
                 .extend([(entry.handle, inline_samplers)]);
+        }
+        if !entry.storage_image_bindings.is_empty() {
+            dev.pipeline_storage_image_bindings
+                .extend([(entry.handle, Arc::from(entry.storage_image_bindings))]);
         }
         dev.pipeline_uses_sampler_heap.extend([(
             entry.handle,

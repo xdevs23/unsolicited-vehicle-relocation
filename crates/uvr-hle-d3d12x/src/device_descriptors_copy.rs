@@ -11,9 +11,9 @@ use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, descriptor_increment_size,
 };
 use crate::descriptor_mem::{
-    DescriptorSlotState, SamplerSlotState, decode_raw_descriptor_bytes_with_va,
-    decode_raw_sampler_bytes, read_raw_descriptor_bytes, read_raw_sampler_bytes, resolve_va_target,
-    write_raw_descriptor_bytes, write_raw_sampler_bytes,
+    DescriptorSlotState, DescriptorVaResolver, SamplerSlotState,
+    decode_raw_descriptor_bytes_with_va, decode_raw_sampler_bytes, read_raw_descriptor_bytes,
+    read_raw_sampler_bytes, write_raw_descriptor_bytes, write_raw_sampler_bytes,
 };
 use crate::device_descriptors::set_tracked_view;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
@@ -61,6 +61,11 @@ fn copy_cbv_srv_uav_descriptors(
         }
         return Ok(());
     }
+    let va_resolver = DescriptorVaResolver {
+        va_map: &dev.va_map,
+        resources,
+        companions: &dev.storage_companions,
+    };
     let mut snapshot = Vec::new();
     for (&src_h, &dst_h) in src_handles.iter().zip(dst_handles.iter()) {
         snapshot
@@ -73,9 +78,7 @@ fn copy_cbv_srv_uav_descriptors(
             None
         };
         let decoded = raw_bytes.and_then(|bytes| {
-            decode_raw_descriptor_bytes_with_va(bytes, |va| {
-                resolve_va_target(&dev.va_map, resources, va)
-            })
+            decode_raw_descriptor_bytes_with_va(bytes, |query| va_resolver.resolve(query))
         });
         let (view, explicit_null) = match decoded {
             Some(DescriptorSlotState::Valid(desc)) => (Some(desc), false),

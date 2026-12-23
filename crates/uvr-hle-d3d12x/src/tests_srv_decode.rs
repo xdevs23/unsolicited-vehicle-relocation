@@ -14,7 +14,7 @@ use crate::srv_decode::{
     D3D12UnorderedAccessViewDescRaw, decode_image_srv_view, decode_image_uav_view,
     pack_image_view_fields, unpack_image_view_fields,
 };
-use crate::state::CbvSrvUavDescriptor;
+use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess};
 
 #[test]
 fn decodes_and_packs_d3d12_depth_and_stencil_srv_formats() {
@@ -117,7 +117,7 @@ fn decodes_and_round_trips_view_kind_for_srv_uav_and_tagged_guest_descriptors() 
 
         let desc = CbvSrvUavDescriptor::Image {
             resource_handle: 42,
-            is_uav: false,
+            access: ImageDescriptorAccess::Srv,
             view: Some(view),
         };
         let raw_arr = encode_tagged_descriptor_bytes(Some(desc));

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use uvr_gfx_core::{
     BufferElement, BufferHandle, BufferStrideTableEntry, DescriptorBindingWrite,
     DescriptorResourceRef, GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET,
-    InlineSamplerBinding, RootArgumentLayout, SamplerDesc,
+    InlineSamplerBinding, RootArgumentLayout, STORAGE_IMAGE_SET, SamplerDesc,
 };
 
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, descriptor_increment_size};
@@ -13,12 +13,10 @@ use crate::descriptor_mem::{SamplerSlotState, read_heap_slot_sampler};
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::queue_ops_draw::DrawTranslateCtx;
 use crate::state::{
-    BoundRootView, CbvSrvUavDescriptor, DescriptorHeapState, RootViewSource,
+    BoundRootView, CbvSrvUavDescriptor, DescriptorHeapState, ImageDescriptorAccess, RootViewSource,
     resource_table_scan_limit, table_scan_limit,
 };
 use crate::storage_companion::resolve_bound_image;
-
-pub(crate) const STORAGE_IMAGE_SET: u32 = 3;
 
 pub(crate) struct WriteCollector {
     pub(crate) writes: Vec<DescriptorBindingWrite>,
@@ -267,9 +265,10 @@ fn resolve_descriptor_resource(
         }
         CbvSrvUavDescriptor::Image {
             resource_handle,
-            is_uav,
+            access,
             view,
         } => {
+            let is_uav = access == ImageDescriptorAccess::Uav;
             let (image, view) = resolve_bound_image(ctx.tables, resource_handle, is_uav, view)?;
             let set = if is_uav { STORAGE_IMAGE_SET } else { 1 };
             Some((
@@ -336,6 +335,7 @@ pub(crate) struct DescriptorWriteInputs<'a> {
     pub sampler_slot_limit: Option<u32>,
     pub table_slot_limits: Option<&'a [(u32, u32)]>,
     pub sampler_table_slot_limits: Option<&'a [(u32, u32)]>,
+    pub storage_image_bindings: &'a [u32],
     pub uses_sampler_heap: bool,
     pub global_va_table: Option<(BufferHandle, u64)>,
     pub uses_buffer_stride_table: bool,
@@ -345,6 +345,7 @@ fn append_resource_table_entries(
     ctx: DrawTranslateCtx<'_>,
     descriptors: &[(u32, CbvSrvUavDescriptor)],
     table_layout: Option<(&RootArgumentLayout, u32)>,
+    storage_image_bindings: &[u32],
     out: &mut WriteCollector,
 ) {
     for &(slot_idx, desc) in descriptors {
@@ -353,6 +354,7 @@ fn append_resource_table_entries(
         }) else {
             continue;
         };
+        let desc = desc.resolve_raw_access_at_binding(Some(binding), storage_image_bindings);
         if let Some((set, resource, element)) = resolve_descriptor_resource(ctx, desc) {
             out.push_with_element(set, binding, resource, element);
         }
@@ -400,6 +402,7 @@ fn append_root_tables(
                     ctx,
                     descriptors.as_ref(),
                     Some((layout, param_idx)),
+                    inputs.storage_image_bindings,
                     out,
                 );
             }
@@ -408,7 +411,13 @@ fn append_root_tables(
         if let Some(descriptors) = descriptors
             && !descriptors.is_empty()
         {
-            append_resource_table_entries(ctx, descriptors.as_ref(), None, out);
+            append_resource_table_entries(
+                ctx,
+                descriptors.as_ref(),
+                None,
+                inputs.storage_image_bindings,
+                out,
+            );
             continue;
         }
         if let Some(visited) = append_table_samplers(

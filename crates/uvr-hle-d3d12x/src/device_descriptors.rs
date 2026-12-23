@@ -22,7 +22,9 @@ use crate::srv_decode::{
     BufferViewRange, D3D12ShaderResourceViewDescRaw, D3D12UnorderedAccessViewDescRaw,
     decode_buffer_srv_range, decode_buffer_uav_range, decode_image_srv_view, decode_image_uav_view,
 };
-use crate::state::{CbvSrvUavDescriptor, DsvDescriptor, ObjectTables, RtvDescriptor};
+use crate::state::{
+    CbvSrvUavDescriptor, DsvDescriptor, ImageDescriptorAccess, ObjectTables, RtvDescriptor,
+};
 
 pub(crate) fn set_tracked_view<V: Copy>(map: &mut HashMap<u64, V>, handle: u64, value: Option<V>) {
     match value {
@@ -333,7 +335,11 @@ pub(crate) fn resolve_srv_or_uav_view(
         };
         Ok(Some(CbvSrvUavDescriptor::Image {
             resource_handle,
-            is_uav,
+            access: if is_uav {
+                ImageDescriptorAccess::Uav
+            } else {
+                ImageDescriptorAccess::Srv
+            },
             view,
         }))
     }

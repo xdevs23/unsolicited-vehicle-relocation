@@ -7,7 +7,7 @@ use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
     descriptor_increment_size,
 };
-use crate::descriptor_mem::{DescriptorSlotState, read_heap_slot_descriptor};
+use crate::descriptor_mem::{DescriptorSlotState, DescriptorVaResolver, read_heap_slot_descriptor};
 use crate::state::{
     CbvSrvUavDescriptor, DescriptorHeapState, ObjectTables, RootBindingView, TableScanLimit,
 };
@@ -163,6 +163,11 @@ impl DescriptorTableCache {
         };
         let scan_slots = slot_limit.map_or(remaining_slots, |limit| remaining_slots.min(limit));
         let use_guest_mem = live_guest_mem && heap.host_alloc.is_some();
+        let va_resolver = DescriptorVaResolver {
+            va_map: &dev.va_map,
+            resources: &tables.resources,
+            companions: &dev.storage_companions,
+        };
         let mut entries = Vec::new();
         for slot_idx in 0..scan_slots {
             let Some(cpu_handle) = u64::from(slot_idx)
@@ -175,13 +180,7 @@ impl DescriptorTableCache {
                 break;
             }
             let slot = if use_guest_mem {
-                read_heap_slot_descriptor(
-                    heap,
-                    &dev.va_map,
-                    &tables.resources,
-                    cpu_handle,
-                    live_guest_mem,
-                )
+                read_heap_slot_descriptor(heap, va_resolver, cpu_handle, live_guest_mem)
             } else {
                 dev.cbv_srv_uav_views
                     .get(&cpu_handle)
@@ -235,8 +234,8 @@ impl DescriptorTableCache {
             ) else {
                 continue;
             };
-            for &(_, desc) in descriptors.as_ref() {
-                visit(desc)?;
+            for &(slot_idx, desc) in descriptors.as_ref() {
+                visit(plan.resolve_raw_access(param_idx, slot_idx, desc))?;
             }
         }
         Ok(())

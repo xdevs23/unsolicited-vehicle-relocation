@@ -248,7 +248,7 @@ fn cross_queue_stale_upload_vs_unchanged_commit_keeps_image_dirty_in_both_orders
             0,
             crate::state::CbvSrvUavDescriptor::Image {
                 resource_handle: 42,
-                is_uav: false,
+                access: crate::state::ImageDescriptorAccess::Srv,
                 view: None,
             },
         )]);

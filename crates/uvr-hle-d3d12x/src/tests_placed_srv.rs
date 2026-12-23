@@ -27,7 +27,7 @@ use crate::srv_decode::{
     D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12PlacementSrvDescRaw,
     D3D12ShaderResourceViewDescRaw,
 };
-use crate::state::CbvSrvUavDescriptor;
+use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess};
 use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::render_present_tests::ok_slot;
@@ -298,7 +298,7 @@ fn placed_srv_image_caches_reuses_differentiates_and_destroys_on_device_release(
     assert_eq!(slot0, decode_slot(&heap_mem, 1));
     let Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Image {
         resource_handle: first_res,
-        is_uav: false,
+        access: ImageDescriptorAccess::Srv,
         view: Some(first_view),
     })) = slot0
     else {

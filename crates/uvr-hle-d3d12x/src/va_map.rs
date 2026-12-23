@@ -298,6 +298,18 @@ impl GpuVaMap {
             .chain(self.placed.values().map(|entry| (entry, false)))
     }
 
+    pub(crate) fn entries_at(&self, base_va: u64) -> impl Iterator<Item = (&GpuVaEntry, bool)> {
+        self.entries
+            .get(&base_va)
+            .map(|entry| (entry, true))
+            .into_iter()
+            .chain(
+                self.placed
+                    .range((base_va, 0)..=(base_va, u64::MAX))
+                    .map(|(_, entry)| (entry, false)),
+            )
+    }
+
     pub fn for_each_overlapping(&self, start: u64, end: u64, mut visit: impl FnMut(&GpuVaEntry)) {
         if start >= end {
             return;

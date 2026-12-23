@@ -164,6 +164,7 @@ fn build_root_descriptor_writes(
             sampler_table_slot_limits: dev
                 .and_then(|d| d.pipeline_sampler_table_slot_limits.get(&p))
                 .map(Vec::as_slice),
+            storage_image_bindings: dev.map_or(&[], |d| d.storage_image_bindings(p)),
             uses_sampler_heap,
             global_va_table,
             uses_buffer_stride_table,

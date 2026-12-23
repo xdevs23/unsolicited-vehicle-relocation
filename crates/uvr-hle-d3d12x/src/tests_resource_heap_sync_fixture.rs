@@ -32,6 +32,7 @@ use crate::tests::{create_com_obj, make_proxy, ptr_u64};
 pub(crate) const HEAP_MARKER: &[u8] = b"use_res_heap";
 pub(crate) const HEAP_SAMPLED_MARKER: &[u8] = b"use_res_heap_srv";
 pub(crate) const HEAP_STORAGE_MARKER: &[u8] = b"use_res_heap_uav";
+pub(crate) const TABLE_STORAGE_MARKER: &[u8] = b"table_uav_at_1";
 pub(super) const PLAIN_MARKER: &[u8] = b"plain_pipe";
 
 const LIVE_CTX: ComInvokeContext = ComInvokeContext {
@@ -60,6 +61,8 @@ impl DualResourceHeapResolver {
             4
         } else if Self::has_marker(bytes, HEAP_STORAGE_MARKER) {
             6
+        } else if Self::has_marker(bytes, TABLE_STORAGE_MARKER) {
+            3
         } else if Self::has_marker(bytes, HEAP_MARKER) {
             2
         } else {
@@ -121,8 +124,15 @@ impl PipelineResolver for DualResourceHeapResolver {
     fn stats(&self) -> Result<PipelineCacheStats, GfxError> {
         Ok(PipelineCacheStats::default())
     }
-    fn pipeline_descriptor_slot_count(&self, _: PipelineHandle) -> Option<u32> {
-        Some(0)
+    fn pipeline_descriptor_slot_count(&self, handle: PipelineHandle) -> Option<u32> {
+        Some(if handle.get() == 3 { 2 } else { 0 })
+    }
+    fn pipeline_fixed_storage_image_bindings(&self, handle: PipelineHandle) -> Vec<u32> {
+        if handle.get() == 3 {
+            vec![1]
+        } else {
+            Vec::new()
+        }
     }
     fn pipeline_sampler_slot_count(&self, _: PipelineHandle) -> Option<u32> {
         Some(0)

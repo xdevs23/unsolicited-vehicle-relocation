@@ -31,7 +31,7 @@ use crate::abi::{
 };
 use crate::guids::IID_ID3D12DEVICE;
 use crate::pso_abi::{D3D12ComputePipelineStateDescRaw, D3D12GraphicsPipelineStateDescRaw};
-use crate::state::CbvSrvUavDescriptor;
+use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess};
 use crate::tests::direct::DirectTables;
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend, MockPresentSurfaceProvider};
 use crate::tests::pso_tests::{bytecode_ref, make_dummy_dxbc};
@@ -144,7 +144,7 @@ fn assert_copied_views(
         },
         CbvSrvUavDescriptor::Image {
             resource_handle: tex_h,
-            is_uav: false,
+            access: ImageDescriptorAccess::Srv,
             view: None,
         },
         CbvSrvUavDescriptor::Buffer {
@@ -156,7 +156,7 @@ fn assert_copied_views(
         },
         CbvSrvUavDescriptor::Image {
             resource_handle: tex_h,
-            is_uav: true,
+            access: ImageDescriptorAccess::Uav,
             view: None,
         },
         CbvSrvUavDescriptor::Buffer {
