@@ -240,6 +240,36 @@ pub(crate) fn create_placed_uma_resource(
     )
 }
 
+pub(crate) fn create_companion_resource(
+    services: &D3D12XServices,
+    tables: &mut ObjectTables,
+    owner_handle: u64,
+    desc: D3D12ResourceDesc,
+) -> Result<u64, D3D12XError> {
+    let owner = tables
+        .resources
+        .get(&owner_handle)
+        .ok_or(D3D12XError::UnknownHandle {
+            handle: owner_handle,
+        })?;
+    let (device_handle, gpu_va, is_uma_backed) =
+        (owner.device_handle, owner.gpu_va, owner.is_uma_backed);
+    let placement = if is_uma_backed {
+        ResourcePlacement::PlacedUma(gpu_va)
+    } else {
+        ResourcePlacement::PlacedOnHeap(gpu_va)
+    };
+    allocate_resource_handle(
+        services,
+        tables,
+        device_handle,
+        desc,
+        default_heap_properties(),
+        0,
+        placement,
+    )
+}
+
 fn finish_resource_outcome(result: Result<u64, D3D12XError>, out_arg: u16) -> ComCallOutcome {
     match result {
         Ok(handle) => com_created(ComInterfaceId::D3D12Resource, handle, out_arg),

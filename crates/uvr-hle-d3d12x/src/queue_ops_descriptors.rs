@@ -16,6 +16,9 @@ use crate::state::{
     BoundRootView, CbvSrvUavDescriptor, DescriptorHeapState, RootViewSource,
     resource_table_scan_limit, table_scan_limit,
 };
+use crate::storage_companion::resolve_bound_image;
+
+pub(crate) const STORAGE_IMAGE_SET: u32 = 3;
 
 pub(crate) struct WriteCollector {
     pub(crate) writes: Vec<DescriptorBindingWrite>,
@@ -267,8 +270,8 @@ fn resolve_descriptor_resource(
             is_uav,
             view,
         } => {
-            let image = ctx.tables.resources.get(&resource_handle)?.gpu_image?;
-            let set = if is_uav { 3 } else { 1 };
+            let (image, view) = resolve_bound_image(ctx.tables, resource_handle, is_uav, view)?;
+            let set = if is_uav { STORAGE_IMAGE_SET } else { 1 };
             Some((
                 set,
                 DescriptorResourceRef::Image { image, view },

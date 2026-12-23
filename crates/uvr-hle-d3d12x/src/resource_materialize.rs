@@ -13,10 +13,13 @@ use crate::resource_image::{
     find_and_retain_aliased_buffer, find_compatible_materialized_image, image_desc_from_d3d12,
     map_memory_role, retain_image_ref, sibling_image_usage_flags,
 };
+use crate::resource_image_adopt::{AdoptedImage, adopt_image_backing};
 use crate::resource_image_upgrade::{
     ImageUpgradePlan, execute_image_upgrade, image_upgrade_hints, resource_needs_image_upgrade,
 };
-pub(crate) use crate::resource_materialize_ops::materialize_recorded_ops_resources;
+pub(crate) use crate::resource_materialize_ops::{
+    mark_resource_attachment_usage, materialize_recorded_ops_resources,
+};
 use crate::state::{D3D12XInner, ObjectTables, ResourceBackingFlags};
 use crate::uma_image_sync::mark_cpu_dirty_image;
 
@@ -38,20 +41,6 @@ pub(crate) enum MaterializePlan {
         hints: ImageUsageHints,
     },
     UpgradeImage(ImageUpgradePlan),
-}
-
-pub(crate) fn mark_resource_attachment_usage(
-    tables: &mut ObjectTables,
-    resource_handle: u64,
-    is_dsv: bool,
-) {
-    if let Some(res) = tables.resources.get_mut(&resource_handle) {
-        if is_dsv {
-            res.backing_flags.set_used_as_dsv();
-        } else {
-            res.backing_flags.set_used_as_rtv();
-        }
-    }
 }
 
 struct ResourceSnapshot {
@@ -351,9 +340,16 @@ fn commit_created_image(
                     return ImageCommitOutcome::Retry { discard: img };
                 }
             } else {
-                if let Some(dev) = tables.devices.get_mut(&target.device_handle) {
-                    dev.image_refcounts.extend([(img, 1)]);
-                }
+                adopt_image_backing(
+                    tables,
+                    AdoptedImage {
+                        device_handle: target.device_handle,
+                        resource_handle: target.resource_handle,
+                        image: img,
+                        refcount: 1,
+                        used_as_dsv: target.used_as_dsv,
+                    },
+                );
                 (img, usage, None)
             };
             let mark_dirty = tables
@@ -388,9 +384,7 @@ pub(crate) fn commit_materialized_backing(
     created_image: Option<BackingCreateOutcome<(ImageHandle, ImageUsageFlags)>>,
 ) -> (Option<BufferHandle>, Option<ImageHandle>, MaterializeStep) {
     let raw_buf = created_buffer.and_then(BackingCreateOutcome::into_created);
-    let raw_img = created_image
-        .and_then(BackingCreateOutcome::into_created)
-        .map(|(img, _)| img);
+    let raw_img = created_image.and_then(BackingCreateOutcome::into_created_image);
     let Some(target) = tables.resources.get(&resource_handle).and_then(|res| {
         if res.gpu_buffer.is_some()
             || res.gpu_image.is_some()
@@ -468,9 +462,7 @@ pub(crate) fn execute_materialize_plan(
         Ok(outcome) => outcome,
         Err(err) => {
             let buf = created_buffer.and_then(BackingCreateOutcome::into_created);
-            let img = created_image
-                .and_then(BackingCreateOutcome::into_created)
-                .map(|(i, _)| i);
+            let img = created_image.and_then(BackingCreateOutcome::into_created_image);
             destroy_backing_gpu(Some(&gpu_device), buf, img);
             return Err(err);
         }

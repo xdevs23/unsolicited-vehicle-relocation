@@ -54,6 +54,7 @@ pub fn create_command_queue(
         device_handle,
         desc,
         last_ticket: None,
+        last_tickets: Vec::new(),
         pending_waits: Vec::new(),
         pending_fence_waits: Vec::new(),
         last_write_seq: 0,

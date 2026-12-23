@@ -16,6 +16,7 @@ use crate::pso_enums::decode_dxgi_format;
 use crate::resource_materialize::mark_resource_attachment_usage;
 use crate::state::{CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp};
 use crate::state_services::D3D12XServices;
+use crate::storage_companion::depth_storage_format;
 
 enum ClearUavValues {
     Uint([u32; 4]),
@@ -228,10 +229,11 @@ fn record_clear_uav(
     let Some(rects) = target.into_rects() else {
         return com_ok(HRESULT_S_OK);
     };
-    let Some((res_desc, res_byte_size)) = tables
-        .resources
-        .get(&res_handle)
-        .map(|r| (r.desc, r.byte_size))
+    let Some((res_desc, res_byte_size, depth_storage)) =
+        tables.resources.get(&res_handle).map(|r| {
+            let depth_storage = depth_storage_format(&r.desc, r.backing_flags.used_as_dsv());
+            (r.desc, r.byte_size, depth_storage)
+        })
     else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
@@ -267,8 +269,8 @@ fn record_clear_uav(
             }) if resource_handle == res_handle => view,
             _ => None,
         };
-        let view_format = matched_view
-            .map(|spec| spec.format)
+        let view_format = depth_storage
+            .or_else(|| matched_view.map(|spec| spec.format))
             .filter(|&fmt| fmt != PixelFormat::Unknown)
             .unwrap_or_else(|| decode_dxgi_format(res_desc.format));
         let subresource = matched_view.and_then(image_view_subresource);

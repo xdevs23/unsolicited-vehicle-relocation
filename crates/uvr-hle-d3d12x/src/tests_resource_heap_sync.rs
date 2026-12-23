@@ -16,14 +16,13 @@ use uvr_gfx_core::{
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
-use self::fixture::{
-    DualResourceHeapResolverFactory, PLAIN_MARKER, buf_resource_desc, create_cmd_sig,
-    create_gfx_pso, create_mesh_pso, encode_gfx10_vsharp, new_guest_buf, write_buf_srv_live,
-    write_tex_srv_live, write_tex_uav_live,
-};
 pub(crate) use self::fixture::{
-    HEAP_MARKER, bind_heap_on_cmd, create_comp_pso, create_live_resource_heap, submit_list_live,
-    write_cbv_live,
+    DualResourceHeapResolverFactory, HEAP_MARKER, bind_heap_on_cmd, create_comp_pso,
+    create_live_resource_heap, submit_list_live, write_cbv_live,
+};
+use self::fixture::{
+    PLAIN_MARKER, buf_resource_desc, create_cmd_sig, create_gfx_pso, create_mesh_pso,
+    encode_gfx10_vsharp, new_guest_buf, write_buf_srv_live, write_tex_srv_live, write_tex_uav_live,
 };
 use crate::D3D12XModule;
 use crate::abi::{

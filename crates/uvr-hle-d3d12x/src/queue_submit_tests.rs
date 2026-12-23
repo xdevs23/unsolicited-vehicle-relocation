@@ -123,6 +123,7 @@ fn commit_submitted_state_preserves_newer_same_role_and_added_role_pending_waits
             device_handle: dev_handle,
             desc: D3D12CommandQueueDesc::default(),
             last_ticket: None,
+            last_tickets: Vec::new(),
             pending_waits: initial_waits.clone(),
             pending_fence_waits: Vec::new(),
             last_write_seq: 0,
@@ -150,6 +151,7 @@ fn commit_submitted_state_preserves_newer_same_role_and_added_role_pending_waits
             unreadable_image_commits: Vec::new(),
             buffer_sync_commits: BufferSyncCommits::default(),
             gpu_written_images: Vec::new(),
+            alias_written_images: Vec::new(),
             gpu_written_buffer_pages: Vec::new(),
             global_va_table_reservation: None,
             buffer_stride_table_reservation: None,
@@ -232,6 +234,29 @@ fn flush_prepared_buffers_returns_deduped_upload_tickets_by_role() {
     module.shutdown();
 }
 
+fn idle_execution() -> PreparedExecution {
+    PreparedExecution {
+        active_staging: None,
+        obsolete_staging: None,
+        flushes: Vec::new(),
+        preupload_tickets: Vec::new(),
+        digest_commits: Vec::new(),
+        unreadable_image_commits: Vec::new(),
+        buffer_sync_commits: BufferSyncCommits::default(),
+        gpu_written_images: Vec::new(),
+        alias_written_images: Vec::new(),
+        gpu_written_buffer_pages: Vec::new(),
+        query_value_writes: Vec::new(),
+        global_va_table_reservation: None,
+        obsolete_global_va_buffers: None,
+        buffer_stride_table_reservation: None,
+        obsolete_buffer_stride_buffer: None,
+        deferred_draws: 0,
+        alias_undo: Vec::new(),
+        submission: None,
+    }
+}
+
 #[test]
 fn execute_prepared_submission_merges_flush_tickets_without_corrupting_consumed_waits() {
     clear_com_vtables();
@@ -270,8 +295,6 @@ fn execute_prepared_submission_merges_flush_tickets_without_corrupting_consumed_
         panic!("mock device must open");
     };
     let prepared = PreparedExecution {
-        active_staging: None,
-        obsolete_staging: None,
         flushes: [5u8, 6]
             .map(|id| {
                 let buffer = make_buffer_handle(u64::from(id));
@@ -284,18 +307,6 @@ fn execute_prepared_submission_merges_flush_tickets_without_corrupting_consumed_
                 )
             })
             .into(),
-        preupload_tickets: Vec::new(),
-        digest_commits: Vec::new(),
-        unreadable_image_commits: Vec::new(),
-        buffer_sync_commits: BufferSyncCommits::default(),
-        gpu_written_images: Vec::new(),
-        gpu_written_buffer_pages: Vec::new(),
-        query_value_writes: Vec::new(),
-        global_va_table_reservation: None,
-        obsolete_global_va_buffers: None,
-        buffer_stride_table_reservation: None,
-        obsolete_buffer_stride_buffer: None,
-        deferred_draws: 0,
         submission: Some(GpuSubmission {
             gpu_dev,
             role: QueueRole::Graphics,
@@ -305,6 +316,7 @@ fn execute_prepared_submission_merges_flush_tickets_without_corrupting_consumed_
                 make_ticket(QueueRole::Transfer, 1),
             ],
         }),
+        ..idle_execution()
     };
 
     let res = execute_prepared_submission(
@@ -360,27 +372,14 @@ fn execute_prepared_submission_merges_preupload_tickets_into_submit_waits() {
         panic!("mock device must open");
     };
     let prepared = PreparedExecution {
-        active_staging: None,
-        obsolete_staging: None,
-        flushes: Vec::new(),
         preupload_tickets: vec![make_ticket(QueueRole::Transfer, 14)],
-        digest_commits: Vec::new(),
-        unreadable_image_commits: Vec::new(),
-        buffer_sync_commits: BufferSyncCommits::default(),
-        gpu_written_images: Vec::new(),
-        gpu_written_buffer_pages: Vec::new(),
-        query_value_writes: Vec::new(),
-        global_va_table_reservation: None,
-        obsolete_global_va_buffers: None,
-        buffer_stride_table_reservation: None,
-        obsolete_buffer_stride_buffer: None,
-        deferred_draws: 0,
         submission: Some(GpuSubmission {
             gpu_dev,
             role: QueueRole::Graphics,
             gpu_ops: Vec::new(),
             waits: vec![make_ticket(QueueRole::Graphics, 2)],
         }),
+        ..idle_execution()
     };
 
     assert!(

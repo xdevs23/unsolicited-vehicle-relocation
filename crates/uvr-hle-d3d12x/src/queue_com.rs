@@ -158,27 +158,40 @@ pub(crate) fn queue_signal_on_tables(
         return Err(com_err(&D3D12XError::UnknownHandle { handle }));
     }
     resolve_pending_fence_waits(tables, handle, completed_write_seq);
-    let Some((dev_handle, last_ticket, pending_waits, pending_fence_waits, required_write_seq)) =
-        tables.command_queues.get(&handle).map(|q| {
-            (
-                q.device_handle,
-                q.last_ticket,
-                q.pending_waits.clone(),
-                q.pending_fence_waits.clone(),
-                q.last_write_seq,
-            )
-        })
+    let Some((
+        dev_handle,
+        last_ticket,
+        last_tickets,
+        pending_waits,
+        pending_fence_waits,
+        required_write_seq,
+    )) = tables.command_queues.get(&handle).map(|q| {
+        (
+            q.device_handle,
+            q.last_ticket,
+            q.last_tickets.clone(),
+            q.pending_waits.clone(),
+            q.pending_fence_waits.clone(),
+            q.last_write_seq,
+        )
+    })
     else {
         return Err(com_err(&D3D12XError::UnknownHandle { handle }));
     };
     if !tables.fences.contains_key(&fence_handle) {
         return Err(com_ok(HRESULT_E_INVALIDARG));
     }
+    let queue_tickets = dedup_tickets_by_role(
+        last_ticket
+            .into_iter()
+            .chain(last_tickets)
+            .chain(pending_waits),
+    );
     let gpu_dev = tables.gpu_device_for(dev_handle);
     if pending_fence_waits.is_empty() {
         let tickets = match gpu_dev.as_ref() {
             Some(dev) => {
-                match collect_incomplete_wait_tickets(dev.as_ref(), last_ticket, &pending_waits) {
+                match collect_incomplete_wait_tickets(dev.as_ref(), None, &queue_tickets) {
                     Ok(tickets) => tickets,
                     Err(err) => return Err(com_err(&D3D12XError::from(err))),
                 }
@@ -212,7 +225,7 @@ pub(crate) fn queue_signal_on_tables(
             target_fence: fence_handle,
             target_value: value,
             remaining_waits: pending_fence_waits,
-            gpu_tickets: dedup_tickets_by_role(last_ticket.into_iter().chain(pending_waits)),
+            gpu_tickets: queue_tickets,
             gpu_device: gpu_dev,
             required_write_seq,
         };

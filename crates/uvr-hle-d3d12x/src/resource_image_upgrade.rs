@@ -20,6 +20,7 @@ use crate::resource_image::{
     create_backing_gpu_image, destroy_backing_gpu, find_compatible_materialized_image,
     image_desc_from_d3d12, release_image_ref, retain_image_ref, sibling_image_usage_flags,
 };
+use crate::resource_image_adopt::{AdoptedImage, adopt_image_backing};
 use crate::resource_subresource::mip_dimensions;
 use crate::state::{D3D12XInner, ObjectTables, ResourceState};
 use crate::uma_image_sync::mark_cpu_dirty_image;
@@ -173,13 +174,26 @@ fn handle_missing_old_holders(
             ImageCommitOutcome::Retry { discard: new_img }
         };
     }
-    let Some(dev) = tables.devices.get_mut(&commit.device_handle) else {
+    if !tables.devices.contains_key(&commit.device_handle) {
         return ImageCommitOutcome::Done {
             discard: Some(new_img),
         };
-    };
-    dev.image_refcounts.extend([(new_img, 1)]);
-    if commit.copied_gpu_contents {
+    }
+    adopt_image_backing(
+        tables,
+        AdoptedImage {
+            device_handle: commit.device_handle,
+            resource_handle: commit.resource_handle,
+            image: new_img,
+            refcount: 1,
+            used_as_dsv: res_dsv,
+        },
+    );
+    if commit.copied_gpu_contents
+        && let Some(dev) = tables.devices.get_mut(&commit.device_handle)
+    {
+        dev.depth_aliases
+            .inherit_contents(commit.old_image, new_img);
         dev.image_sync.entry(new_img).or_default().gpu_written = true;
     }
     attach_resource_to_image(
@@ -250,8 +264,26 @@ fn apply_image_upgrade(
     let new_refcount = old_holder_count + usize::from(attach_self);
     let preserved_gpu_contents = old_was_gpu_written || commit.copied_gpu_contents;
     let mut destroy_old = None;
+    let used_as_dsv = old_holders
+        .iter()
+        .chain([&commit.resource_handle])
+        .filter_map(|res_h| tables.resources.get(res_h))
+        .any(|res| res.backing_flags.used_as_dsv());
+    adopt_image_backing(
+        tables,
+        AdoptedImage {
+            device_handle: commit.device_handle,
+            resource_handle: commit.resource_handle,
+            image: new_img,
+            refcount: new_refcount,
+            used_as_dsv,
+        },
+    );
     if let Some(dev) = tables.devices.get_mut(&commit.device_handle) {
-        dev.image_refcounts.extend([(new_img, new_refcount)]);
+        if preserved_gpu_contents {
+            dev.depth_aliases
+                .inherit_contents(commit.old_image, new_img);
+        }
         for _ in 0..old_holder_count {
             if release_image_ref(dev, commit.old_image) {
                 destroy_old = Some(commit.old_image);

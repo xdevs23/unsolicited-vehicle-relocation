@@ -14,6 +14,7 @@ use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome, Physi
 use crate::abi::{D3D12Box, D3D12Range};
 use crate::buffer_dirty_track::UmaDirtyTracker;
 use crate::buffer_stride_table::{BufferStrideTableReleaseToken, BufferStrideTableReservation};
+use crate::depth_color_alias::AliasGroupUndo;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::fast_cmd_ops::{PipelinedCmdOp, PipelinedDeviceOp};
@@ -230,6 +231,7 @@ pub(crate) enum MaterializeTablesMsg {
 pub(crate) struct PreparedPresent {
     pub(crate) dev_handle: u64,
     pub(crate) last_ticket: Option<SubmissionTicket>,
+    pub(crate) wait_tickets: Vec<SubmissionTicket>,
     pub(crate) resolver: Option<Arc<dyn PipelineResolver>>,
     pub(crate) present_job: Option<PresentJob>,
     pub(crate) obsolete_chunk_staging: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
@@ -277,6 +279,7 @@ pub(crate) struct SubmitCommitInput {
     pub(crate) unreadable_image_commits: Vec<ImageUnreadableCommit>,
     pub(crate) buffer_sync_commits: BufferSyncCommits,
     pub(crate) gpu_written_images: Vec<ImageHandle>,
+    pub(crate) alias_written_images: Vec<ImageHandle>,
     pub(crate) gpu_written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
     pub(crate) global_va_table_reservation: Option<GlobalVaTableReservation>,
     pub(crate) buffer_stride_table_reservation: Option<BufferStrideTableReservation>,
@@ -370,6 +373,10 @@ pub(crate) enum SubmitTablesMsg {
     CommitClearedResourceHeapSlots {
         cleared: Vec<(u64, Vec<u32>)>,
         reply: ReplySender<()>,
+    },
+    UndoAliasPlan {
+        dev_handle: u64,
+        undo: Vec<AliasGroupUndo>,
     },
     ReleaseReservedUmaStaging {
         dev_handle: u64,

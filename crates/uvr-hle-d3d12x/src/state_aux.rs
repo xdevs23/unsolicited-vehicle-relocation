@@ -146,6 +146,7 @@ pub struct DescriptorHeapState {
     pub decoded_guest_slots: HashMap<u32, CbvSrvUavDescriptor>,
     pub explicit_null_slots: HashSet<u32>,
     pub uav_image_slots: HashMap<u32, u64>,
+    pub pending_storage_companion_slots: HashSet<u32>,
     pub uav_buffer_slots: HashSet<u32>,
     pub buffer_slots: HashMap<u32, (u64, u64, u64)>,
     pub uncovered_raw_uma_slots: HashSet<u32>,

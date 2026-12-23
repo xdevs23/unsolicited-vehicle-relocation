@@ -87,6 +87,7 @@ pub(crate) fn make_resource_heap(dev_handle: u64, num_descriptors: u32) -> Descr
         decoded_guest_slots: HashMap::new(),
         explicit_null_slots: HashSet::new(),
         uav_image_slots: HashMap::new(),
+        pending_storage_companion_slots: HashSet::new(),
         uav_buffer_slots: HashSet::new(),
         buffer_slots: HashMap::new(),
         uncovered_raw_uma_slots: HashSet::new(),

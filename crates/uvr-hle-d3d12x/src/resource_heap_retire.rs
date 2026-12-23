@@ -74,11 +74,14 @@ pub(crate) fn mark_resource_heap_slots_dirty(
     dev_handle: u64,
     resource_handle: u64,
 ) {
-    let Some(refs) = tables
-        .devices
-        .get(&dev_handle)
-        .and_then(|dev| dev.resource_to_heap_slots.get(&resource_handle))
-    else {
+    let Some(dev) = tables.devices.get(&dev_handle) else {
+        return;
+    };
+    let resource_handle = dev
+        .storage_companions
+        .owner_of(resource_handle)
+        .unwrap_or(resource_handle);
+    let Some(refs) = dev.resource_to_heap_slots.get(&resource_handle) else {
         return;
     };
     let targets: Vec<(u64, u32)> = refs.iter().copied().collect();
@@ -91,6 +94,28 @@ pub(crate) fn mark_resource_heap_slots_dirty(
             ) {
                 heap.pending_uma_image_resources.extend([resource_handle]);
             }
+        }
+    }
+}
+
+pub(crate) fn mark_resource_heap_uav_companions_pending(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    resource_handle: u64,
+) {
+    let Some(refs) = tables
+        .devices
+        .get(&dev_handle)
+        .and_then(|dev| dev.resource_to_heap_slots.get(&resource_handle))
+    else {
+        return;
+    };
+    let targets: Vec<(u64, u32)> = refs.iter().copied().collect();
+    for (heap_handle, slot_idx) in targets {
+        if let Some(heap) = tables.descriptor_heaps.get_mut(&heap_handle)
+            && heap.uav_image_slots.contains_key(&slot_idx)
+        {
+            heap.pending_storage_companion_slots.extend([slot_idx]);
         }
     }
 }
@@ -251,6 +276,7 @@ pub(super) fn remove_resource_reverse_ref(
 
 pub(super) fn clear_slot_secondary_indices(heap: &mut DescriptorHeapState, slot_idx: u32) {
     evict_map_key(&mut heap.uav_image_slots, &slot_idx);
+    evict_set_key(&mut heap.pending_storage_companion_slots, &slot_idx);
     evict_set_key(&mut heap.uav_buffer_slots, &slot_idx);
     evict_map_key(&mut heap.buffer_slots, &slot_idx);
     evict_set_key(&mut heap.uncovered_raw_uma_slots, &slot_idx);
@@ -272,6 +298,7 @@ pub(super) fn clear_all_decoded_slots(
         heap.dirty_resource_slots.extend([slot_idx]);
     }
     heap.uav_image_slots.clear();
+    heap.pending_storage_companion_slots.clear();
     heap.uav_buffer_slots.clear();
     heap.buffer_slots.clear();
     heap.uncovered_raw_uma_slots.clear();

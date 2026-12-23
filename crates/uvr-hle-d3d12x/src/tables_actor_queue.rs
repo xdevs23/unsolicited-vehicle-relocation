@@ -13,6 +13,7 @@ use crate::fence_com::{
     fence_invoke_object_slot_on_tables, fence_set_event_on_tables,
     poll_or_register_fence_wait_on_tables,
 };
+use crate::queue_alias_sync::undo_alias_plan;
 use crate::queue_com::{
     queue_invoke_object_slot_on_tables, queue_signal_on_tables, queue_wait_on_tables,
 };
@@ -204,6 +205,9 @@ impl D3D12TablesActor {
             SubmitTablesMsg::CommitClearedResourceHeapSlots { cleared, reply } => {
                 commit_cleared_resource_heap_slots(&mut self.tables, &cleared);
                 reply.send(());
+            }
+            SubmitTablesMsg::UndoAliasPlan { dev_handle, undo } => {
+                undo_alias_plan(&mut self.tables, dev_handle, undo);
             }
             SubmitTablesMsg::ReleaseReservedUmaStaging {
                 dev_handle,

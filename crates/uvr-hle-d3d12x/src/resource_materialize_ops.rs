@@ -11,15 +11,39 @@ use crate::global_va_table::recorded_ops_use_global_va_table;
 use crate::queue_ops_query::collect_copy_memory_unmaterialized;
 use crate::raw_uma_bindings::{BoundRawUmaSlices, raw_descriptor_offset_align};
 use crate::raw_uma_heap_buffers::{UncoveredHeapStaging, materialize_resource_heap_raw_uma_spans};
-use crate::resource_heap_sync::refresh_bound_resource_heaps;
+use crate::resource_heap_sync::{
+    mark_resource_heap_uav_companions_pending, refresh_bound_resource_heaps,
+};
 use crate::resource_image_upgrade::resource_needs_image_upgrade;
-use crate::resource_materialize::{ensure_resource_backing_gpu, mark_resource_attachment_usage};
+use crate::resource_materialize::ensure_resource_backing_gpu;
 use crate::resource_materialize_batch::materialize_resource_batch;
 use crate::state::{
     BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, D3D12XInner, ObjectTables, RecordedCmdOp,
     RecordedDrawState, RecordedIndirectTarget, RootBindingView, RootViewSource,
 };
+use crate::state_services::D3D12XServices;
+use crate::storage_companion::{ensure_storage_companion, needs_storage_companion};
 use crate::uma_readability::LiveUmaReadabilityMap;
+
+pub(crate) fn mark_resource_attachment_usage(
+    tables: &mut ObjectTables,
+    resource_handle: u64,
+    is_dsv: bool,
+) {
+    let newly_dsv = tables.resources.get_mut(&resource_handle).and_then(|res| {
+        if is_dsv {
+            let was_dsv = res.backing_flags.used_as_dsv();
+            res.backing_flags.set_used_as_dsv();
+            (!was_dsv).then_some(res.device_handle)
+        } else {
+            res.backing_flags.set_used_as_rtv();
+            None
+        }
+    });
+    if let Some(dev_handle) = newly_dsv {
+        mark_resource_heap_uav_companions_pending(tables, dev_handle, resource_handle);
+    }
+}
 
 pub(crate) struct UnmaterializedOps {
     pub(crate) resource_handles: Vec<u64>,
@@ -28,6 +52,7 @@ pub(crate) struct UnmaterializedOps {
 
 struct CollectedOpResources {
     handles: Vec<u64>,
+    storage_images: Vec<u64>,
     raw_slices: BoundRawUmaSlices,
 }
 
@@ -47,10 +72,17 @@ fn collect_root_binding_resources(
     desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| match desc {
         CbvSrvUavDescriptor::Buffer {
             resource_handle, ..
-        }
-        | CbvSrvUavDescriptor::Image {
-            resource_handle, ..
         } => out.handles.push(resource_handle),
+        CbvSrvUavDescriptor::Image {
+            resource_handle,
+            is_uav,
+            ..
+        } => {
+            out.handles.push(resource_handle);
+            if is_uav {
+                out.storage_images.push(resource_handle);
+            }
+        }
         CbvSrvUavDescriptor::RawUmaBuffer { .. } => out.raw_slices.push_descriptor(desc),
     });
 }
@@ -62,11 +94,17 @@ fn push_unmaterialized_resource_heap_resources(
     live_guest_mem: bool,
     page_store: Option<&dyn PhysicalPageStore>,
     handles: &mut Vec<u64>,
+    storage_images: &mut Vec<u64>,
 ) -> Result<(), D3D12XError> {
     let heap_handles =
         refresh_bound_resource_heaps(tables, dev_handle, recorded_ops, live_guest_mem, page_store)?;
     for heap_h in heap_handles {
-        if let Some(heap) = tables.descriptor_heaps.get(&heap_h) {
+        if let Some(heap) = tables.descriptor_heaps.get_mut(&heap_h) {
+            for slot_idx in heap.pending_storage_companion_slots.drain() {
+                if let Some(&resource) = heap.uav_image_slots.get(&slot_idx) {
+                    storage_images.push(resource);
+                }
+            }
             for &slot_idx in &heap.pending_unmaterialized_slots {
                 if let Some(&desc) = heap.decoded_guest_slots.get(&slot_idx) {
                     match desc {
@@ -214,6 +252,7 @@ fn collect_single_op_resources(
         RecordedCmdOp::ClearColor { resource, .. } => {
             mark_resource_attachment_usage(tables, *resource, false);
             out.handles.push(*resource);
+            out.storage_images.push(*resource);
         }
         RecordedCmdOp::FillBuffer { resource, .. }
         | RecordedCmdOp::ResolveQueryData {
@@ -257,6 +296,7 @@ fn collect_single_op_resources(
 }
 
 pub(crate) fn collect_unmaterialized_ops_resources(
+    services: &D3D12XServices,
     tables: &mut ObjectTables,
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
@@ -268,6 +308,7 @@ pub(crate) fn collect_unmaterialized_ops_resources(
         .map_or(1, |gpu| raw_descriptor_offset_align(gpu.capabilities()));
     let mut collected = CollectedOpResources {
         handles: Vec::new(),
+        storage_images: Vec::new(),
         raw_slices: BoundRawUmaSlices::new(descriptor_align),
     };
     let mut desc_cache = DescriptorTableCache::new(tables, dev_handle);
@@ -283,6 +324,7 @@ pub(crate) fn collect_unmaterialized_ops_resources(
     }
     let CollectedOpResources {
         mut handles,
+        mut storage_images,
         raw_slices,
     } = collected;
     push_unmaterialized_global_va_buffers(tables, dev_handle, recorded_ops, &mut handles);
@@ -293,7 +335,14 @@ pub(crate) fn collect_unmaterialized_ops_resources(
         live_guest_mem,
         page_store,
         &mut handles,
+        &mut storage_images,
     )?;
+    storage_images.retain(|&resource| needs_storage_companion(tables, resource));
+    storage_images.sort_unstable();
+    storage_images.dedup();
+    for resource in storage_images {
+        handles.extend(ensure_storage_companion(services, tables, resource));
+    }
     handles.retain(|h| {
         tables.resources.get(h).is_some_and(|r| {
             r.gpu_device.is_some()

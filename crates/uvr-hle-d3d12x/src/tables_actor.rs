@@ -367,6 +367,7 @@ impl D3D12TablesActor {
                 reply,
             } => {
                 reply.send(collect_unmaterialized_ops_resources(
+                    &self.services,
                     &mut self.tables,
                     dev_handle,
                     &recorded_ops,

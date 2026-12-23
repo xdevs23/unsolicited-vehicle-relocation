@@ -12,10 +12,12 @@ use crate::state::{
     CbvSrvUavDescriptor, ObjectTables, RecordedDrawState, RootBindingView, RootViewKind,
     RootViewSource,
 };
+use crate::storage_companion::storage_image_resource;
 
 pub(crate) struct TranslatedOps {
     pub ops: Vec<RecordedGpuOp>,
     pub written_images: Vec<ImageHandle>,
+    pub definite_written_images: Vec<ImageHandle>,
     pub written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
     pub possibly_written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
     pub used_global_va_table: bool,
@@ -51,6 +53,8 @@ impl BufferPageSet {
 pub(crate) struct WrittenResources {
     seen_images: HashSet<ImageHandle>,
     images: Vec<ImageHandle>,
+    seen_definite_images: HashSet<ImageHandle>,
+    definite_images: Vec<ImageHandle>,
     buffer_pages: BufferPageSet,
     possible_buffer_pages: BufferPageSet,
     query_value_writes: Vec<(usize, PendingValueWrite)>,
@@ -61,6 +65,13 @@ impl WrittenResources {
     pub(crate) fn push_image(&mut self, img: ImageHandle) {
         if self.seen_images.insert(img) {
             self.images.push(img);
+        }
+    }
+
+    pub(crate) fn push_definite_image(&mut self, img: ImageHandle) {
+        self.push_image(img);
+        if self.seen_definite_images.insert(img) {
+            self.definite_images.push(img);
         }
     }
 
@@ -166,6 +177,7 @@ impl WrittenResources {
         TranslatedOps {
             ops,
             written_images: self.images,
+            definite_written_images: self.definite_images,
             written_buffer_pages: self.buffer_pages.into_coalesced(),
             possibly_written_buffer_pages: self.possible_buffer_pages.into_coalesced(),
             used_global_va_table,
@@ -205,12 +217,9 @@ pub(crate) fn collect_uav_writes(
             is_uav: true,
             ..
         } => {
-            if let Some(img) = tables
-                .resources
-                .get(&resource_handle)
-                .and_then(|r| r.gpu_image)
-            {
-                written.push_image(img);
+            let target = storage_image_resource(tables, resource_handle);
+            if let Some(img) = tables.resources.get(&target).and_then(|r| r.gpu_image) {
+                written.push_definite_image(img);
             }
         }
         CbvSrvUavDescriptor::RawUmaBuffer {
@@ -244,14 +253,23 @@ pub(crate) fn collect_draw_written_resources(
     live_guest_mem: bool,
     written: &mut WrittenResources,
 ) {
-    for res_h in state
-        .rtv_resources
-        .iter()
-        .flatten()
-        .copied()
-        .chain(state.dsv_resource)
+    for res_h in state.rtv_resources.iter().flatten() {
+        if let Some(img) = tables.resources.get(res_h).and_then(|r| r.gpu_image) {
+            written.push_definite_image(img);
+        }
+    }
+    if let Some(dsv_h) = state.dsv_resource
+        && let Some(img) = tables.resources.get(&dsv_h).and_then(|r| r.gpu_image)
     {
-        if let Some(img) = tables.resources.get(&res_h).and_then(|r| r.gpu_image) {
+        let writes_depth = tables.devices.get(&dev_handle).is_none_or(|dev| {
+            dev.resolved_pipelines
+                .get(&(state.pipeline_digest, state.variant.clone()))
+                .and_then(|pipe| dev.pipeline_writes_depth.get(pipe).copied())
+                .unwrap_or(true)
+        });
+        if writes_depth {
+            written.push_definite_image(img);
+        } else {
             written.push_image(img);
         }
     }

@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use uvr_gfx_core::{
-    ContentDigest, DrawVariantKey, InlineSamplerBinding, PipelineHandle, PipelineResolver,
+    ContentDigest, DepthStencilFlags, DrawVariantKey, InlineSamplerBinding, PipelineHandle,
+    PipelineResolver,
 };
 
 use crate::state::ObjectTables;
@@ -88,6 +89,7 @@ impl ResolvedPipelineUsage {
     const RESOURCE_HEAP: u8 = 1 << 1;
     const GLOBAL_VA_TABLE: u8 = 1 << 2;
     const BUFFER_STRIDE_TABLE: u8 = 1 << 3;
+    const DEPTH_WRITE: u8 = 1 << 4;
 
     #[must_use]
     pub(crate) fn from_resolver(resolver: &dyn PipelineResolver, handle: PipelineHandle) -> Self {
@@ -105,6 +107,16 @@ impl ResolvedPipelineUsage {
             bits |= Self::BUFFER_STRIDE_TABLE;
         }
         Self(bits)
+    }
+
+    #[must_use]
+    pub(crate) fn with_depth_writes(self, flags: DepthStencilFlags) -> Self {
+        let writing = DepthStencilFlags::DEPTH_ENABLE | DepthStencilFlags::DEPTH_WRITE_ALL;
+        if flags.contains(writing) {
+            Self(self.0 | Self::DEPTH_WRITE)
+        } else {
+            self
+        }
     }
 
     #[must_use]
@@ -182,6 +194,10 @@ pub(crate) fn apply_resolved_pipelines_on_tables(
         dev.pipeline_uses_buffer_stride_table.extend([(
             entry.handle,
             entry.usage.has(ResolvedPipelineUsage::BUFFER_STRIDE_TABLE),
+        )]);
+        dev.pipeline_writes_depth.extend([(
+            entry.handle,
+            entry.usage.has(ResolvedPipelineUsage::DEPTH_WRITE),
         )]);
         if let Some(local_size) = entry.workgroup_size {
             dev.pipeline_workgroup_sizes

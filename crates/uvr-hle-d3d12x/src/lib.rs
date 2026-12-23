@@ -29,6 +29,8 @@ mod cmdlist_render;
 mod cmdlist_upload;
 #[forbid(unsafe_code)]
 mod consumers;
+#[forbid(unsafe_code)]
+mod depth_color_alias;
 mod descriptor_mem;
 #[forbid(unsafe_code)]
 mod descriptor_table_cache;
@@ -88,6 +90,8 @@ mod pso_stream;
 #[forbid(unsafe_code)]
 mod pso_telemetry;
 #[forbid(unsafe_code)]
+mod queue_alias_sync;
+#[forbid(unsafe_code)]
 mod queue_clock;
 mod queue_com;
 #[forbid(unsafe_code)]
@@ -128,6 +132,8 @@ mod resource_heap_sync;
 #[forbid(unsafe_code)]
 mod resource_image;
 #[forbid(unsafe_code)]
+mod resource_image_adopt;
+#[forbid(unsafe_code)]
 mod resource_image_upgrade;
 #[forbid(unsafe_code)]
 mod resource_materialize;
@@ -161,6 +167,8 @@ mod state_inner;
 mod state_ops;
 #[forbid(unsafe_code)]
 mod state_services;
+#[forbid(unsafe_code)]
+mod storage_companion;
 #[forbid(unsafe_code)]
 mod submit_detail;
 #[forbid(unsafe_code)]
@@ -205,6 +213,15 @@ mod tests_console_samplers;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_copy_resource;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_depth_alias_fixture;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_depth_alias_promotion;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_depth_alias_scenarios;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_dxgi;

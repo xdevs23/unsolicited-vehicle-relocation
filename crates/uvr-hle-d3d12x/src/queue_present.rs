@@ -13,6 +13,7 @@ use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
 use crate::abi::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12PresentPlaneParameters};
 use crate::error::{D3D12XError, HRESULT_S_OK};
+use crate::fence_cascade::dedup_tickets_by_role;
 use crate::object_com::{com_err, com_ok};
 use crate::queue_com::notify_graphics_frame_boundary;
 use crate::resource_materialize::ensure_resource_backing_gpu;
@@ -151,7 +152,7 @@ pub(crate) struct PresentJob {
 fn execute_present_job(
     inner: &D3D12XInner,
     dev_handle: u64,
-    last_ticket: Option<SubmissionTicket>,
+    wait_tickets: &[SubmissionTicket],
     mut job: PresentJob,
 ) {
     let mut init_failed = false;
@@ -184,8 +185,7 @@ fn execute_present_job(
             }
             job.eager_fallback_extent = false;
         }
-        let wait_slice: &[SubmissionTicket] = last_ticket.as_slice();
-        if let Err(err) = sc.present_image(job.img, wait_slice) {
+        if let Err(err) = sc.present_image(job.img, wait_tickets) {
             eprintln!("uvr-hle-d3d12x: PresentX swapchain present_image failed: {err}");
         }
     }
@@ -208,10 +208,16 @@ pub(crate) fn prepare_present_on_tables(
     handle: u64,
     present_res_handle: Option<u64>,
 ) -> Result<PreparedPresent, D3D12XError> {
-    let Some((dev_handle, last_ticket)) = tables
-        .command_queues
-        .get(&handle)
-        .map(|q| (q.device_handle, q.last_ticket))
+    let Some((dev_handle, last_ticket, wait_tickets)) =
+        tables.command_queues.get(&handle).map(|q| {
+            let waits = dedup_tickets_by_role(
+                q.last_ticket
+                    .into_iter()
+                    .chain(q.last_tickets.iter().copied())
+                    .chain(q.pending_waits.iter().copied()),
+            );
+            (q.device_handle, q.last_ticket, waits)
+        })
     else {
         return Err(D3D12XError::UnknownHandle { handle });
     };
@@ -271,6 +277,7 @@ pub(crate) fn prepare_present_on_tables(
     Ok(PreparedPresent {
         dev_handle,
         last_ticket,
+        wait_tickets,
         resolver,
         present_job,
         obsolete_chunk_staging,
@@ -296,7 +303,7 @@ pub(crate) fn queue_present_x(inner: &D3D12XInner, handle: u64, args: &[u64]) ->
     }
 
     if let Some(job) = prepared.present_job {
-        execute_present_job(inner, prepared.dev_handle, prepared.last_ticket, job);
+        execute_present_job(inner, prepared.dev_handle, &prepared.wait_tickets, job);
     }
 
     if let Some(resolver) = prepared.resolver {

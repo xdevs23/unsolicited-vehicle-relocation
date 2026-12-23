@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use uvr_gfx_core::{BufferHandle, QueueRole};
-use uvr_runtime_core::SubmitStage;
+use uvr_runtime_core::{DxMetricKind, SubmitStage};
 
 use crate::error::D3D12XError;
 use crate::pso_resolve::PendingAsyncPipelines;
@@ -20,6 +20,23 @@ use crate::uma_staging_pool::{
 };
 use crate::uma_upload_metrics::record_dirty_tracker_state;
 use crate::uma_upload_pipeline::prepare_uma_and_flushes;
+
+pub(crate) struct GpuWorkInflightGuard<'a> {
+    inner: &'a D3D12XInner,
+}
+
+impl<'a> GpuWorkInflightGuard<'a> {
+    pub(crate) fn enter(inner: &'a D3D12XInner) -> Self {
+        inner.record_dx_metric(DxMetricKind::GpuWorkStart, 1);
+        Self { inner }
+    }
+}
+
+impl Drop for GpuWorkInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.record_dx_metric(DxMetricKind::GpuWorkDone, 1);
+    }
+}
 
 pub(crate) struct SubmitRequest {
     pub queue_handle: u64,

@@ -7,6 +7,7 @@ use uvr_gfx_core::{BufferHandle, GraphicsDevice, SurfaceHandleOwner, Swapchain};
 use uvr_runtime_core::ComCallOutcome;
 
 use crate::buffer_stride_table::BufferStrideTableReleaseToken;
+use crate::depth_color_alias::AliasGroupUndo;
 use crate::error::D3D12XError;
 use crate::fence_cascade::FenceAdvanceEffects;
 use crate::global_va_table::GlobalVaTableReleaseToken;
@@ -255,6 +256,17 @@ impl D3D12TablesHandle {
                 reply,
             }))
         })
+    }
+
+    pub(crate) fn undo_alias_plan(&self, dev_handle: u64, undo: Vec<AliasGroupUndo>) {
+        if undo.is_empty() {
+            return;
+        }
+        if let Err(err) = self.tell(TablesMsg::Submit(Box::new(
+            SubmitTablesMsg::UndoAliasPlan { dev_handle, undo },
+        ))) {
+            eprintln!("uvr-hle-d3d12x: failed undoing alias sync plan: {err}");
+        }
     }
 
     pub(crate) fn release_reserved_uma_staging(

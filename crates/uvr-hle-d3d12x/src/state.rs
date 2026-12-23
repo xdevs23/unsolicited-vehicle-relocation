@@ -17,10 +17,11 @@ use uvr_guest_mem::GuestBuffer;
 
 use crate::abi::{
     D3D12CommandQueueDesc, D3D12HeapDesc, D3D12HeapProperties, D3D12Luid, D3D12ResourceDesc,
-    effective_mip_levels,
 };
 use crate::buffer_dirty_track::UmaDirtyTracker;
 use crate::buffer_stride_table::BufferStrideTableState;
+use crate::depth_color_alias::DepthColorAliasTracker;
+pub use crate::device_placed_srv::PlacedSrvImageKey;
 use crate::dxgi_abi::{
     DEFAULT_MAX_FRAME_LATENCY, DxgiAdapterState, DxgiDeviceState, DxgiOutputState,
 };
@@ -47,6 +48,7 @@ pub use crate::state_ops::{
     RecordedTouch, RootBindingView, RootViewKind, RootViewSource, RtvDescriptor,
     apply_root_constant_overlay,
 };
+pub use crate::storage_companion::StorageCompanionMap;
 pub use crate::uma_image_sync::ImageSyncState;
 use crate::uma_staging_pool::{UmaChunkStagingSlot, destroy_device_uma_staging};
 use crate::va_map::GpuVaMap;
@@ -58,36 +60,6 @@ const INITIAL_GPU_DESCRIPTOR_PTR: u64 = 0x0000_0300_0000_0000;
 pub struct ObjectMeta {
     pub private_data: HashMap<Guid, Vec<u8>>,
     pub name: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PlacedSrvImageKey {
-    pub gpu_va: u64,
-    pub dimension: u32,
-    pub width: u64,
-    pub height: u32,
-    pub depth_or_array_size: u16,
-    pub effective_mip_levels: u32,
-    pub format: u32,
-    pub layout: u32,
-    pub sample_count: u32,
-}
-
-impl PlacedSrvImageKey {
-    #[must_use]
-    pub fn from_desc(gpu_va: u64, desc: &D3D12ResourceDesc) -> Self {
-        Self {
-            gpu_va,
-            dimension: desc.dimension,
-            width: desc.width,
-            height: desc.height,
-            depth_or_array_size: desc.depth_or_array_size.max(1),
-            effective_mip_levels: effective_mip_levels(desc),
-            format: desc.format,
-            layout: desc.layout,
-            sample_count: desc.sample_desc.count.max(1),
-        }
-    }
 }
 
 pub struct DeviceState {
@@ -128,6 +100,7 @@ pub struct DeviceState {
     pub pipeline_uses_global_va_table: HashMap<PipelineHandle, bool>,
     pub pipeline_uses_buffer_stride_table: HashMap<PipelineHandle, bool>,
     pub pipeline_workgroup_sizes: HashMap<PipelineHandle, [u32; 3]>,
+    pub pipeline_writes_depth: HashMap<PipelineHandle, bool>,
     pub last_frame_instant: Option<Instant>,
     pub next_frame_token: u64,
     pub present_count: u64,
@@ -145,6 +118,8 @@ pub struct DeviceState {
     pub buffer_bda_cache: HashMap<BufferHandle, u64>,
     pub image_refcounts: HashMap<ImageHandle, usize>,
     pub image_sync: HashMap<ImageHandle, ImageSyncState>,
+    pub(crate) depth_aliases: DepthColorAliasTracker,
+    pub storage_companions: StorageCompanionMap,
     pub indirect_diagnostics: IndirectDiagnosticState,
 }
 
@@ -212,6 +187,7 @@ impl DeviceState {
             pipeline_uses_global_va_table: HashMap::new(),
             pipeline_uses_buffer_stride_table: HashMap::new(),
             pipeline_workgroup_sizes: HashMap::new(),
+            pipeline_writes_depth: HashMap::new(),
             last_frame_instant: None,
             next_frame_token: 1,
             present_count: 0,
@@ -229,6 +205,8 @@ impl DeviceState {
             buffer_bda_cache: HashMap::new(),
             image_refcounts: HashMap::new(),
             image_sync: HashMap::new(),
+            depth_aliases: DepthColorAliasTracker::default(),
+            storage_companions: StorageCompanionMap::default(),
             indirect_diagnostics: IndirectDiagnosticState::default(),
         }
     }
@@ -316,6 +294,7 @@ pub struct CommandQueueState {
     pub device_handle: u64,
     pub desc: D3D12CommandQueueDesc,
     pub last_ticket: Option<SubmissionTicket>,
+    pub last_tickets: Vec<SubmissionTicket>,
     pub pending_waits: Vec<SubmissionTicket>,
     pub pending_fence_waits: Vec<(u64, u64)>,
     pub last_write_seq: u64,

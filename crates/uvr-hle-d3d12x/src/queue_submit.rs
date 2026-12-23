@@ -29,7 +29,9 @@ use crate::queue_flush::{
 };
 use crate::queue_submit_diag::map_submit_ops_error;
 use crate::queue_submit_prepare::PreparedExecution;
-use crate::queue_submit_stages::{SubmitRequest, prepare_execution_submission};
+use crate::queue_submit_stages::{
+    GpuWorkInflightGuard, SubmitRequest, prepare_execution_submission,
+};
 use crate::queue_write_value::{
     PendingValueWrite, apply_value_writes, collect_recorded_value_writes,
 };
@@ -80,6 +82,8 @@ pub(crate) fn commit_submitted_state_on_tables(
 ) {
     if let Some(queue) = tables.command_queues.get_mut(&input.queue_handle) {
         queue.last_ticket = Some(input.ticket);
+        queue.last_tickets =
+            dedup_tickets_by_role(queue.last_tickets.iter().copied().chain([input.ticket]));
         queue.pending_waits.retain(|pending| {
             !input
                 .consumed_waits
@@ -102,8 +106,13 @@ pub(crate) fn commit_submitted_state_on_tables(
     for (buf, page_ranges) in &input.gpu_written_buffer_pages {
         record_gpu_written_buffer_pages(tables, input.dev_handle, *buf, page_ranges);
     }
-    if !input.gpu_written_images.is_empty() {
-        commit_gpu_written_images(tables, input.dev_handle, &input.gpu_written_images);
+    if !input.gpu_written_images.is_empty() || !input.alias_written_images.is_empty() {
+        commit_gpu_written_images(
+            tables,
+            input.dev_handle,
+            &input.gpu_written_images,
+            &input.alias_written_images,
+        );
     }
     if let Some(reservation) = &input.global_va_table_reservation
         && let Some(dev) = tables.devices.get_mut(&input.dev_handle)
@@ -137,6 +146,7 @@ fn commit_submitted_state(
         unreadable_image_commits: std::mem::take(&mut prepared.unreadable_image_commits),
         buffer_sync_commits: std::mem::take(&mut prepared.buffer_sync_commits),
         gpu_written_images: std::mem::take(&mut prepared.gpu_written_images),
+        alias_written_images: std::mem::take(&mut prepared.alias_written_images),
         gpu_written_buffer_pages: std::mem::take(&mut prepared.gpu_written_buffer_pages),
         global_va_table_reservation: prepared.global_va_table_reservation.take(),
         buffer_stride_table_reservation: prepared.buffer_stride_table_reservation.take(),
@@ -298,8 +308,9 @@ fn prepare_and_execute(
     let mut prepared = prepare_execution_submission(inner, request, profile)?;
     let deferred_draws = prepared.deferred_draws;
     let query_value_writes = std::mem::take(&mut prepared.query_value_writes);
-    let submitted =
-        execute_prepared_submission(inner, queue_handle, dev_handle, prepared, profile)?;
+    let alias_undo = std::mem::take(&mut prepared.alias_undo);
+    let submitted = execute_prepared_submission(inner, queue_handle, dev_handle, prepared, profile)
+        .inspect_err(|_| inner.tables.undo_alias_plan(dev_handle, alias_undo))?;
     Ok(ExecutedSubmission {
         deferred_draws,
         query_value_writes,
@@ -375,23 +386,6 @@ pub(crate) fn collect_execute_command_lists_on_tables(
         submitted_touches: per_list_touches,
         pipeline_resolution,
     })
-}
-
-struct GpuWorkInflightGuard<'a> {
-    inner: &'a D3D12XInner,
-}
-
-impl<'a> GpuWorkInflightGuard<'a> {
-    fn enter(inner: &'a D3D12XInner) -> Self {
-        inner.record_dx_metric(DxMetricKind::GpuWorkStart, 1);
-        Self { inner }
-    }
-}
-
-impl Drop for GpuWorkInflightGuard<'_> {
-    fn drop(&mut self) {
-        self.inner.record_dx_metric(DxMetricKind::GpuWorkDone, 1);
-    }
 }
 
 pub(crate) fn queue_execute_command_lists(

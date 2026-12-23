@@ -5,6 +5,7 @@ use uvr_runtime_core::ComCallOutcome;
 
 use crate::abi::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12ResourceDesc,
+    effective_mip_levels,
 };
 use crate::descriptor_mem::write_guest_descriptor;
 use crate::device_resources::create_placed_uma_resource;
@@ -15,8 +16,38 @@ use crate::srv_decode::{
     BufferViewRange, D3D12PlacementSrvDescRaw, D3D12PlacementUavDescRaw, decode_buffer_srv_range,
     decode_buffer_uav_range, decode_image_srv_view, decode_image_uav_view,
 };
-use crate::state::{CbvSrvUavDescriptor, ObjectTables, PlacedSrvImageKey};
+use crate::state::{CbvSrvUavDescriptor, ObjectTables};
 use crate::state_services::D3D12XServices;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PlacedSrvImageKey {
+    pub gpu_va: u64,
+    pub dimension: u32,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub effective_mip_levels: u32,
+    pub format: u32,
+    pub layout: u32,
+    pub sample_count: u32,
+}
+
+impl PlacedSrvImageKey {
+    #[must_use]
+    pub fn from_desc(gpu_va: u64, desc: &D3D12ResourceDesc) -> Self {
+        Self {
+            gpu_va,
+            dimension: desc.dimension,
+            width: desc.width,
+            height: desc.height,
+            depth_or_array_size: desc.depth_or_array_size.max(1),
+            effective_mip_levels: effective_mip_levels(desc),
+            format: desc.format,
+            layout: desc.layout,
+            sample_count: desc.sample_desc.count.max(1),
+        }
+    }
+}
 
 fn commit_placed_descriptor(
     tables: &mut ObjectTables,

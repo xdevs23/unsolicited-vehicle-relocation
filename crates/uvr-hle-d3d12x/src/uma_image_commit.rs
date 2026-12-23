@@ -3,7 +3,7 @@
 use uvr_gfx_core::ImageHandle;
 
 use super::{ImageDigestCommit, ImageUnreadableCommit};
-use crate::state::{CbvSrvUavDescriptor, ImageSyncState, ObjectTables, evict_set_key};
+use crate::state::{CbvSrvUavDescriptor, DeviceState, ImageSyncState, ObjectTables, evict_set_key};
 
 fn forget_uploaded_digests(sync: &mut ImageSyncState) {
     sync.last_uma_image_digest = None;
@@ -149,22 +149,37 @@ pub(crate) fn mark_remapped_image(tables: &mut ObjectTables, dev_handle: u64, im
     queue_image_recheck(tables, dev_handle, img);
 }
 
+fn mark_image_gpu_written(dev: &mut DeviceState, img: ImageHandle) {
+    if !dev.image_refcounts.contains_key(&img) {
+        return;
+    }
+    let sync = dev.image_sync.entry(img).or_default();
+    sync.gpu_written = true;
+    sync.cpu_image_dirty = false;
+    sync.heap_unreadable_checked = false;
+    sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
+}
+
 pub(crate) fn commit_gpu_written_images(
     tables: &mut ObjectTables,
     dev_handle: u64,
     images: &[ImageHandle],
+    alias_written_images: &[ImageHandle],
 ) {
     let Some(dev) = tables.devices.get_mut(&dev_handle) else {
         return;
     };
     for &img in images {
-        if !dev.image_refcounts.contains_key(&img) {
-            continue;
-        }
-        let sync = dev.image_sync.entry(img).or_default();
-        sync.gpu_written = true;
-        sync.cpu_image_dirty = false;
-        sync.heap_unreadable_checked = false;
-        sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
+        mark_image_gpu_written(dev, img);
+    }
+    for &img in alias_written_images {
+        dev.depth_aliases.record_committed_write(img);
+    }
+    let aliased: Vec<ImageHandle> = alias_written_images
+        .iter()
+        .flat_map(|&img| dev.depth_aliases.paired_siblings(img))
+        .collect();
+    for &img in alias_written_images.iter().chain(&aliased) {
+        mark_image_gpu_written(dev, img);
     }
 }

@@ -9,6 +9,7 @@ use crate::queue_ops::{TranslateOpsCtx, WrittenResources};
 use crate::queue_ops_query::{CpuMirrorCopy, copy_cpu_mirror, translate_va_copy_or_query_op};
 use crate::resource_subresource::mip_dimensions;
 use crate::state::{ObjectTables, RecordedBufferImageCopy, RecordedCmdOp};
+use crate::storage_companion::{needs_storage_companion, storage_image_resource};
 use uvr_gfx_core::{
     BufferCopyOp, BufferImageCopyOp, ClearColorOp, ClearColorSubresourceOp, ClearDepthStencilOp,
     ClearDepthStencilSubresourceOp, FillBufferOp, ImageCopyOp, ImageHandle, MemoryBarrierOp,
@@ -114,7 +115,7 @@ fn translate_copy_resource(
     if let Some((src_img, src_desc, dst_img, dst_desc)) = image_pair {
         let copies = collect_copy_resource_image_ops(src_img, &src_desc, dst_img, &dst_desc);
         if !copies.is_empty() {
-            written.push_image(dst_img);
+            written.push_definite_image(dst_img);
             for copy_op in copies {
                 gpu_ops.push(RecordedGpuOp::CopyImage(copy_op));
             }
@@ -214,7 +215,7 @@ fn translate_resolve_subresource(
     if (src_w, src_h) != (dst_w, dst_h) {
         return;
     }
-    written.push_image(dst_image);
+    written.push_definite_image(dst_image);
     gpu_ops.push(RecordedGpuOp::ResolveImage(ResolveImageOp {
         src_image,
         src_mip_level: src.mip_level,
@@ -297,7 +298,7 @@ pub(crate) fn translate_copy_op(
         } => translate_copy_resource(tables, tctx, *dst_resource, *src_resource, gpu_ops, written),
         RecordedCmdOp::CopyBufferToImage(copy) => {
             if let Some(op) = translate_buffer_image_copy(tables, *copy) {
-                written.push_image(op.image);
+                written.push_definite_image(op.image);
                 gpu_ops.push(RecordedGpuOp::CopyBufferToImage(op));
             }
         }
@@ -328,7 +329,7 @@ pub(crate) fn translate_copy_op(
                 tables.resources.get(src_image).and_then(|r| r.gpu_image),
                 tables.resources.get(dst_image).and_then(|r| r.gpu_image),
             ) {
-                written.push_image(dst);
+                written.push_definite_image(dst);
                 gpu_ops.push(RecordedGpuOp::CopyImage(ImageCopyOp {
                     src,
                     src_mip: *src_mip,
@@ -382,8 +383,12 @@ pub(crate) fn translate_clear_or_barrier_op(
             rects,
             subresource,
         } => {
-            if let Some(image) = tables.resources.get(resource).and_then(|r| r.gpu_image) {
-                written.push_image(image);
+            let target = storage_image_resource(tables, *resource);
+            if target == *resource && needs_storage_companion(tables, *resource) {
+                return;
+            }
+            if let Some(image) = tables.resources.get(&target).and_then(|r| r.gpu_image) {
+                written.push_definite_image(image);
                 let clear = ClearColorOp {
                     image,
                     view_format: *view_format,
@@ -424,7 +429,11 @@ pub(crate) fn translate_clear_or_barrier_op(
             subresource,
         } => {
             if let Some(image) = tables.resources.get(resource).and_then(|r| r.gpu_image) {
-                written.push_image(image);
+                if depth.is_some() {
+                    written.push_definite_image(image);
+                } else {
+                    written.push_image(image);
+                }
                 let clear = ClearDepthStencilOp {
                     image,
                     depth: *depth,

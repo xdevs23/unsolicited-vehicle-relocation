@@ -135,7 +135,7 @@ impl PipelineResolver for DualResourceHeapResolver {
     }
 }
 
-pub(super) struct DualResourceHeapResolverFactory;
+pub(crate) struct DualResourceHeapResolverFactory;
 
 impl PipelineResolverFactory for DualResourceHeapResolverFactory {
     fn create_resolver(

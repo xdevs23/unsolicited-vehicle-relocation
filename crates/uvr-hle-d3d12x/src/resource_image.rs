@@ -16,8 +16,9 @@ use crate::abi::{
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12HeapProperties, D3D12ResourceDesc, effective_mip_levels,
 };
+use crate::depth_color_alias::{AliasAspect, classify_alias_resource};
 use crate::pso_enums::decode_dxgi_format;
-use crate::state::{DeviceState, ObjectTables, ResourceBackingFlags};
+use crate::state::{DeviceState, ObjectTables, ResourceBackingFlags, evict_map_key};
 use crate::state_services::D3D12XServices;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,12 @@ impl<T> BackingCreateOutcome<T> {
             Self::Created(val) => Some(val),
             Self::PermanentFailure | Self::TransientFailure => None,
         }
+    }
+}
+
+impl BackingCreateOutcome<(ImageHandle, ImageUsageFlags)> {
+    pub(crate) fn into_created_image(self) -> Option<ImageHandle> {
+        self.into_created().map(|(image, _)| image)
     }
 }
 
@@ -116,7 +123,10 @@ const fn matching_typeless_depth_format(raw: u32) -> Option<PixelFormat> {
     }
 }
 
-const fn decode_resource_format(desc: &D3D12ResourceDesc, used_as_dsv: bool) -> PixelFormat {
+pub(crate) const fn decode_resource_format(
+    desc: &D3D12ResourceDesc,
+    used_as_dsv: bool,
+) -> PixelFormat {
     if (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 || used_as_dsv {
         match matching_typeless_depth_format(desc.format) {
             Some(depth_fmt) => depth_fmt,
@@ -311,8 +321,9 @@ pub(crate) fn release_image_ref(dev: &mut DeviceState, img: ImageHandle) -> bool
         }
         Entry::Vacant(_) => true,
     };
-    if last && let Entry::Occupied(entry) = dev.image_sync.entry(img) {
-        return entry.remove_entry().0 == img;
+    if last {
+        dev.depth_aliases.remove(img);
+        evict_map_key(&mut dev.image_sync, &img);
     }
     last
 }
@@ -340,7 +351,13 @@ pub(crate) fn image_desc_from_d3d12(
     let is_depth = is_depth_pixel_format(format);
     if (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 || is_depth || hints.dsv {
         usage |= ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-    } else if (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 || hints.rtv {
+    } else if (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0
+        || hints.rtv
+        || matches!(
+            classify_alias_resource(desc, hints.dsv),
+            Some((AliasAspect::Color, _))
+        )
+    {
         usage |= ImageUsageFlags::COLOR_ATTACHMENT;
     }
     if (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 || hints.uav {

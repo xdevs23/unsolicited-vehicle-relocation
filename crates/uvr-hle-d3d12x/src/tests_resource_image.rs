@@ -141,11 +141,11 @@ fn expect_image_desc(format: u32, flags: u32, rtv: bool, dsv: bool) -> uvr_gfx_c
 }
 
 #[test]
-fn disambiguates_typeless_depth_versus_color_and_gates_color_attachment_by_rtv_usage() {
+fn disambiguates_typeless_depth_versus_color_and_keeps_depth_aliases_renderable() {
     let r32_sampled = expect_image_desc(39, 0, false, false);
     assert_eq!(r32_sampled.format, PixelFormat::R32Float);
     assert!(
-        !r32_sampled
+        r32_sampled
             .usage
             .contains(ImageUsageFlags::COLOR_ATTACHMENT)
     );
@@ -191,7 +191,13 @@ fn disambiguates_typeless_depth_versus_color_and_gates_color_attachment_by_rtv_u
     let r16_sampled = expect_image_desc(53, 0, false, false);
     assert_eq!(r16_sampled.format, PixelFormat::R16Unorm);
     assert!(
-        !r16_sampled
+        r16_sampled
+            .usage
+            .contains(ImageUsageFlags::COLOR_ATTACHMENT)
+    );
+    let rgba8_sampled = expect_image_desc(28, 0, false, false);
+    assert!(
+        !rgba8_sampled
             .usage
             .contains(ImageUsageFlags::COLOR_ATTACHMENT)
     );

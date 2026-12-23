@@ -14,7 +14,8 @@ use uvr_runtime_core::PhysicalPageStore;
 pub(crate) use self::retire::{
     cleanup_removed_descriptor_heap_refs, collect_gpu_handle_heap_clears,
     commit_cleared_resource_heap_slots, evict_destroyed_resource_from_heaps,
-    mark_resource_heap_slots_dirty, retire_gpu_handle_from_resource_heaps,
+    mark_resource_heap_slots_dirty, mark_resource_heap_uav_companions_pending,
+    retire_gpu_handle_from_resource_heaps,
 };
 use self::retire::{clear_all_decoded_slots, remove_synced_slot, set_synced_slot};
 use self::scan::{
@@ -29,6 +30,7 @@ use crate::error::D3D12XError;
 use crate::state::{
     CbvSrvUavDescriptor, DescriptorHeapState, ObjectTables, RecordedCmdOp, RecordedIndirectTarget,
 };
+use crate::storage_companion::{resolve_bound_image, storage_image_resource};
 use crate::uma_mirror::UmaStagingView;
 
 fn is_shader_visible_resource_heap(heap: &DescriptorHeapState, dev_handle: u64) -> bool {
@@ -233,7 +235,8 @@ pub(crate) fn resolve_resource_heap_slot(
             let Some(res) = tables.resources.get(&resource_handle) else {
                 return ResourceHeapSlot::Empty;
             };
-            let Some(image) = res.gpu_image else {
+            let Some((image, view)) = resolve_bound_image(tables, resource_handle, is_uav, view)
+            else {
                 return ResourceHeapSlot::Empty;
             };
             if is_uav {
@@ -287,7 +290,15 @@ pub(crate) fn collect_resource_heap_diff(
                             slot: ResourceHeapSlot::Empty,
                         });
                     }
-                    if descriptor_resource_handle(desc)
+                    let target_res = match desc {
+                        CbvSrvUavDescriptor::Image {
+                            resource_handle,
+                            is_uav: true,
+                            ..
+                        } => Some(storage_image_resource(tables, resource_handle)),
+                        _ => descriptor_resource_handle(desc),
+                    };
+                    if target_res
                         .and_then(|res_h| tables.resources.get(&res_h))
                         .is_some_and(resource_needs_materialization)
                     {

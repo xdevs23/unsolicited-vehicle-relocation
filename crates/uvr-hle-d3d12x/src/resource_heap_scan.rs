@@ -100,6 +100,7 @@ impl SlotScanCtx<'_> {
                 self.heap
                     .uav_image_slots
                     .extend([(slot_idx, resource_handle)]);
+                self.heap.pending_storage_companion_slots.extend([slot_idx]);
             }
             CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size, .. } => {
                 if self

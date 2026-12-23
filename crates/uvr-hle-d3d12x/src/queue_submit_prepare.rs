@@ -11,13 +11,16 @@ use uvr_runtime_core::PhysicalPageStore;
 use crate::buffer_stride_table::{
     BufferStrideBatch, BufferStrideTableReservation, sync_buffer_stride_table,
 };
+use crate::depth_color_alias::AliasGroupUndo;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
+use crate::fence_cascade::dedup_tickets_by_role;
 use crate::global_va_table::{
     GlobalVaTableReservation, GlobalVaTableSync, destroy_global_va_table_buffers,
     sync_global_va_table,
 };
 use crate::pso_resolve::PendingAsyncPipelines;
+use crate::queue_alias_sync::insert_alias_exports;
 use crate::queue_com::resolve_pending_fence_waits;
 use crate::queue_flush::{
     BufferSyncCommits, PersistentFlushJob, ResolvedSourceFlushes, snapshot_source_flushes,
@@ -56,6 +59,7 @@ pub(crate) struct PreparedExecution {
     pub unreadable_image_commits: Vec<ImageUnreadableCommit>,
     pub buffer_sync_commits: BufferSyncCommits,
     pub gpu_written_images: Vec<ImageHandle>,
+    pub alias_written_images: Vec<ImageHandle>,
     pub gpu_written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
     pub query_value_writes: Vec<(usize, PendingValueWrite)>,
     pub global_va_table_reservation: Option<GlobalVaTableReservation>,
@@ -63,6 +67,7 @@ pub(crate) struct PreparedExecution {
     pub buffer_stride_table_reservation: Option<BufferStrideTableReservation>,
     pub obsolete_buffer_stride_buffer: Option<(Arc<dyn GraphicsDevice>, BufferHandle)>,
     pub deferred_draws: u64,
+    pub alias_undo: Vec<AliasGroupUndo>,
     pub submission: Option<GpuSubmission>,
 }
 
@@ -206,6 +211,42 @@ fn build_staging_views(
     (Some(uma_view), Some(query_view))
 }
 
+fn build_gpu_submission(
+    tables: &mut ObjectTables,
+    ctx: &ExecutionContext<'_>,
+    preuploaded_images: &[ImageHandle],
+    mut gpu_ops: Vec<RecordedGpuOp>,
+    waits: Vec<SubmissionTicket>,
+) -> (Option<GpuSubmission>, Vec<ImageHandle>, Vec<AliasGroupUndo>) {
+    let Some(gpu_dev) = tables.gpu_device_for(ctx.dev_handle) else {
+        if let Some(queue) = tables.command_queues.get_mut(&ctx.queue_handle) {
+            queue.pending_waits.clear();
+        }
+        return (None, Vec::new(), Vec::new());
+    };
+    let alias_plan = insert_alias_exports(tables, ctx.dev_handle, preuploaded_images, &mut gpu_ops);
+    let role = if alias_plan.has_exports && ctx.role == QueueRole::Transfer {
+        QueueRole::Graphics
+    } else {
+        ctx.role
+    };
+    let prev_ticket = tables
+        .command_queues
+        .get(&ctx.queue_handle)
+        .and_then(|q| q.last_ticket);
+    let waits = match prev_ticket {
+        Some(prev) if prev.role != role => dedup_tickets_by_role(waits.into_iter().chain([prev])),
+        _ => waits,
+    };
+    let submission = GpuSubmission {
+        gpu_dev,
+        role,
+        gpu_ops,
+        waits,
+    };
+    (Some(submission), alias_plan.written_images, alias_plan.undo)
+}
+
 fn translate_prepared_execution(
     tables: &mut ObjectTables,
     ctx: &ExecutionContext<'_>,
@@ -264,20 +305,21 @@ fn translate_prepared_execution(
     gpu_ops.extend(translated.ops);
     let (mut digest_commits, mut unreadable_image_commits) =
         finalize_uma_staging_commits(uma_prep, active_staging, &mut flushes);
+    let preuploaded_images: Vec<ImageHandle> = preupload
+        .digest_commits
+        .iter()
+        .filter(|commit| commit.uploaded)
+        .map(|commit| commit.image)
+        .collect();
     digest_commits.extend(preupload.digest_commits);
     unreadable_image_commits.extend(preupload.unreadable_commits);
-    let submission = tables
-        .gpu_device_for(ctx.dev_handle)
-        .map(|gpu_dev| GpuSubmission {
-            gpu_dev,
-            role: ctx.role,
-            gpu_ops,
-            waits,
-        });
-    if submission.is_none()
-        && let Some(queue) = tables.command_queues.get_mut(&ctx.queue_handle)
-    {
-        queue.pending_waits.clear();
+    let (submission, plan_written_images, alias_undo) =
+        build_gpu_submission(tables, ctx, &preuploaded_images, gpu_ops, waits);
+    let mut alias_written_images = translated.definite_written_images;
+    for img in plan_written_images {
+        if !alias_written_images.contains(&img) {
+            alias_written_images.push(img);
+        }
     }
     Ok(PreparedExecution {
         active_staging,
@@ -294,6 +336,7 @@ fn translate_prepared_execution(
             used_global_va_table: translated.used_global_va_table,
         },
         gpu_written_images: translated.written_images,
+        alias_written_images,
         gpu_written_buffer_pages: translated.written_buffer_pages,
         query_value_writes: translated.query_value_writes,
         global_va_table_reservation: global_va_sync.reservation,
@@ -301,6 +344,7 @@ fn translate_prepared_execution(
         buffer_stride_table_reservation: stride_sync.reservation,
         obsolete_buffer_stride_buffer: stride_sync.retired_buffer,
         deferred_draws: translated.deferred_draws,
+        alias_undo,
         submission,
     })
 }

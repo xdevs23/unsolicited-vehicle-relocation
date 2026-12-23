@@ -57,7 +57,7 @@ impl ResourceGpuCleanup {
 }
 
 pub(crate) enum ReleaseCleanup {
-    Resource(ResourceGpuCleanup),
+    Resources(Vec<ResourceGpuCleanup>),
     DescriptorHeapSet {
         device: Arc<dyn GraphicsDevice>,
         sampler_handle: Option<SamplerHeapSetHandle>,
@@ -72,7 +72,10 @@ pub(crate) enum ReleaseCleanup {
 impl ReleaseCleanup {
     pub(crate) fn run(self) -> Vec<(u64, Vec<u32>)> {
         match self {
-            Self::Resource(cleanup) => cleanup.destroy(),
+            Self::Resources(cleanups) => cleanups
+                .iter()
+                .flat_map(ResourceGpuCleanup::destroy)
+                .collect(),
             Self::DescriptorHeapSet {
                 device,
                 sampler_handle,
@@ -136,9 +139,29 @@ impl ReleaseOutcome {
 }
 
 pub(crate) fn remove_resource(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
+    let companion = tables
+        .resources
+        .get(&handle)
+        .and_then(|res| tables.devices.get_mut(&res.device_handle))
+        .and_then(|dev| dev.storage_companions.remove_owner(handle));
+    let (mut cleanups, host_free) = detach_resource(tables, handle);
+    if let Some(companion) = companion {
+        cleanups.extend(detach_resource(tables, companion).0);
+    }
+    ReleaseOutcome {
+        cleanup: (!cleanups.is_empty()).then_some(ReleaseCleanup::Resources(cleanups)),
+        host_free,
+        removed_fence: false,
+    }
+}
+
+fn detach_resource(
+    tables: &mut ObjectTables,
+    handle: u64,
+) -> (Vec<ResourceGpuCleanup>, Option<HostFreeRequest>) {
     tables.fast_views.remove_resource(handle);
     let Some(res) = tables.resources.remove(&handle) else {
-        return ReleaseOutcome::empty();
+        return (Vec::new(), None);
     };
     let mut destroy_buffer = res.gpu_buffer;
     let mut destroy_image = res.gpu_image;
@@ -200,25 +223,21 @@ pub(crate) fn remove_resource(tables: &mut ObjectTables, handle: u64) -> Release
     evict_destroyed_resource_from_heaps(tables, res.device_handle, handle);
     let heap_clears =
         collect_gpu_handle_heap_clears(tables, res.device_handle, destroy_buffer, destroy_image);
-    let cleanup = res
+    let cleanups = res
         .gpu_device
         .filter(|_| destroy_buffer.is_some() || destroy_image.is_some())
-        .map(|device| {
-            ReleaseCleanup::Resource(ResourceGpuCleanup {
-                device,
-                heap_clears,
-                buffer: destroy_buffer,
-                image: destroy_image,
-            })
-        });
+        .map(|device| ResourceGpuCleanup {
+            device,
+            heap_clears,
+            buffer: destroy_buffer,
+            image: destroy_image,
+        })
+        .into_iter()
+        .collect();
     let host_free = res
         .host_alloc
         .map(|(ptr, attributes)| HostFreeRequest { ptr, attributes });
-    ReleaseOutcome {
-        cleanup,
-        host_free,
-        removed_fence: false,
-    }
+    (cleanups, host_free)
 }
 
 fn remove_device(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
@@ -232,7 +251,12 @@ fn remove_device(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
     let Some(mut dev) = tables.devices.remove(&handle) else {
         return ReleaseOutcome::empty();
     };
-    let placed_handles: Vec<u64> = dev.placed_srv_images.drain().map(|(_, h)| h).collect();
+    let placed_handles: Vec<u64> = dev
+        .placed_srv_images
+        .drain()
+        .map(|(_, h)| h)
+        .chain(dev.storage_companions.drain_companions())
+        .collect();
     dev.placed_srv_image_keys.clear();
     let mut placed_resources = Vec::new();
     for res_handle in placed_handles {
