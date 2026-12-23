@@ -244,18 +244,19 @@ impl ImageRecord {
         }
     }
 
-    pub fn get_or_create_storage_view(
+    pub(crate) fn get_or_create_storage_view(
         &mut self,
         device: &ash::Device,
         handle: ImageHandle,
         spec: Option<ImageViewSpec>,
         expected_component: Option<ImageComponentType>,
         expected_view_kind: Option<ImageViewKind>,
-    ) -> Result<Option<vk::ImageView>, VulkanError> {
+    ) -> Result<Option<(vk::ImageView, vk::Format)>, VulkanError> {
         let default_view = self.view;
+        let default_format = self.vk_format;
         let src = self.custom_view_source(handle);
         match plan_custom_storage_view(&src, spec, expected_component, expected_view_kind)? {
-            ImageViewPlan::Default => Ok(Some(default_view)),
+            ImageViewPlan::Default => Ok(Some((default_view, default_format))),
             ImageViewPlan::Custom(key) => get_or_create_custom_view(
                 device,
                 &mut self.custom_views,
@@ -263,7 +264,7 @@ impl ImageRecord {
                 &src,
                 Some(key),
             )
-            .map(Some),
+            .map(|view| Some((view, key.format))),
             ImageViewPlan::Incompatible(_) => Ok(None),
         }
     }

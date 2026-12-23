@@ -10,8 +10,10 @@ use uvr_gfx_core::{
 };
 
 use crate::command_descriptors::ResolvedDescriptorBinding;
+use crate::error::VulkanError;
 use crate::image::ImageTable;
 use crate::image_export::ImageExportIncompatibility;
+use crate::image_view_compat::vk_format_component_type;
 use crate::image_views_custom::{ImageViewIncompatibility, ImageViewPlan};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,6 +31,14 @@ struct DroppedStorageView {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct NarrowIntStorageAsFloat {
+    location: StorageViewLocation,
+    resource_format: PixelFormat,
+    view_format: PixelFormat,
+    vk_format: vk::Format,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SkippedExport {
     pub(crate) src_format: PixelFormat,
     pub(crate) dst_format: PixelFormat,
@@ -38,12 +48,102 @@ pub(crate) struct SkippedExport {
 #[derive(Default)]
 pub(crate) struct ImageDiagnostics {
     dropped_storage_views: HashSet<DroppedStorageView>,
+    narrow_int_storage_as_float: HashSet<NarrowIntStorageAsFloat>,
     skipped_exports: HashSet<SkippedExport>,
+}
+
+const fn is_narrow_integer_format(format: PixelFormat) -> bool {
+    matches!(
+        format,
+        PixelFormat::R8Uint
+            | PixelFormat::R8Sint
+            | PixelFormat::Rg8Uint
+            | PixelFormat::Rg8Sint
+            | PixelFormat::Rgba8Uint
+            | PixelFormat::Rgba8Sint
+            | PixelFormat::R16Uint
+            | PixelFormat::R16Sint
+            | PixelFormat::Rg16Uint
+            | PixelFormat::Rg16Sint
+            | PixelFormat::Rgba16Uint
+            | PixelFormat::Rgba16Sint
+            | PixelFormat::Rgb10A2Uint
+    )
+}
+
+fn effective_view_format(resource_format: PixelFormat, view: Option<ImageViewSpec>) -> PixelFormat {
+    view.map(|spec| spec.format)
+        .filter(|&format| format != PixelFormat::Unknown)
+        .unwrap_or(resource_format)
+}
+
+fn classify_narrow_int_storage_as_float(
+    location: StorageViewLocation,
+    resource_format: PixelFormat,
+    view: Option<ImageViewSpec>,
+    expected_component: Option<ImageComponentType>,
+    vk_format: vk::Format,
+) -> Option<NarrowIntStorageAsFloat> {
+    let view_format = effective_view_format(resource_format, view);
+    if !is_narrow_integer_format(resource_format) && !is_narrow_integer_format(view_format) {
+        return None;
+    }
+    let viewed_as_float = expected_component == Some(ImageComponentType::Float)
+        || vk_format_component_type(vk_format, vk::ImageAspectFlags::COLOR)
+            == Some(ImageComponentType::Float);
+    viewed_as_float.then_some(NarrowIntStorageAsFloat {
+        location,
+        resource_format,
+        view_format,
+        vk_format,
+    })
 }
 
 impl ImageDiagnostics {
     fn is_first_dropped_storage_view(&mut self, dropped: DroppedStorageView) -> bool {
         self.dropped_storage_views.insert(dropped)
+    }
+
+    fn record_narrow_int_storage_as_float(
+        &mut self,
+        location: StorageViewLocation,
+        resource_format: PixelFormat,
+        view: Option<ImageViewSpec>,
+        expected_component: Option<ImageComponentType>,
+        vk_format: vk::Format,
+    ) -> Option<NarrowIntStorageAsFloat> {
+        let event = classify_narrow_int_storage_as_float(
+            location,
+            resource_format,
+            view,
+            expected_component,
+            vk_format,
+        )?;
+        self.narrow_int_storage_as_float
+            .insert(event)
+            .then_some(event)
+    }
+
+    pub(crate) fn log_narrow_int_storage_as_float_once(
+        &mut self,
+        location: StorageViewLocation,
+        resource_format: PixelFormat,
+        view: Option<ImageViewSpec>,
+        expected_component: Option<ImageComponentType>,
+        vk_format: vk::Format,
+    ) {
+        if let Some(event) = self.record_narrow_int_storage_as_float(
+            location,
+            resource_format,
+            view,
+            expected_component,
+            vk_format,
+        ) {
+            eprintln!(
+                "uvr-gfx-vulkan: narrow integer storage image viewed as float: location={:?} resource_format={:?} view_format={:?} vk_format={:?}",
+                event.location, event.resource_format, event.view_format, event.vk_format
+            );
+        }
     }
 
     pub(crate) fn log_skipped_export_once(&mut self, skipped: SkippedExport) {
@@ -77,6 +177,40 @@ pub(crate) fn storage_view_incompatibility(
 }
 
 impl ImageTable {
+    pub(crate) fn get_or_create_storage_view_logged(
+        &mut self,
+        device: &ash::Device,
+        location: StorageViewLocation,
+        image: ImageHandle,
+        view: Option<ImageViewSpec>,
+        expected_component: Option<ImageComponentType>,
+        expected_view_kind: Option<ImageViewKind>,
+    ) -> Result<Option<vk::ImageView>, VulkanError> {
+        let (resolved, resource_format) = {
+            let record = self.get_mut(image)?;
+            let resource_format = record.pixel_format;
+            let resolved = record.get_or_create_storage_view(
+                device,
+                image,
+                view,
+                expected_component,
+                expected_view_kind,
+            )?;
+            (resolved, resource_format)
+        };
+        let Some((vk_view, vk_format)) = resolved else {
+            return Ok(None);
+        };
+        self.diagnostics.log_narrow_int_storage_as_float_once(
+            location,
+            resource_format,
+            view,
+            expected_component,
+            vk_format,
+        );
+        Ok(Some(vk_view))
+    }
+
     pub(crate) fn note_dropped_storage_view(
         &mut self,
         location: StorageViewLocation,
@@ -96,10 +230,7 @@ impl ImageTable {
         let dropped = DroppedStorageView {
             location,
             resource_format,
-            view_format: view
-                .map(|spec| spec.format)
-                .filter(|&format| format != PixelFormat::Unknown)
-                .unwrap_or(resource_format),
+            view_format: effective_view_format(resource_format, view),
             reason,
         };
         if self.diagnostics.is_first_dropped_storage_view(dropped) {

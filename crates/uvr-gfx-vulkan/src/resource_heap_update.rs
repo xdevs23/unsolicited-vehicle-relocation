@@ -154,16 +154,21 @@ fn resolve_heap_storage_view(
 ) -> Result<Option<ResolvedHeapImageView>, VulkanError> {
     let view = view.map(ImageViewSpec::with_identity_swizzle);
     let expected_view_kind = view.and_then(|v| v.view_kind);
-    let record = ctx.images.get_mut(image)?;
-    let storage_view = resolve_optional_heap_view(record.get_or_create_storage_view(
+    let storage_view = resolve_optional_heap_view(ctx.images.get_or_create_storage_view_logged(
         ctx.device,
+        StorageViewLocation::ResourceHeap,
         image,
         view,
         None,
         expected_view_kind,
-    ))?
-    .map(|view| resolved_heap_image_view(record, image, view));
-    if storage_view.is_none() {
+    ))?;
+    if let Some(vk_view) = storage_view {
+        Ok(Some(resolved_heap_image_view(
+            ctx.images.get(image)?,
+            image,
+            vk_view,
+        )))
+    } else {
         ctx.images.note_dropped_storage_view(
             StorageViewLocation::ResourceHeap,
             image,
@@ -171,8 +176,8 @@ fn resolve_heap_storage_view(
             None,
             expected_view_kind,
         );
+        Ok(None)
     }
-    Ok(storage_view)
 }
 
 fn resolve_slot_updates(

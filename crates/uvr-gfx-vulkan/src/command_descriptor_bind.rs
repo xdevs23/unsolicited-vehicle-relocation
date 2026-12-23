@@ -22,6 +22,7 @@ use crate::command_resource_heap::{
     resolve_variable_descriptor_set,
 };
 use crate::error::VulkanError;
+use crate::image_diagnostics::StorageViewLocation;
 use crate::pipeline_formats::map_descriptor_type;
 use crate::queue_tickets::QueueTicketSet;
 use crate::resource_heap_set::ResourceHeapSetPool;
@@ -99,33 +100,36 @@ fn make_image_descriptor_info(
     image: uvr_gfx_core::ImageHandle,
     view_spec: Option<uvr_gfx_core::ImageViewSpec>,
 ) -> Result<Option<vk::DescriptorImageInfo>, VulkanError> {
-    let (view, stored_layout, tickets) = {
-        let img = rec.images.get_mut(image)?;
-        let expected_view_kind = entry
-            .image_view_kind
-            .or_else(|| view_spec.and_then(|v| v.view_kind));
-        let view = if entry.kind == DescriptorBindingKind::SampledTexture {
-            img.get_or_create_sampled_view(
-                rec.device,
-                image,
-                view_spec,
-                entry.image_component_type,
-                expected_view_kind,
-            )?
-        } else {
-            img.get_or_create_storage_view(
-                rec.device,
-                image,
-                view_spec,
-                entry.image_component_type,
-                expected_view_kind,
-            )?
+    let expected_view_kind = entry
+        .image_view_kind
+        .or_else(|| view_spec.and_then(|v| v.view_kind));
+    let view = if entry.kind == DescriptorBindingKind::SampledTexture {
+        rec.images.get_mut(image)?.get_or_create_sampled_view(
+            rec.device,
+            image,
+            view_spec,
+            entry.image_component_type,
+            expected_view_kind,
+        )?
+    } else {
+        let loc = StorageViewLocation::FixedBinding {
+            set: entry.set,
+            binding: entry.binding,
         };
-        (view, img.current_layout, img.tickets)
+        rec.images.get_or_create_storage_view_logged(
+            rec.device,
+            loc,
+            image,
+            view_spec,
+            entry.image_component_type,
+            expected_view_kind,
+        )?
     };
     let Some(view) = view else {
         return Ok(None);
     };
+    let img = rec.images.get(image)?;
+    let (stored_layout, tickets) = (img.current_layout, img.tickets);
     let cur = rec.current_layout(image, stored_layout);
     let image_layout = if cur == vk::ImageLayout::UNDEFINED {
         vk::ImageLayout::GENERAL
