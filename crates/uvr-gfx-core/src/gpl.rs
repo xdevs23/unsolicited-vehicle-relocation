@@ -364,6 +364,10 @@ pub trait PipelineResolver: Send + Sync {
     fn pipeline_inline_samplers(&self, handle: PipelineHandle)
     -> Option<Vec<InlineSamplerBinding>>;
 
+    fn pipeline_fixed_sampled_image_bindings(&self, _handle: PipelineHandle) -> Vec<u32> {
+        Vec::new()
+    }
+
     fn pipeline_fixed_storage_image_bindings(&self, _handle: PipelineHandle) -> Vec<u32> {
         Vec::new()
     }

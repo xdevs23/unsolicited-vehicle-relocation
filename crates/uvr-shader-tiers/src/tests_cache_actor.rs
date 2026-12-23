@@ -45,6 +45,7 @@ pub(crate) fn empty_metadata() -> PipelineMetadata {
         table_slot_limits: Vec::new(),
         sampler_table_slot_limits: Vec::new(),
         inline_samplers: Vec::new(),
+        fixed_sampled_image_bindings: Vec::new(),
         fixed_storage_image_bindings: Vec::new(),
         layout_flags: crate::cache_types::PipelineLayoutFlags::default(),
         compute_workgroup_size: None,

@@ -9,7 +9,8 @@ use uvr_gfx_core::{
     GLOBAL_VA_TABLE_DESCRIPTOR_SET, InlineSamplerBinding, PipelineLayoutDesc,
     PipelineStateDescriptor, RESOURCE_HEAP_SAMPLED_IMAGE_SET, RESOURCE_HEAP_STORAGE_BUFFER_SET,
     RESOURCE_HEAP_STORAGE_IMAGE_SET, RESOURCE_HEAP_STRIDE_BINDING, RootArgumentLayout,
-    SAMPLER_HEAP_DESCRIPTOR_SET, STORAGE_IMAGE_SET, ShaderStage, decode_resource_binding,
+    SAMPLED_IMAGE_SET, SAMPLER_HEAP_DESCRIPTOR_SET, STORAGE_IMAGE_SET, ShaderStage,
+    decode_resource_binding,
 };
 use uvr_shader_core::ResourceKind;
 
@@ -91,20 +92,38 @@ pub(crate) fn layout_uses_buffer_stride_table(layout: &PipelineLayoutDesc) -> bo
     })
 }
 
-pub(crate) fn layout_fixed_storage_image_bindings(layout: &PipelineLayoutDesc) -> Vec<u32> {
+fn layout_fixed_image_bindings(
+    layout: &PipelineLayoutDesc,
+    set: u32,
+    kind: DescriptorBindingKind,
+) -> Vec<u32> {
     let mut bindings: Vec<u32> = layout
         .bindings
         .iter()
         .filter(|spec| {
-            spec.set == STORAGE_IMAGE_SET
-                && spec.kind == DescriptorBindingKind::StorageTexture
-                && spec.shape == DescriptorBindingShape::Fixed
+            spec.set == set && spec.kind == kind && spec.shape == DescriptorBindingShape::Fixed
         })
         .map(|spec| spec.binding)
         .collect();
     bindings.sort_unstable();
     bindings.dedup();
     bindings
+}
+
+pub(crate) fn layout_fixed_sampled_image_bindings(layout: &PipelineLayoutDesc) -> Vec<u32> {
+    layout_fixed_image_bindings(
+        layout,
+        SAMPLED_IMAGE_SET,
+        DescriptorBindingKind::SampledTexture,
+    )
+}
+
+pub(crate) fn layout_fixed_storage_image_bindings(layout: &PipelineLayoutDesc) -> Vec<u32> {
+    layout_fixed_image_bindings(
+        layout,
+        STORAGE_IMAGE_SET,
+        DescriptorBindingKind::StorageTexture,
+    )
 }
 
 pub(crate) struct StageSlotSummary {
@@ -243,6 +262,7 @@ pub(crate) fn build_pipeline_metadata(
         table_slot_limits: slots.table_slot_limits,
         sampler_table_slot_limits: slots.sampler_table_slot_limits,
         inline_samplers,
+        fixed_sampled_image_bindings: layout_fixed_sampled_image_bindings(layout_desc),
         fixed_storage_image_bindings: layout_fixed_storage_image_bindings(layout_desc),
         layout_flags,
         compute_workgroup_size,

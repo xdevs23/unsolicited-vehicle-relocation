@@ -216,6 +216,11 @@ impl Tier1PipelineResolver {
         self.cache.pipeline_meta(handle).map(|meta| f(&meta))
     }
 
+    fn has_layout_flag(&self, handle: PipelineHandle, flag: PipelineLayoutFlags) -> bool {
+        self.pipeline_meta(handle, |meta| meta.layout_flags.contains(flag))
+            .unwrap_or(false)
+    }
+
     pub(crate) fn builder(&self) -> PipelineBuilder<'_> {
         PipelineBuilder {
             device: self.device.as_ref(),
@@ -409,65 +414,42 @@ impl PipelineResolver for Tier1PipelineResolver {
         self.pipeline_meta(handle, |meta| meta.inline_samplers.clone())
     }
 
+    fn pipeline_fixed_sampled_image_bindings(&self, handle: PipelineHandle) -> Vec<u32> {
+        self.pipeline_meta(handle, |meta| meta.fixed_sampled_image_bindings.clone())
+            .unwrap_or_default()
+    }
+
     fn pipeline_fixed_storage_image_bindings(&self, handle: PipelineHandle) -> Vec<u32> {
         self.pipeline_meta(handle, |meta| meta.fixed_storage_image_bindings.clone())
             .unwrap_or_default()
     }
 
     fn pipeline_uses_sampler_heap(&self, handle: PipelineHandle) -> bool {
-        self.pipeline_meta(handle, |meta| {
-            meta.layout_flags
-                .contains(PipelineLayoutFlags::SAMPLER_HEAP)
-        })
-        .unwrap_or(false)
+        self.has_layout_flag(handle, PipelineLayoutFlags::SAMPLER_HEAP)
     }
 
     fn pipeline_uses_global_va_table(&self, handle: PipelineHandle) -> bool {
-        self.pipeline_meta(handle, |meta| {
-            meta.layout_flags
-                .contains(PipelineLayoutFlags::GLOBAL_VA_TABLE)
-        })
-        .unwrap_or(false)
+        self.has_layout_flag(handle, PipelineLayoutFlags::GLOBAL_VA_TABLE)
     }
 
     fn pipeline_uses_buffer_stride_table(&self, handle: PipelineHandle) -> bool {
-        self.pipeline_meta(handle, |meta| {
-            meta.layout_flags
-                .contains(PipelineLayoutFlags::BUFFER_STRIDE_TABLE)
-        })
-        .unwrap_or(false)
+        self.has_layout_flag(handle, PipelineLayoutFlags::BUFFER_STRIDE_TABLE)
     }
 
     fn pipeline_uses_resource_heap(&self, handle: PipelineHandle) -> bool {
-        self.pipeline_meta(handle, |meta| {
-            meta.layout_flags
-                .contains(PipelineLayoutFlags::RESOURCE_HEAP)
-        })
-        .unwrap_or(false)
+        self.has_layout_flag(handle, PipelineLayoutFlags::RESOURCE_HEAP)
     }
 
     fn pipeline_uses_resource_heap_sampled_images(&self, handle: PipelineHandle) -> bool {
-        self.pipeline_meta(handle, |meta| {
-            meta.layout_flags
-                .contains(PipelineLayoutFlags::RESOURCE_HEAP_SAMPLED_IMAGES)
-        })
-        .unwrap_or(false)
+        self.has_layout_flag(handle, PipelineLayoutFlags::RESOURCE_HEAP_SAMPLED_IMAGES)
     }
 
     fn pipeline_uses_resource_heap_storage_images(&self, handle: PipelineHandle) -> bool {
-        self.pipeline_meta(handle, |meta| {
-            meta.layout_flags
-                .contains(PipelineLayoutFlags::RESOURCE_HEAP_STORAGE_IMAGES)
-        })
-        .unwrap_or(false)
+        self.has_layout_flag(handle, PipelineLayoutFlags::RESOURCE_HEAP_STORAGE_IMAGES)
     }
 
     fn pipeline_uses_resource_heap_stride_table(&self, handle: PipelineHandle) -> bool {
-        self.pipeline_meta(handle, |meta| {
-            meta.layout_flags
-                .contains(PipelineLayoutFlags::RESOURCE_HEAP_STRIDE_TABLE)
-        })
-        .unwrap_or(false)
+        self.has_layout_flag(handle, PipelineLayoutFlags::RESOURCE_HEAP_STRIDE_TABLE)
     }
 
     fn compute_workgroup_size(&self, handle: PipelineHandle) -> Option<[u32; 3]> {

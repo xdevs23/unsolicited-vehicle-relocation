@@ -2,6 +2,7 @@
 
 use crate::pipeline::PipelineStageMask;
 
+pub const SAMPLED_IMAGE_SET: u32 = 1;
 pub const STORAGE_IMAGE_SET: u32 = 3;
 pub const SAMPLER_HEAP_DESCRIPTOR_SET: u32 = 4;
 pub const SAMPLER_HEAP_BINDING: u32 = 0;

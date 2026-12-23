@@ -14,7 +14,9 @@ use uvr_shader_core::{
 };
 
 use crate::resolver::Tier1PipelineResolver;
-use crate::stage_slots::layout_fixed_storage_image_bindings;
+use crate::stage_slots::{
+    layout_fixed_sampled_image_bindings, layout_fixed_storage_image_bindings,
+};
 use crate::tests_fixtures::{
     CountingTools, SampleGraphicsInput, TempCacheDir, build_tools, gpl_features, sample_identity,
 };
@@ -99,6 +101,10 @@ fn fixed_storage_image_bindings_survive_tier2_swap_and_cached_stage_reload() {
             panic!("graphics resolve must succeed");
         };
         assert_eq!(
+            cold.pipeline_fixed_sampled_image_bindings(resolved.handle),
+            vec![4, 5]
+        );
+        assert_eq!(
             cold.pipeline_fixed_storage_image_bindings(resolved.handle),
             vec![5, 10]
         );
@@ -106,6 +112,10 @@ fn fixed_storage_image_bindings_survive_tier2_swap_and_cached_stage_reload() {
         last = Some(resolved.tier);
     }
     assert_eq!(last, Some(PipelineTier::Tier2Optimized));
+    assert_eq!(
+        cold.pipeline_fixed_sampled_image_bindings(PipelineHandle::new(NonZeroU64::MAX)),
+        Vec::<u32>::new()
+    );
     assert_eq!(
         cold.pipeline_fixed_storage_image_bindings(PipelineHandle::new(NonZeroU64::MAX)),
         Vec::<u32>::new()
@@ -116,6 +126,10 @@ fn fixed_storage_image_bindings_survive_tier2_swap_and_cached_stage_reload() {
     let Ok(resolved) = warm.resolve_graphics(&input.desc, &input.variant, &stages) else {
         panic!("warm graphics resolve must succeed");
     };
+    assert_eq!(
+        warm.pipeline_fixed_sampled_image_bindings(resolved.handle),
+        vec![4, 5]
+    );
     assert_eq!(
         warm.pipeline_fixed_storage_image_bindings(resolved.handle),
         vec![5, 10]
@@ -140,6 +154,12 @@ fn only_fixed_storage_textures_on_the_storage_set_are_listed_once_in_order() {
     let variable = DescriptorBindingShape::VariableUpdateAfterBind { max_count: 8 };
     let layout = PipelineLayoutDesc {
         bindings: vec![
+            spec(1, 7, DescriptorBindingKind::SampledTexture, fixed),
+            spec(1, 3, DescriptorBindingKind::SampledTexture, fixed),
+            spec(1, 7, DescriptorBindingKind::SampledTexture, fixed),
+            spec(1, 4, DescriptorBindingKind::SampledTexture, variable),
+            spec(1, 8, DescriptorBindingKind::StorageTexture, fixed),
+            spec(7, 0, DescriptorBindingKind::SampledTexture, fixed),
             spec(3, 9, DescriptorBindingKind::StorageTexture, fixed),
             spec(3, 2, DescriptorBindingKind::StorageTexture, fixed),
             spec(3, 9, DescriptorBindingKind::StorageTexture, fixed),
@@ -149,5 +169,6 @@ fn only_fixed_storage_textures_on_the_storage_set_are_listed_once_in_order() {
         ],
         push_constant_bytes: 0,
     };
+    assert_eq!(layout_fixed_sampled_image_bindings(&layout), vec![3, 7]);
     assert_eq!(layout_fixed_storage_image_bindings(&layout), vec![2, 9]);
 }

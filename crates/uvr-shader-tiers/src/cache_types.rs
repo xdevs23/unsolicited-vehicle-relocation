@@ -157,6 +157,7 @@ pub struct PipelineMetadata {
     pub table_slot_limits: Vec<(u32, u32)>,
     pub sampler_table_slot_limits: Vec<(u32, u32)>,
     pub inline_samplers: Vec<InlineSamplerBinding>,
+    pub fixed_sampled_image_bindings: Vec<u32>,
     pub fixed_storage_image_bindings: Vec<u32>,
     pub layout_flags: PipelineLayoutFlags,
     pub compute_workgroup_size: Option<[u32; 3]>,

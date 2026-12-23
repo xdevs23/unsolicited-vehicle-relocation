@@ -121,8 +121,8 @@ pub use root_layout::{
     DESCRIPTOR_BINDING_PARAM_STRIDE, RESOURCE_HEAP_BINDING, RESOURCE_HEAP_META_STRIDE_BYTES,
     RESOURCE_HEAP_SAMPLED_IMAGE_SET, RESOURCE_HEAP_STORAGE_BUFFER_SET,
     RESOURCE_HEAP_STORAGE_IMAGE_SET, RESOURCE_HEAP_STRIDE_BINDING, RootArgumentKind,
-    RootArgumentLayout, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, STORAGE_IMAGE_SET,
-    decode_resource_binding, sampler_heap_stage_mask,
+    RootArgumentLayout, SAMPLED_IMAGE_SET, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET,
+    STORAGE_IMAGE_SET, decode_resource_binding, sampler_heap_stage_mask,
 };
 pub use sampler::{SamplerAddressMode, SamplerBorderColor, SamplerDesc, SamplerFilter};
 pub use submission_timing::SubmissionTiming;
