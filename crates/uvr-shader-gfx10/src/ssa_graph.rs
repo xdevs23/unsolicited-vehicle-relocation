@@ -138,6 +138,30 @@ impl<'a> SsaGraph<'a> {
         }
     }
 
+    pub(crate) fn outcomes_on_entry(&self, join: usize, from: BlockId) -> Vec<BranchOutcome> {
+        let Some(node) = self.node_of_block(from) else {
+            return Vec::new();
+        };
+        let mut outcomes = self.dominating_branches(node);
+        if let Some(&IrOp::BranchConditional {
+            cond,
+            true_target,
+            false_target,
+            ..
+        }) = self.block_by_node[node]
+            .instructions
+            .last()
+            .map(|inst| &inst.op)
+            && true_target != false_target
+        {
+            outcomes.push(BranchOutcome {
+                cond,
+                taken: self.node_of_block(true_target) == Some(join),
+            });
+        }
+        outcomes
+    }
+
     pub(crate) fn dominating_branches(&self, mut node: usize) -> Vec<BranchOutcome> {
         let mut outcomes = Vec::new();
         while node != self.idom[node] {

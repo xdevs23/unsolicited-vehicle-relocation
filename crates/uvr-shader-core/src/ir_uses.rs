@@ -215,7 +215,9 @@ fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
             visit_resource_ref(*buffer, visit);
             visit(*byte_offset);
         }
-        IrOp::BufferStride { buffer, .. } => visit_resource_ref(*buffer, visit),
+        IrOp::BufferStride { buffer, .. } | IrOp::BufferByteLength { buffer } => {
+            visit_resource_ref(*buffer, visit);
+        }
         IrOp::BufferStore {
             buffer,
             byte_offset: addr,
@@ -372,6 +374,7 @@ impl IrOp {
             | Self::BufferFormatStore { .. }
             | Self::BufferMaskedStore { .. }
             | Self::BufferStride { .. }
+            | Self::BufferByteLength { .. }
             | Self::StoreOutput { .. }
             | Self::StoreBuiltIn { .. }
             | Self::StoreMeshPosition { .. }

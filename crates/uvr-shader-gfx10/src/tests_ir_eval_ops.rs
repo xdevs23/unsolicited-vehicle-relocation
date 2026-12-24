@@ -56,6 +56,7 @@ pub(crate) fn eval_unary(op: UnaryOp, scalar: ScalarType, v: u64) -> u64 {
         (UnaryOp::Not, ScalarType::U32) => u64::from(!as_u32(v)),
         (UnaryOp::Not, ScalarType::U64) => !v,
         (UnaryOp::BitCount, ScalarType::U32) => u64::from(as_u32(v).count_ones()),
+        (UnaryOp::BitReverse, ScalarType::U32) => u64::from(as_u32(v).reverse_bits()),
         (UnaryOp::Clz, ScalarType::U32) => u64::from(as_u32(v).leading_zeros()),
         (UnaryOp::FindLsb, ScalarType::U32) => u64::from(if as_u32(v) == 0 {
             u32::MAX
@@ -123,6 +124,7 @@ pub(crate) fn eval_binary(op: BinaryOp, scalar: ScalarType, lhs: u64, rhs: u64) 
                 BinaryOp::Add => a.wrapping_add(b),
                 BinaryOp::Sub => a.wrapping_sub(b),
                 BinaryOp::Mul => a.wrapping_mul(b),
+                BinaryOp::Div if scalar == ScalarType::U32 => a.checked_div(b).unwrap_or(0),
                 BinaryOp::Min if scalar == ScalarType::I32 => {
                     a.cast_signed().min(b.cast_signed()).cast_unsigned()
                 }

@@ -434,6 +434,7 @@ impl<'a> ProvenanceMap<'a> {
             }
             | IrOp::BufferLoad { .. }
             | IrOp::BufferStride { .. }
+            | IrOp::BufferByteLength { .. }
             | IrOp::BufferFormatLoad { .. }
             | IrOp::BufferAtomic { .. }
             | IrOp::BufferAtomicCompareExchange { .. }

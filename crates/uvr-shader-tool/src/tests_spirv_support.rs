@@ -24,7 +24,16 @@ pub const VOPC_OP_CMP_EQ_U32: u8 = 0xC2;
 pub const SMEM_SOFFSET_NULL: u8 = 0x7D;
 
 const SPIRV_OP_DECORATE: u32 = 71;
+const SPIRV_DECORATION_DESCRIPTOR_SET: u32 = 34;
 const SPIRV_DECORATION_NON_UNIFORM: u32 = 5300;
+
+pub const SPIRV_OP_IMAGE_QUERY_SIZE_LOD: u32 = 103;
+pub const SPIRV_OP_IMAGE_QUERY_SIZE: u32 = 104;
+pub const SPIRV_OP_SELECT: u32 = 169;
+pub const SPIRV_OP_ARRAY_LENGTH: u32 = 68;
+pub const SPIRV_OP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 345;
+pub const SPIRV_OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u32 = 365;
+pub const SPIRV_OP_GROUP_NON_UNIFORM_QUAD_SWAP: u32 = 366;
 
 pub fn words_to_bytes(words: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(words.len() * 4);
@@ -176,4 +185,43 @@ pub fn count_non_uniform_decorations(spv_words: &[u32]) -> usize {
         idx += len;
     }
     count
+}
+
+pub fn count_spirv_opcode(spv_words: &[u32], opcode: u32) -> usize {
+    assert!(spv_words.len() >= 5);
+    let mut idx = 5;
+    let mut count = 0;
+    while idx < spv_words.len() {
+        let word = spv_words[idx];
+        let Ok(len) = usize::try_from(word >> 16) else {
+            panic!("SPIR-V instruction word count must fit in usize");
+        };
+        assert!(len >= 1 && idx + len <= spv_words.len());
+        if (word & 0xFFFF) == opcode {
+            count += 1;
+        }
+        idx += len;
+    }
+    count
+}
+
+pub fn decorated_descriptor_sets(spv_words: &[u32]) -> std::collections::BTreeSet<u32> {
+    assert!(spv_words.len() >= 5);
+    let mut sets = std::collections::BTreeSet::new();
+    let mut idx = 5;
+    while idx < spv_words.len() {
+        let word = spv_words[idx];
+        let Ok(len) = usize::try_from(word >> 16) else {
+            panic!("SPIR-V instruction word count must fit in usize");
+        };
+        assert!(len >= 1 && idx + len <= spv_words.len());
+        if (word & 0xFFFF) == SPIRV_OP_DECORATE
+            && len >= 4
+            && spv_words[idx + 2] == SPIRV_DECORATION_DESCRIPTOR_SET
+        {
+            sets.extend([spv_words[idx + 3]]);
+        }
+        idx += len;
+    }
+    sets
 }

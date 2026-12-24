@@ -41,6 +41,10 @@ mod descriptor_flow_resolve;
 mod descriptor_flow_shortcircuit;
 mod descriptor_flow_vgpr;
 mod descriptor_track;
+mod image_descriptor_demand;
+mod image_descriptor_dims;
+mod image_descriptor_fields;
+mod image_descriptor_words;
 mod inline_sampler;
 mod ir_dce;
 mod ir_lane_fold;
@@ -48,6 +52,8 @@ mod ir_select_cse;
 mod ir_select_fold;
 mod ir_select_guard;
 mod ir_select_implication;
+mod lane_facts;
+mod lane_logic;
 mod lane_mask;
 mod lift;
 mod lift_atomic;
@@ -62,6 +68,7 @@ mod lift_dpp;
 mod lift_ds;
 mod lift_ds_permute;
 mod lift_ds_sub_dword;
+mod lift_ds_swizzle;
 mod lift_entry;
 mod lift_eval;
 mod lift_exp;
@@ -104,6 +111,7 @@ mod ssa_graph;
 mod ssa_phi;
 mod ssa_rewrite;
 mod texel_float_flow;
+mod texel_lane_paths;
 mod texel_numeric;
 mod texel_operand_use;
 mod texel_origin;
@@ -173,6 +181,8 @@ mod tests_ds_bpermute;
 #[cfg(test)]
 mod tests_ds_sub_dword;
 #[cfg(test)]
+mod tests_ds_swizzle;
+#[cfg(test)]
 mod tests_exec_waterfall;
 #[cfg(test)]
 mod tests_flat_atomics;
@@ -184,6 +194,12 @@ mod tests_gfx10_ops;
 mod tests_gfx10_ops_vector;
 #[cfg(test)]
 mod tests_global_va;
+#[cfg(test)]
+mod tests_image_descriptor_audit;
+#[cfg(test)]
+mod tests_image_descriptor_reaudit;
+#[cfg(test)]
+mod tests_image_descriptor_words;
 #[cfg(test)]
 mod tests_image_dim;
 #[cfg(test)]
@@ -250,6 +266,8 @@ mod tests_stage_abi;
 mod tests_table_bindings;
 #[cfg(test)]
 mod tests_table_dispatch;
+#[cfg(test)]
+mod tests_texel_lane_paths;
 #[cfg(test)]
 mod tests_texel_reads;
 #[cfg(test)]

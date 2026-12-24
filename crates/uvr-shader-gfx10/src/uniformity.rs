@@ -348,6 +348,7 @@ fn visit_heap_index_operands_mut(op: &mut IrOp, mut f: impl FnMut(ValueId, &mut 
         | IrOp::BufferFormatStore { buffer, .. }
         | IrOp::BufferMaskedStore { buffer, .. }
         | IrOp::BufferStride { buffer, .. }
+        | IrOp::BufferByteLength { buffer }
         | IrOp::BufferStore { buffer, .. }
         | IrOp::BufferAtomic { buffer, .. }
         | IrOp::BufferAtomicCompareExchange { buffer, .. } => (Some(buffer), None),

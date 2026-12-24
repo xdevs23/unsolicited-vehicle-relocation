@@ -212,6 +212,8 @@ pub(crate) fn classify_origin(
         }
         IrOp::BitFieldInsert { .. } => Some(NumericUse::Integer.suggestive()),
         IrOp::ImageQuerySize { .. }
+        | IrOp::BufferStride { .. }
+        | IrOp::BufferByteLength { .. }
         | IrOp::LoadBuiltIn(_)
         | IrOp::Subgroup {
             op: SubgroupOp::Ballot | SubgroupOp::LaneId,

@@ -108,6 +108,7 @@ pub struct ModuleUsage {
     pub stored_builtins: BTreeMap<BuiltInKind, IrType>,
     pub read_buffers: BTreeSet<u32>,
     pub write_buffers: BTreeSet<u32>,
+    pub byte_length_buffers: BTreeSet<u32>,
     pub sampled_textures: BTreeMap<u32, TextureUsage>,
     pub loaded_textures: BTreeMap<u32, TextureUsage>,
     pub storage_textures: BTreeMap<u32, TextureUsage>,

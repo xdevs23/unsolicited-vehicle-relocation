@@ -188,6 +188,14 @@ pub fn lift_mimg(
     let srsrc_dwords = mimg_srsrc_dwords(args.op, args.r128);
     let dim = image_dim_from_mimg(args.dim);
     let texture = ctx.resolve_resource(*cur_block, pc, args.srsrc, srsrc_dwords)?;
+    if (args.dim & 0x7) == 3
+        && !matches!(
+            args.op,
+            MIMG_OP_IMAGE_BVH_INTERSECT_RAY | MIMG_OP_IMAGE_BVH64_INTERSECT_RAY
+        )
+    {
+        ctx.image_descriptor_words.record_cube_resource(&texture);
+    }
 
     match args.op {
         MIMG_OP_IMAGE_BVH_INTERSECT_RAY | MIMG_OP_IMAGE_BVH64_INTERSECT_RAY => {

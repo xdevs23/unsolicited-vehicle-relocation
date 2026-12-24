@@ -14,6 +14,7 @@ use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::dense_val::DenseValSet;
 use crate::descriptor_flow::{DescriptorFlowAnalysis, ResolvedBindings, analyze_descriptor_flow};
 use crate::descriptor_track::{DescriptorFetchKind, find_descriptor_fetch_pcs, ranges_overlap};
+use crate::image_descriptor_words::ImageDescriptorWords;
 use crate::inline_sampler::InlineSamplerTracker;
 use crate::ir_dce::eliminate_dead_instructions;
 use crate::ir_lane_fold::fold_lane_mask_bits;
@@ -34,8 +35,7 @@ use crate::lift_sopk::lift_sopk;
 use crate::lift_vector::{VopArgs, lift_vop};
 use crate::lift_vop3p::{Vop3pArgs, lift_vop3p};
 use crate::program_scan::{
-    program_has_fetch_shader, program_has_vintrp, program_max_vgpr, program_reads_pc,
-    program_writes_exec,
+    program_has_vintrp, program_max_vgpr, program_reads_pc, program_writes_exec, uses_fetch_shader,
 };
 use crate::root_user_data::{find_legacy_resource_table_param, resolve_effective_root_layout};
 use crate::ssa::SsaBuilder;
@@ -61,6 +61,7 @@ pub struct LiftContext<'a> {
     pub(crate) lane_writes: LaneWrites,
     pub(crate) masked_writes: DenseValSet,
     pub(crate) code_pointers: CodePointers,
+    pub(crate) image_descriptor_words: ImageDescriptorWords,
 }
 
 struct LiftInit {
@@ -106,6 +107,7 @@ impl<'a> LiftContext<'a> {
                 program_reads_pc: init.program_reads_pc,
                 ..CodePointers::default()
             },
+            image_descriptor_words: ImageDescriptorWords::default(),
         }
     }
 
@@ -411,13 +413,10 @@ pub fn lift_module(
             program_reads_pc: program_reads_pc(program),
         },
     );
-    let has_fetch_shader = program_has_fetch_shader(program)
-        || container
-            .register_contract
-            .vs_stage
-            .as_ref()
-            .is_some_and(|vs| vs.has_fetch_subroutine);
-    ctx.seed_entry_registers(program_has_vintrp(program), has_fetch_shader);
+    ctx.seed_entry_registers(
+        program_has_vintrp(program),
+        uses_fetch_shader(container, program),
+    );
 
     for cfg_block in &cfg.blocks {
         ctx.cse_cache.clear();
@@ -483,8 +482,10 @@ pub fn lift_module(
     fold_lane_mask_bits(&mut module);
     fold_select_chains(&mut module);
     reduce_whole_wave_ladders(&mut module);
-    retype_integer_images(&mut module, &ctx.masked_writes);
+    retype_integer_images(&mut module, &ctx.masked_writes)?;
     eliminate_dead_instructions(&mut module);
+    ctx.image_descriptor_words
+        .resolve_reads(&mut module, &ctx.masked_writes);
     module.bindings = reconcile_bindings(&container.bindings, &module.blocks, &inline_samplers);
     Ok(module)
 }

@@ -55,7 +55,7 @@ fn resolve_constants(
                     ..
                 }
                 | IrOp::Binary {
-                    op: BinaryOp::BitAnd,
+                    op: BinaryOp::BitAnd | BinaryOp::ShrLogical,
                     ..
                 }
         ) || states.get(root).is_some()
@@ -71,12 +71,15 @@ fn resolve_constants(
                         value,
                     }) => resolved_const(&states, value).map(|bits| !bits),
                     Some(&IrOp::Binary {
-                        op: BinaryOp::BitAnd,
+                        op: op @ (BinaryOp::BitAnd | BinaryOp::ShrLogical),
                         lhs,
                         rhs,
                     }) => resolved_const(&states, lhs)
                         .zip(resolved_const(&states, rhs))
-                        .map(|(a, b)| a & b),
+                        .and_then(|(a, b)| match op {
+                            BinaryOp::BitAnd => Some(a & b),
+                            _ => a.checked_shr(b),
+                        }),
                     _ => None,
                 };
                 states.insert(current, ConstState::Resolved(evaluated));
@@ -107,7 +110,7 @@ fn resolve_constants(
                     }
                 }
                 Some(&IrOp::Binary {
-                    op: BinaryOp::BitAnd,
+                    op: BinaryOp::BitAnd | BinaryOp::ShrLogical,
                     lhs,
                     rhs,
                 }) => {

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use uvr_shader_core::{IrInst, IrModule, IrOp, IrType, ScalarType, ValueId};
+use uvr_shader_core::{IrInst, IrModule, IrOp, IrType, ScalarType, ShaderError, ValueId};
 
 use crate::dense_val::DenseValSet;
 use crate::ssa_rewrite::map_uses_in_op;
@@ -224,10 +224,13 @@ fn forward_matching_bitcasts(module: &mut IrModule, retyped_casts: &FxHashSet<Va
     }
 }
 
-pub(crate) fn retype_integer_images(module: &mut IrModule, masked_writes: &DenseValSet) {
-    let scalars = infer_integer_images(module, masked_writes);
+pub(crate) fn retype_integer_images(
+    module: &mut IrModule,
+    masked_writes: &DenseValSet,
+) -> Result<(), ShaderError> {
+    let scalars = infer_integer_images(module, masked_writes)?;
     if scalars.is_empty() {
-        return;
+        return Ok(());
     }
     let next_id = module
         .blocks
@@ -244,4 +247,5 @@ pub(crate) fn retype_integer_images(module: &mut IrModule, masked_writes: &Dense
     retyper.retype_loads(module);
     retyper.retype_stores(module);
     forward_matching_bitcasts(module, &retyper.retyped_casts);
+    Ok(())
 }

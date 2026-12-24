@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use uvr_shader_core::DecodedContainer;
+
 use crate::decoder::{DecodedProgram, Gfx10InstKind};
 use crate::opcodes::{
     SOP1_OP_GETPC_B64, SOP1_OP_SWAPPC_B64, VOP_SWAP_B32, VOP2_BASE, sop1_writes_exec,
@@ -42,7 +44,7 @@ pub fn program_has_vintrp(program: &DecodedProgram) -> bool {
     })
 }
 
-pub fn program_has_fetch_shader(program: &DecodedProgram) -> bool {
+fn program_has_fetch_shader(program: &DecodedProgram) -> bool {
     program.instructions.iter().any(|inst| {
         matches!(
             inst.kind,
@@ -78,4 +80,13 @@ pub fn program_max_vgpr(program: &DecodedProgram, input_vgprs: u8) -> u8 {
         }
     }
     max_v
+}
+
+pub fn uses_fetch_shader(container: &DecodedContainer, program: &DecodedProgram) -> bool {
+    program_has_fetch_shader(program)
+        || container
+            .register_contract
+            .vs_stage
+            .as_ref()
+            .is_some_and(|vs| vs.has_fetch_subroutine)
 }

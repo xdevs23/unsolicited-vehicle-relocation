@@ -3,14 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use uvr_shader_core::{
-    BinaryOp, BlockId, DecodedContainer, IrErrorKind, IrOp, IrType, RootArgumentKind,
-    RootArgumentLayout, ScalarType, ShaderError, UserSgprContent,
+    BinaryOp, BlockId, DecodedContainer, IndexUniformity, IrErrorKind, IrOp, IrType, ResourceRef,
+    RootArgumentKind, RootArgumentLayout, ScalarType, ShaderError, UserSgprContent,
 };
 
 use crate::cfg::ControlFlowGraph;
 use crate::decoder::DecodedProgram;
 use crate::descriptor_flow::DescriptorHeapKind;
 use crate::descriptor_track::GFX10_SGPR_COUNT;
+use crate::image_descriptor_fields::descriptor_fetch_shape;
 use crate::lift::LiftContext;
 use crate::lift_mem::{SmemArgs, add_u32};
 use crate::operand::{SMEM_SOFFSET_M0, SMEM_SOFFSET_NULL};
@@ -330,6 +331,13 @@ pub fn lift_heap_fetch(
         for lane in 1..stride_dwords {
             ctx.ssa
                 .write_reg(RegKey::Sgpr(reg.wrapping_add(lane)), block, zero);
+        }
+        if let Some(shape) = descriptor_fetch_shape(slot_dwords, dwords) {
+            let resource = ResourceRef::Heap {
+                index: val,
+                uniformity: IndexUniformity::NonUniform,
+            };
+            ctx.write_descriptor_words(block, reg, resource, shape);
         }
     }
     Ok(())

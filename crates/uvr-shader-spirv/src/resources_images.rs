@@ -251,6 +251,7 @@ pub fn declare_resource_heap_buffers(
     }
     res.interface_vars.push(var);
     res.resource_heap_buffers = Some(var);
+    res.resource_heap_buffer_struct_ty = Some(struct_ty);
 }
 
 fn declare_resource_heap_images(

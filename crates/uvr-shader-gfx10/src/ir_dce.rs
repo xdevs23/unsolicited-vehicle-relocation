@@ -73,6 +73,7 @@ pub(crate) const fn is_side_effecting(op: &IrOp) -> bool {
         | IrOp::BufferLoad { .. }
         | IrOp::BufferFormatLoad { .. }
         | IrOp::BufferStride { .. }
+        | IrOp::BufferByteLength { .. }
         | IrOp::GlobalLoad { .. }
         | IrOp::ImageSample { .. }
         | IrOp::ImageGather { .. }

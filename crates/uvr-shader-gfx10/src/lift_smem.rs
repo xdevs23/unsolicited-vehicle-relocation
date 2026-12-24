@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{BlockId, IrErrorKind, IrOp, IrType, ScalarType, ShaderError};
+use uvr_shader_core::{BlockId, IrErrorKind, IrOp, IrType, ResourceRef, ScalarType, ShaderError};
 
 use crate::descriptor_flow::DescriptorHeapKind;
 use crate::descriptor_track::{
     DescriptorFetchKind, record_descriptor_slots, smem_is_cache_op, smem_load_dwords,
     smem_uses_buffer_descriptor,
 };
+use crate::image_descriptor_fields::descriptor_fetch_shape;
 use crate::lift::LiftContext;
 use crate::lift_bindings::ResourceChoices;
 use crate::lift_dispatch::dispatch_resource;
@@ -42,6 +43,7 @@ fn try_lift_smem_descriptor_fetch(
         let slot_dwords = info.slot_dwords;
         let bindings = info.bindings.clone();
         ctx.clear_descriptor_slot_range(dst, dwords);
+        let zero = ctx.ssa.emit_const(ScalarType::U32, 0);
         for (idx, maybe_binding) in bindings.into_iter().enumerate() {
             if let Some(binding) = maybe_binding
                 && let Ok(idx_u8) = u8::try_from(idx)
@@ -49,6 +51,13 @@ fn try_lift_smem_descriptor_fetch(
                 let reg = dst.wrapping_add(idx_u8.wrapping_mul(slot_dwords));
                 let val = ctx.ssa.emit_const(ScalarType::U32, u64::from(binding));
                 ctx.ssa.write_reg(RegKey::Sgpr(reg), block, val);
+                for lane in 1..slot_dwords.min(dwords) {
+                    ctx.ssa
+                        .write_reg(RegKey::Sgpr(reg.wrapping_add(lane)), block, zero);
+                }
+                if let Some(shape) = descriptor_fetch_shape(slot_dwords, dwords) {
+                    ctx.write_descriptor_words(block, reg, ResourceRef::Binding(binding), shape);
+                }
             }
         }
         return Ok(true);

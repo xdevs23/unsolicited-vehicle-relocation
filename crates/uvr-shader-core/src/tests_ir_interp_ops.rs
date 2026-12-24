@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{AtomicOp, BlockId, BuiltInKind, IrType, ScalarType, ValueId};
+use crate::ir::{AtomicOp, BlockId, BuiltInKind, IrType, ScalarType, SubgroupOp, ValueId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InterpValue {
@@ -350,4 +350,24 @@ pub(crate) fn apply_atomic_u32(op: AtomicOp, old: u32, val: u32) -> u32 {
         AtomicOp::FMin => f32::from_bits(old).min(f32::from_bits(val)).to_bits(),
         AtomicOp::FMax => f32::from_bits(old).max(f32::from_bits(val)).to_bits(),
     }
+}
+
+pub(crate) fn ref_eval_subgroup(
+    op: SubgroupOp,
+    first_arg: Option<InterpValue>,
+    lane_id: u32,
+    demoted: bool,
+) -> Option<u64> {
+    Some(match op {
+        SubgroupOp::LaneId => u64::from(lane_id),
+        SubgroupOp::Ballot => {
+            if first_arg?.as_bool()? && !demoted {
+                1u64 << (lane_id & 63)
+            } else {
+                0
+            }
+        }
+        SubgroupOp::Any | SubgroupOp::All => u64::from(first_arg?.as_bool()? && !demoted),
+        _ => first_arg?.lanes[0],
+    })
 }

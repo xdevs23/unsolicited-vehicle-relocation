@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_shader_core::{BlockId, IrOp, IrType, ScalarType, ShaderError, SubgroupOp, ValueId};
+use uvr_shader_core::{BlockId, IrOp, IrType, ScalarType, ShaderError, ValueId};
 
 use crate::descriptor_track::{DS_OP_BPERMUTE_B32, DS_OP_SWIZZLE_B32};
 use crate::lift::LiftContext;
 use crate::lift_atomic::lift_ds_atomic;
 use crate::lift_ds_permute::lift_ds_bpermute;
 use crate::lift_ds_sub_dword::lift_ds_sub_dword;
+use crate::lift_ds_swizzle::lift_ds_swizzle;
 use crate::lift_mem::add_byte_stride;
 use crate::ssa::RegKey;
 
@@ -74,16 +75,7 @@ pub fn lift_ds(
     pc: usize,
 ) -> Result<(), ShaderError> {
     if args.op == DS_OP_SWIZZLE_B32 {
-        let v = ctx.ssa.read_reg(RegKey::Vgpr(args.addr), block);
-        let swizzled = ctx.ssa.emit(
-            block,
-            IrType::Scalar(ScalarType::U32),
-            IrOp::Subgroup {
-                op: SubgroupOp::QuadSwapX,
-                args: vec![v],
-            },
-        );
-        ctx.write_vgpr(block, args.vdst, swizzled);
+        lift_ds_swizzle(ctx, block, args);
         return Ok(());
     }
 

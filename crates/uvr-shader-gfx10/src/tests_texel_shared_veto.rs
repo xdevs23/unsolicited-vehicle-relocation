@@ -403,6 +403,8 @@ fn build_chained_atomic_module(steps: u32) -> IrModule {
 fn chained_groupshared_atomic_cells_infer_linearly() {
     let module = build_chained_atomic_module(4_000);
     let masked = DenseValSet::default();
-    let inferred = infer_integer_images(&module, &masked);
+    let Ok(inferred) = infer_integer_images(&module, &masked) else {
+        panic!("image inference must accept a well-formed module");
+    };
     assert_eq!(inferred.get(&ImageKey::Binding(1)), Some(&ScalarType::U32));
 }

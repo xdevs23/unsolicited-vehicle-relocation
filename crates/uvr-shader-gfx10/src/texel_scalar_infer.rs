@@ -2,10 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use uvr_shader_core::{IrInst, IrModule, IrOp, IrType, ResourceRef, ScalarType, ValueId};
+use uvr_shader_core::{
+    IrInst, IrModule, IrOp, IrType, ResourceRef, ScalarType, ShaderError, ValueId,
+};
 
 use crate::dense_val::DenseValSet;
+use crate::ssa_graph::SsaGraph;
 use crate::texel_float_flow::FloatFlow;
+use crate::texel_lane_paths::{LaneLogicCache, TexelWrite, WrittenLanePaths};
 use crate::texel_numeric::{Evidence, NumericUse, ordered_use};
 use crate::texel_reads::{ValueUsers, visit_texel_uses};
 use crate::texel_shared::SharedCells;
@@ -158,7 +162,7 @@ fn record_write_evidence(
     ctx: (&ValueDefs<'_>, &SharedCells, &FloatFlow),
     summaries: &mut CellSummaryCache,
     target: ImageKey,
-    written: (ValueId, Option<ValueId>),
+    written: (TexelWrite, &WrittenLanePaths),
     images: &mut ImageEvidenceMap,
 ) {
     let defs = ctx.0;
@@ -188,14 +192,18 @@ fn record_write_evidence(
 pub(crate) fn infer_integer_images(
     module: &IrModule,
     masked_writes: &DenseValSet,
-) -> BTreeMap<ImageKey, ScalarType> {
+) -> Result<BTreeMap<ImageKey, ScalarType>, ShaderError> {
     let defs = ValueDefs::of_module(module, masked_writes);
     let mut images = ImageEvidenceMap::default();
     let mut loads = LoadedTexels::new();
     let mut stores = Vec::new();
     let mut atomics = Vec::new();
     let mut has_d16_loads = false;
-    for inst in defs.instructions() {
+    let located = module
+        .blocks
+        .iter()
+        .flat_map(|block| block.instructions.iter().map(|inst| (block.id, inst)));
+    for (block, inst) in located {
         match inst.op {
             IrOp::ImageSample { texture, .. }
             | IrOp::ImageGather { texture, .. }
@@ -209,7 +217,12 @@ pub(crate) fn infer_integer_images(
                 predicate,
                 ..
             } => {
-                stores.push((ImageKey::from(texture), (value, predicate)));
+                let write = TexelWrite {
+                    block,
+                    texel: value,
+                    predicate,
+                };
+                stores.push((ImageKey::from(texture), write));
             }
             IrOp::ImageAtomic { texture, .. }
             | IrOp::ImageAtomicCompareExchange { texture, .. } => {
@@ -230,14 +243,19 @@ pub(crate) fn infer_integer_images(
         let cells = SharedCells::of_defs(&defs);
         let float_flow = FloatFlow::compute(&defs, &users, &cells, has_d16_loads);
         let mut summaries = CellSummaryCache::new();
-        for (target, written) in stores {
-            record_write_evidence(
-                (&defs, &cells, &float_flow),
-                &mut summaries,
-                target,
-                written,
-                &mut images,
-            );
+        if !stores.is_empty() {
+            let graph = SsaGraph::build(&module.blocks)?;
+            let mut lane_cache = LaneLogicCache::new(&graph, module.wave_size);
+            for (target, write) in stores {
+                let paths = WrittenLanePaths::of_write(&mut lane_cache, write);
+                record_write_evidence(
+                    (&defs, &cells, &float_flow),
+                    &mut summaries,
+                    target,
+                    (write, &paths),
+                    &mut images,
+                );
+            }
         }
         if !loads.is_empty() {
             record_read_evidence(&defs, &users, &float_flow, &loads, &mut images);
@@ -246,5 +264,5 @@ pub(crate) fn infer_integer_images(
     images.propagate_copies();
     let mut scalars = images.integer_scalars();
     scalars.extend(atomics.into_iter().map(|key| (key, ScalarType::U32)));
-    scalars
+    Ok(scalars)
 }

@@ -123,6 +123,7 @@ pub(crate) fn is_gvn_eligible(inst: &IrInst) -> bool {
             | IrOp::Extract { .. }
             | IrOp::Insert { .. }
             | IrOp::BufferStride { .. }
+            | IrOp::BufferByteLength { .. }
             | IrOp::LoadRootConstant { .. }
             | IrOp::LoadCodeData { .. }
             | IrOp::LoadInput { .. }

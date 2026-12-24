@@ -76,6 +76,12 @@ pub(crate) fn scan_buffer_op(
         IrOp::BufferLoad { buffer, .. } => {
             scan_buffer_access(ctx, usage, buffer, BufferAccessMode::ReadOnly)?;
         }
+        IrOp::BufferByteLength { buffer } => {
+            scan_buffer_access(ctx, usage, buffer, BufferAccessMode::ReadOnly)?;
+            if let ResourceRef::Binding(binding_index) = buffer {
+                usage.byte_length_buffers.extend([binding_index]);
+            }
+        }
         IrOp::BufferStride { buffer, .. } => scan_element_lookup(ctx, usage, buffer)?,
         IrOp::BufferFormatLoad { buffer, access, .. } => {
             scan_buffer_access(ctx, usage, buffer, BufferAccessMode::ReadOnly)?;

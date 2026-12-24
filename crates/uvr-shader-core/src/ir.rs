@@ -222,6 +222,9 @@ pub enum IrOp {
         buffer: ResourceRef,
         fallback_stride: u32,
     },
+    BufferByteLength {
+        buffer: ResourceRef,
+    },
     BufferStore {
         buffer: ResourceRef,
         byte_offset: ValueId,

@@ -51,6 +51,7 @@ mod policy_scan;
 mod policy_scan_active_mask;
 mod policy_scan_broadcast;
 mod policy_scan_buffer;
+mod policy_scan_heap_uav;
 mod policy_scan_image;
 mod policy_scan_image_ops;
 mod policy_wave;
@@ -72,6 +73,8 @@ mod tests_alu;
 mod tests_barrier_uniformity;
 #[cfg(test)]
 mod tests_bindings_and_ops;
+#[cfg(test)]
+mod tests_buffer_byte_length;
 #[cfg(test)]
 mod tests_buffer_dword_index;
 #[cfg(test)]
@@ -98,6 +101,8 @@ mod tests_gfx10_ops_emit;
 mod tests_global_va;
 #[cfg(test)]
 mod tests_hardening;
+#[cfg(test)]
+mod tests_heap_uav_reaudit;
 #[cfg(test)]
 mod tests_image_dim;
 #[cfg(test)]

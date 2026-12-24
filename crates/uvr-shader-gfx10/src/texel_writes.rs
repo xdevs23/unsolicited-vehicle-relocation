@@ -6,6 +6,7 @@ use rustc_hash::FxHashMap;
 use uvr_shader_core::{BinaryOp, IrInst, IrOp, ValueId};
 
 use crate::texel_float_flow::FloatFlow;
+use crate::texel_lane_paths::{TexelWrite, ValueOrigin, WrittenLanePaths};
 use crate::texel_numeric::{Evidence, NumericUse, assembles_half_float, is_float};
 use crate::texel_origin::classify_origin;
 use crate::texel_scalar_infer::ImageKey;
@@ -26,11 +27,16 @@ struct WriteTrace<'d, 'm> {
     queue: FlowQueue,
     predicate: Option<ValueId>,
     unpacks_halves: bool,
+    lane_paths: &'d WrittenLanePaths,
 }
 
 impl WriteTrace<'_, '_> {
-    fn follow(&mut self, inst: &IrInst, to: Carrier, path: FlowPath) -> bool {
-        let mut push = |value: ValueId, bits: RegisterBits, step: FlowPath| {
+    fn follow_choice(&mut self, inst: &IrInst, to: Carrier, path: FlowPath) -> bool {
+        let Some(result) = inst.result else {
+            return false;
+        };
+        let mut push = |value: ValueId, step: FlowPath| {
+            let bits = to.bits;
             self.queue.push(Carrier { value, bits }, path.max(step));
         };
         match &inst.op {
@@ -39,25 +45,47 @@ impl WriteTrace<'_, '_> {
                 if_true,
                 if_false,
             } => {
-                push(*if_true, to.bits, FlowPath::Straight);
-                if Some(*cond) == self.predicate {
-                    return true;
+                let [may_write, may_keep] = [true, false].map(|taken| {
+                    self.lane_paths.may_come_from(ValueOrigin::SelectArm {
+                        select: result,
+                        taken,
+                    })
+                });
+                if may_write {
+                    push(*if_true, FlowPath::Straight);
                 }
-                let masked = inst
-                    .result
-                    .is_some_and(|result| self.defs.masked_writes.contains(result));
-                let kept = if masked {
-                    FlowPath::Overwritten
-                } else {
-                    FlowPath::Straight
-                };
-                push(*if_false, to.bits, kept);
+                if may_keep && Some(*cond) != self.predicate {
+                    push(
+                        *if_false,
+                        if self.defs.masked_writes.contains(result) {
+                            FlowPath::Overwritten
+                        } else {
+                            FlowPath::Straight
+                        },
+                    );
+                }
             }
             IrOp::Phi { incoming } => {
-                for &(_, value) in incoming {
-                    push(value, to.bits, FlowPath::Joined);
+                for &(from, value) in incoming {
+                    if self
+                        .lane_paths
+                        .may_come_from(ValueOrigin::PhiEdge { phi: result, from })
+                    {
+                        push(value, FlowPath::Joined);
+                    }
                 }
             }
+            _ => return false,
+        }
+        true
+    }
+
+    fn follow(&mut self, inst: &IrInst, to: Carrier, path: FlowPath) -> bool {
+        let mut push = |value: ValueId, bits: RegisterBits, step: FlowPath| {
+            self.queue.push(Carrier { value, bits }, path.max(step));
+        };
+        match &inst.op {
+            IrOp::Select { .. } | IrOp::Phi { .. } => return self.follow_choice(inst, to, path),
             IrOp::Bitcast { value } => {
                 if !self.unpacks_halves
                     && self
@@ -244,11 +272,13 @@ impl CellSummaryCache {
 
         let mut summary = CellSummary::default();
         let mut reads = Vec::new();
+        let every_path = WrittenLanePaths::default();
         let mut trace = WriteTrace {
             defs,
             queue: FlowQueue::default(),
             predicate: None,
             unpacks_halves: key.bits != RegisterBits::All,
+            lane_paths: &every_path,
         };
         for &value in &cell.values {
             trace.queue.push(
@@ -382,9 +412,12 @@ impl CellSummaryCache {
 pub(crate) fn visit_texel_origins(
     (defs, cells, float_flow): (&ValueDefs<'_>, &SharedCells, &FloatFlow),
     summaries: &mut CellSummaryCache,
-    (texel, predicate): (ValueId, Option<ValueId>),
+    (write, lane_paths): (TexelWrite, &WrittenLanePaths),
     visit: &mut impl FnMut(TexelOrigin, FlowPath),
 ) {
+    let TexelWrite {
+        texel, predicate, ..
+    } = write;
     let Some(stored) = defs.inst(texel) else {
         return;
     };
@@ -394,6 +427,7 @@ pub(crate) fn visit_texel_origins(
         queue: FlowQueue::default(),
         predicate,
         unpacks_halves: bits == RegisterBits::Low,
+        lane_paths,
     };
     trace
         .queue

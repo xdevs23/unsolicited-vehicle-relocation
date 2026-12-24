@@ -212,7 +212,9 @@ fn map_mem_and_image_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
             map_resource_ref(buffer, map);
             map(byte_offset);
         }
-        IrOp::BufferStride { buffer, .. } => map_resource_ref(buffer, map),
+        IrOp::BufferStride { buffer, .. } | IrOp::BufferByteLength { buffer } => {
+            map_resource_ref(buffer, map);
+        }
         IrOp::BufferStore {
             buffer,
             byte_offset,
@@ -368,6 +370,7 @@ pub fn map_uses_in_op(op: &mut IrOp, map: &mut impl FnMut(&mut ValueId)) {
         | IrOp::BufferFormatStore { .. }
         | IrOp::BufferMaskedStore { .. }
         | IrOp::BufferStride { .. }
+        | IrOp::BufferByteLength { .. }
         | IrOp::StoreOutput { .. }
         | IrOp::StoreBuiltIn { .. }
         | IrOp::StoreMeshPosition { .. }

@@ -68,6 +68,20 @@ fn eval_wave_subgroup(
                 .collect();
             LaneVal::Scalar(out)
         }
+        SubgroupOp::QuadSwapX | SubgroupOp::QuadSwapY | SubgroupOp::QuadSwapDiagonal => {
+            let src = vals[&args[0]].1.lanes();
+            let flipped = match op {
+                SubgroupOp::QuadSwapX => 1,
+                SubgroupOp::QuadSwapY => 2,
+                _ => 3,
+            };
+            LaneVal::Scalar((0..lanes).map(|lane| src[lane ^ flipped]).collect())
+        }
+        SubgroupOp::QuadBroadcast => {
+            let src = vals[&args[0]].1.lanes();
+            let index = usize::try_from(vals[&args[1]].1.lanes()[0]).unwrap_or(lanes);
+            LaneVal::Scalar((0..lanes).map(|lane| src[(lane & !3) | index]).collect())
+        }
         SubgroupOp::Broadcast => {
             let source = vals[&args[0]].1.lanes();
             let lane = as_u32(vals[&args[1]].1.lanes()[0]);

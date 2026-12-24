@@ -250,4 +250,47 @@ impl Emitter<'_> {
             })
         })
     }
+
+    pub fn emit_buffer_byte_length(
+        &mut self,
+        buffer: ResourceRef,
+        result_type: IrType,
+    ) -> Result<EmittedValue, ShaderError> {
+        if result_type != IrType::Scalar(ScalarType::U32) {
+            return Err(ShaderError::InvalidIr {
+                block: self.current_block,
+                reason: uvr_shader_core::IrErrorKind::TypeMismatch,
+            });
+        }
+        let binding_index = match buffer {
+            ResourceRef::Binding(binding_index) => binding_index,
+            ResourceRef::Heap { index, uniformity } => {
+                return self.emit_resource_heap_buffer_byte_length(index, uniformity);
+            }
+        };
+        let Some(&bvar) = self.resources.read_buffers.get(&binding_index) else {
+            return Err(self.err(EmissionErrorKind::InvalidBindingIndex { binding_index }));
+        };
+        let byte_len = match bvar {
+            BufferVar::StorageBuffer(var) => {
+                let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+                let c2 = self.types.const_u32(&mut self.builder, 2);
+                let word_len = self
+                    .builder
+                    .array_length(u32_ty, None, var, 0)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                self.builder
+                    .shift_left_logical(u32_ty, None, word_len, c2)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?
+            }
+            BufferVar::UniformBuffer(_) => {
+                return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+            }
+            BufferVar::PushConstant(_) => self.types.const_u32(
+                &mut self.builder,
+                self.resources.push_constant_dwords.saturating_mul(4),
+            ),
+        };
+        Ok(EmittedValue::Single(byte_len))
+    }
 }

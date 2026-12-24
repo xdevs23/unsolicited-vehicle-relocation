@@ -105,6 +105,9 @@ fn reads_as_address(op: &IrOp, value: ValueId) -> bool {
             indexes_resource(texture, value)
                 || matches!(sampler, SamplerRef::Heap { index, .. } if is(index))
         }
+        IrOp::BufferStride { buffer, .. } | IrOp::BufferByteLength { buffer } => {
+            indexes_resource(buffer, value)
+        }
         IrOp::ImageQuerySize { texture, lod, .. } => is(lod) || indexes_resource(texture, value),
         IrOp::ImageLoad {
             texture,

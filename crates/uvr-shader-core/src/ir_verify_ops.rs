@@ -414,6 +414,7 @@ pub(crate) fn verify_side_effect_and_resource_types(
         | IrOp::BufferFormatStore { .. }
         | IrOp::BufferMaskedStore { .. }
         | IrOp::BufferStride { .. }
+        | IrOp::BufferByteLength { .. }
         | IrOp::SharedLoad { .. }
         | IrOp::BufferStore { .. }
         | IrOp::SharedStore { .. }

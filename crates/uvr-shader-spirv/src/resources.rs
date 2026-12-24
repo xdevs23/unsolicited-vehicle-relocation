@@ -62,10 +62,12 @@ pub struct Resources {
     pub samplers: BTreeMap<u32, (Word, Word)>,
     pub sampler_heap: Option<(Word, Word)>,
     pub resource_heap_buffers: Option<Word>,
+    pub resource_heap_buffer_struct_ty: Option<Word>,
     pub resource_heap_sampled_images: BTreeMap<ResourceHeapSampledKey, SampledTextureVar>,
     pub resource_heap_storage_images: BTreeMap<ResourceHeapStorageKey, StorageTextureVar>,
     pub resource_heap_stride_table_var: Option<Word>,
     pub push_constant_var: Option<Word>,
+    pub push_constant_dwords: u32,
     pub shared_var: Option<Word>,
     pub(crate) code_data: Option<CodeDataVar>,
     pub global_va_table_var: Option<Word>,
@@ -136,12 +138,21 @@ fn find_buffer_binding(
     bindings: &[ResourceBinding],
     binding_index: u32,
     require_writable: bool,
+    prefer_storage: bool,
 ) -> Option<ResourceBinding> {
     if require_writable {
         return bindings
             .iter()
             .copied()
             .find(|b| b.binding == binding_index && b.kind == ResourceKind::StorageBuffer);
+    }
+    if prefer_storage
+        && let Some(storage) = bindings
+            .iter()
+            .copied()
+            .find(|b| b.binding == binding_index && b.kind == ResourceKind::StorageBuffer)
+    {
+        return Some(storage);
     }
     bindings.iter().copied().find(|b| {
         b.binding == binding_index
@@ -285,8 +296,12 @@ fn resolve_push_constant_dwords(
         if let Some(ResourceBinding {
             kind: ResourceKind::RootConstants { num_32bit_values },
             ..
-        }) = find_buffer_binding(&module.bindings, idx, false)
-        {
+        }) = find_buffer_binding(
+            &module.bindings,
+            idx,
+            false,
+            plan.usage.byte_length_buffers.contains(&idx),
+        ) {
             push_constant_dwords = push_constant_dwords.max(num_32bit_values.max(1));
         }
     }
@@ -302,7 +317,7 @@ fn declare_buffers(
 ) -> Result<(), ShaderError> {
     let stage = module.stage;
     for &idx in &plan.usage.write_buffers {
-        let Some(binding) = find_buffer_binding(&module.bindings, idx, true) else {
+        let Some(binding) = find_buffer_binding(&module.bindings, idx, true, true) else {
             return Err(ShaderError::EmissionFailed {
                 stage,
                 reason: EmissionErrorKind::InvalidBindingIndex { binding_index: idx },
@@ -322,12 +337,15 @@ fn declare_buffers(
             &mut res.interface_vars,
         );
         res.push_constant_var = Some(var);
+        res.push_constant_dwords = push_constant_dwords;
     }
     for &idx in &plan.usage.read_buffers {
         if res.read_buffers.contains_key(&idx) {
             continue;
         }
-        let Some(binding) = find_buffer_binding(&module.bindings, idx, false) else {
+        let needs_byte_length = plan.usage.byte_length_buffers.contains(&idx);
+        let Some(binding) = find_buffer_binding(&module.bindings, idx, false, needs_byte_length)
+        else {
             return Err(ShaderError::EmissionFailed {
                 stage,
                 reason: EmissionErrorKind::InvalidBindingIndex { binding_index: idx },
@@ -335,6 +353,11 @@ fn declare_buffers(
         };
         let bvar = match binding.kind {
             ResourceKind::StorageBuffer => {
+                let var =
+                    declare_storage_buffer(builder, types, binding, true, &mut res.interface_vars);
+                BufferVar::StorageBuffer(var)
+            }
+            ResourceKind::UniformBuffer if needs_byte_length => {
                 let var =
                     declare_storage_buffer(builder, types, binding, true, &mut res.interface_vars);
                 BufferVar::StorageBuffer(var)

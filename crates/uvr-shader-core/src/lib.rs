@@ -28,6 +28,7 @@ mod ir_opt_sccp;
 mod ir_rewrite;
 mod ir_subgroup;
 mod ir_uses;
+pub mod ir_value_equiv;
 pub mod ir_verify;
 mod ir_verify_buffer;
 mod ir_verify_error;
@@ -83,6 +84,7 @@ pub use ir_opt::{
     OptimizationConfig, OptimizationPass, OptimizationProfile, OptimizationReport, optimize_module,
     optimize_module_with_config, profile_passes, run_pass,
 };
+pub use ir_value_equiv::{ExprId, ValueEquiv};
 pub use ir_verify::{IrVerifyError, verify_module};
 pub use ir_wave_reduce::reduce_whole_wave_ladders;
 pub use profile::{

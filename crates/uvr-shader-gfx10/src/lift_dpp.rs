@@ -62,12 +62,16 @@ fn emit_mask_bit(
     emit_cmp(ctx, block, ComparePredicate::Ne, bit, zero)
 }
 
-fn emit_src_lane_active(ctx: &mut LiftContext<'_>, block: BlockId, src_lane: ValueId) -> ValueId {
+pub(crate) fn emit_src_lane_active(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    src_lane: ValueId,
+) -> ValueId {
     let exec = ctx.read_exec_mask(block);
     ctx.emit_mask_bit_at_lane(block, exec, src_lane)
 }
 
-fn emit_shuffle_u32(
+pub(crate) fn emit_shuffle_u32(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     val: ValueId,
@@ -158,6 +162,25 @@ fn decode_dpp16_row_shift(
     }
 }
 
+pub(crate) fn emit_quad_perm_lane(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    lane: ValueId,
+    control: u8,
+) -> ValueId {
+    let ty = ScalarType::U32;
+    let c1 = ctx.ssa.emit_const(ty, 1);
+    let c3 = ctx.ssa.emit_const(ty, 3);
+    let c_not3 = ctx.ssa.emit_const(ty, u64::from(!3u32));
+    let c_control = ctx.ssa.emit_const(ty, u64::from(control));
+    let in_quad = emit_bin(ctx, block, ty, BinaryOp::BitAnd, lane, c3);
+    let shift = emit_bin(ctx, block, ty, BinaryOp::Shl, in_quad, c1);
+    let shifted = emit_bin(ctx, block, ty, BinaryOp::ShrLogical, c_control, shift);
+    let perm = emit_bin(ctx, block, ty, BinaryOp::BitAnd, shifted, c3);
+    let quad_base = emit_bin(ctx, block, ty, BinaryOp::BitAnd, lane, c_not3);
+    emit_bin(ctx, block, ty, BinaryOp::BitOr, quad_base, perm)
+}
+
 fn decode_dpp16_src_lane(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
@@ -168,31 +191,8 @@ fn decode_dpp16_src_lane(
 ) -> Result<(ValueId, Option<ValueId>), ShaderError> {
     match dpp_ctrl {
         0x000..=0x0FF => {
-            let c1 = ctx.ssa.emit_const(ScalarType::U32, 1);
-            let c3 = ctx.ssa.emit_const(ScalarType::U32, 3);
-            let c_not3 = ctx.ssa.emit_const(ScalarType::U32, u64::from(!3u32));
-            let c_ctrl = ctx.ssa.emit_const(ScalarType::U32, u64::from(dpp_ctrl));
-            let in_quad = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, lane, c3);
-            let shift = emit_bin(ctx, block, ScalarType::U32, BinaryOp::Shl, in_quad, c1);
-            let shifted = emit_bin(
-                ctx,
-                block,
-                ScalarType::U32,
-                BinaryOp::ShrLogical,
-                c_ctrl,
-                shift,
-            );
-            let perm = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, shifted, c3);
-            let quad_base = emit_bin(ctx, block, ScalarType::U32, BinaryOp::BitAnd, lane, c_not3);
-            let src_lane = emit_bin(
-                ctx,
-                block,
-                ScalarType::U32,
-                BinaryOp::BitOr,
-                quad_base,
-                perm,
-            );
-            Ok((src_lane, None))
+            let [control, _] = dpp_ctrl.to_le_bytes();
+            Ok((emit_quad_perm_lane(ctx, block, lane, control), None))
         }
         0x101..=0x10F | 0x111..=0x11F | 0x121..=0x12F => {
             Ok(decode_dpp16_row_shift(ctx, block, lane, dpp_ctrl))

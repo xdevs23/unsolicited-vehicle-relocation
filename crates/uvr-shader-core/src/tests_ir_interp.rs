@@ -9,7 +9,7 @@ use crate::tests_ir_interp_alu::{ref_eval_binary, ref_eval_compare, ref_eval_fma
 pub(crate) use crate::tests_ir_interp_ops::{InterpError, InterpInput, InterpOutput, InterpValue};
 use crate::tests_ir_interp_ops::{
     apply_atomic_u32, read_bytes, ref_eval_bitcast, ref_eval_bitfield_extract,
-    ref_eval_bitfield_insert, ref_eval_convert, ref_eval_select, write_bytes,
+    ref_eval_bitfield_insert, ref_eval_convert, ref_eval_select, ref_eval_subgroup, write_bytes,
 };
 
 struct InterpState<'a> {
@@ -63,6 +63,24 @@ impl<'a> InterpState<'a> {
                 .get(p)?
                 .as_bool()
                 .ok_or(InterpError::EvalFailed(block, idx)),
+        }
+    }
+
+    fn buffer_key(
+        &self,
+        block: BlockId,
+        idx: usize,
+        buffer: ResourceRef,
+    ) -> Result<u32, InterpError> {
+        match buffer {
+            ResourceRef::Binding(binding_index) => Ok(binding_index),
+            ResourceRef::Heap { index, .. } => {
+                let raw = self
+                    .get(index)?
+                    .as_u64()
+                    .ok_or(InterpError::EvalFailed(block, idx))?;
+                u32::try_from(raw).map_err(|_| InterpError::EvalFailed(block, idx))
+            }
         }
     }
 
@@ -223,19 +241,10 @@ impl<'a> InterpState<'a> {
                 buffer,
                 byte_offset,
             } => {
-                let key = match *buffer {
-                    ResourceRef::Binding(binding_index) => binding_index,
-                    ResourceRef::Heap { index, .. } => {
-                        u32::try_from(self.get(index)?.as_u64().ok_or_else(fail)?)
-                            .map_err(|_| fail())?
-                    }
-                };
+                let key = self.buffer_key(block, idx, *buffer)?;
                 let off = self.get(*byte_offset)?.as_u64().ok_or_else(fail)?;
                 let empty = BTreeMap::new();
-                let buf = match self.out.buffers.get(&key) {
-                    Some(buf) => buf,
-                    None => &empty,
-                };
+                let buf = self.out.buffers.get(&key).unwrap_or(&empty);
                 let val = read_bytes(buf, off, inst.result_type).ok_or_else(fail)?;
                 self.set_result(inst, val);
             }
@@ -246,13 +255,7 @@ impl<'a> InterpState<'a> {
                 predicate,
             } => {
                 if self.pred_active(block, idx, *predicate)? {
-                    let key = match *buffer {
-                        ResourceRef::Binding(binding_index) => binding_index,
-                        ResourceRef::Heap { index, .. } => {
-                            u32::try_from(self.get(index)?.as_u64().ok_or_else(fail)?)
-                                .map_err(|_| fail())?
-                        }
-                    };
+                    let key = self.buffer_key(block, idx, *buffer)?;
                     let off = self.get(*byte_offset)?.as_u64().ok_or_else(fail)?;
                     let v = self.get(*value)?;
                     let buf = self.out.buffers.entry(key).or_default();
@@ -289,28 +292,9 @@ impl<'a> InterpState<'a> {
         args: &[ValueId],
     ) -> Result<(), InterpError> {
         let fail = || InterpError::EvalFailed(block, idx);
-        let bits = match op {
-            SubgroupOp::LaneId => u64::from(self.input.lane_id),
-            SubgroupOp::Ballot => {
-                let p = self
-                    .get(*args.first().ok_or_else(fail)?)?
-                    .as_bool()
-                    .ok_or_else(fail)?;
-                if p && !self.out.demoted {
-                    1u64 << (self.input.lane_id & 63)
-                } else {
-                    0
-                }
-            }
-            SubgroupOp::Any | SubgroupOp::All => {
-                let p = self
-                    .get(*args.first().ok_or_else(fail)?)?
-                    .as_bool()
-                    .ok_or_else(fail)?;
-                u64::from(p && !self.out.demoted)
-            }
-            _ => self.get(*args.first().ok_or_else(fail)?)?.lanes[0],
-        };
+        let first_arg = args.first().map(|&id| self.get(id)).transpose()?;
+        let bits = ref_eval_subgroup(op, first_arg, self.input.lane_id, self.out.demoted)
+            .ok_or_else(fail)?;
         let val = InterpValue::scalar(inst.result_type, bits).ok_or_else(fail)?;
         self.set_result(inst, val);
         Ok(())
@@ -358,6 +342,19 @@ impl<'a> InterpState<'a> {
                 let val = InterpValue::scalar(inst.result_type, u64::from(*fallback_stride))
                     .ok_or_else(fail)?;
                 self.set_result(inst, val);
+            }
+            IrOp::BufferByteLength { buffer } => {
+                let key = self.buffer_key(block, idx, *buffer)?;
+                let len = self
+                    .out
+                    .buffers
+                    .get(&key)
+                    .and_then(|b| b.keys().next_back())
+                    .map_or(0, |&last| last.saturating_add(1));
+                self.set_result(
+                    inst,
+                    InterpValue::scalar(inst.result_type, len).ok_or_else(fail)?,
+                );
             }
             IrOp::IsHelperInvocation => {
                 let val = InterpValue::scalar(

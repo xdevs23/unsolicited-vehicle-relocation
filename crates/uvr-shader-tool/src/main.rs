@@ -355,9 +355,13 @@ mod tests_cfg_spirv;
 #[cfg(test)]
 mod tests_ds_sub_dword_spirv;
 #[cfg(test)]
+mod tests_ds_swizzle_spirv;
+#[cfg(test)]
 mod tests_dumped_shaders_spirv;
 #[cfg(test)]
 mod tests_global_va_spirv;
+#[cfg(test)]
+mod tests_image_descriptor_words_spirv;
 #[cfg(test)]
 mod tests_light_cluster_spirv;
 #[cfg(test)]

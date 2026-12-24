@@ -3,14 +3,15 @@
 use std::collections::BTreeMap;
 
 use uvr_shader_core::{
-    EmissionErrorKind, ImageDim, ImageOffset, IndexUniformity, IrOp, IrType, LoweringFeatureFlags,
-    ResourceRef, SamplerRef, ScalarType, ShaderError, ShaderStage, ValueId,
+    EmissionErrorKind, ImageDim, ImageOffset, IndexUniformity, IrModule, IrOp, IrType,
+    LoweringFeatureFlags, ResourceRef, SamplerRef, ScalarType, ShaderError, ShaderStage, ValueId,
 };
 
 use crate::policy_scan::{
     ModuleUsage, ResourceHeapSampledKey, ResourceHeapStorageKey, ScanCtx, TextureUsage,
     const_uint_value, require_int32_heap_index, require_val_type,
 };
+use crate::policy_scan_heap_uav::HeapUavIndex;
 use crate::policy_scan_image::{
     HeapLoadedImage, HeapQueriedImage, HeapStorageWrite, ImageScanScratch, SampleCheck,
     coord_lanes_from_type, mismatch, record_resource_heap_image, record_texture_usage,
@@ -320,68 +321,23 @@ pub(crate) fn scan_sample_or_gather(
     Ok(true)
 }
 
-fn find_matching_heap_uav_key(
-    writes: &[HeapStorageWrite],
-    index: ValueId,
-    const_val: Option<u64>,
-    dim: ImageDim,
-    sampled_scalar: Option<ScalarType>,
-) -> Option<ResourceHeapStorageKey> {
-    let mut any_match = false;
-    let mut non_atomic_match = false;
-    let mut matching_dim_key: Option<ResourceHeapStorageKey> = None;
-    for w in writes {
-        let same_index = w.index == index || const_val.is_some_and(|c| w.const_val == Some(c));
-        if !same_index {
-            continue;
-        }
-        any_match = true;
-        if !w.key.is_atomic {
-            non_atomic_match = true;
-        }
-        if w.key.dim == dim && matching_dim_key.is_none() {
-            matching_dim_key = Some(w.key);
-        }
-    }
-    if !any_match {
-        return None;
-    }
-    match sampled_scalar {
-        Some(scalar) => {
-            if !non_atomic_match && let Some(atomic_key) = matching_dim_key.filter(|k| k.is_atomic)
-            {
-                return Some(atomic_key);
-            }
-            Some(ResourceHeapStorageKey {
-                dim,
-                sampled_scalar: scalar,
-                is_atomic: false,
-            })
-        }
-        None => Some(matching_dim_key.unwrap_or(ResourceHeapStorageKey {
-            dim,
-            sampled_scalar: ScalarType::F32,
-            is_atomic: false,
-        })),
-    }
-}
-
 pub(crate) fn resolve_heap_image_reads(
+    module: &IrModule,
     const_ints: &BTreeMap<ValueId, (ScalarType, u64)>,
     usage: &mut ModuleUsage,
     writes: &[HeapStorageWrite],
     loaded_images: Vec<HeapLoadedImage>,
     queried_images: Vec<HeapQueriedImage>,
 ) {
+    if loaded_images.is_empty() && queried_images.is_empty() {
+        return;
+    }
+    let uav_index = (!writes.is_empty())
+        .then(|| HeapUavIndex::build(module, const_ints, writes, &loaded_images, &queried_images));
     for loaded in loaded_images {
-        let const_val = const_uint_value(const_ints, loaded.index);
-        if let Some(storage_key) = find_matching_heap_uav_key(
-            writes,
-            loaded.index,
-            const_val,
-            loaded.dim,
-            Some(loaded.sampled_scalar),
-        ) {
+        if let Some(storage_key) = uav_index.as_ref().and_then(|idx| {
+            idx.find_matching_key(loaded.index, loaded.dim, Some(loaded.sampled_scalar))
+        }) {
             usage
                 .resource_heap_storage_images
                 .entry(storage_key)
@@ -404,9 +360,9 @@ pub(crate) fn resolve_heap_image_reads(
         }
     }
     for queried in queried_images {
-        let const_val = const_uint_value(const_ints, queried.index);
-        if let Some(storage_key) =
-            find_matching_heap_uav_key(writes, queried.index, const_val, queried.dim, None)
+        if let Some(storage_key) = uav_index
+            .as_ref()
+            .and_then(|idx| idx.find_matching_key(queried.index, queried.dim, None))
         {
             usage
                 .resource_heap_storage_images

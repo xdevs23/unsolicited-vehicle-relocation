@@ -385,6 +385,7 @@ pub(crate) fn finalize_image_usage(
         }
     }
     resolve_heap_image_reads(
+        module,
         const_ints,
         usage,
         &scratch.heap_storage_writes,

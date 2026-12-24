@@ -3,13 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bitflags::bitflags;
+use rustc_hash::FxHashSet;
 use uvr_shader_core::{
-    BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BindingCount, BlockId,
+    BUFFER_STRIDE_TABLE_BINDING, BUFFER_STRIDE_TABLE_DESCRIPTOR_SET, BindingCount, BlockId, ExprId,
     GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, IrBlock, IrOp, RESOURCE_HEAP_BINDING,
     RESOURCE_HEAP_SAMPLED_IMAGE_SET, RESOURCE_HEAP_STORAGE_BUFFER_SET,
     RESOURCE_HEAP_STORAGE_IMAGE_SET, RESOURCE_HEAP_STRIDE_BINDING, ResourceBinding, ResourceKind,
     ResourceRef, SAMPLER_HEAP_BINDING, SAMPLER_HEAP_DESCRIPTOR_SET, SamplerDesc, SamplerRef,
-    ShaderError, ValueId,
+    ShaderError, ValueEquiv, ValueId,
 };
 
 use crate::descriptor_flow::ResolvedBindings;
@@ -89,6 +90,7 @@ bitflags! {
 struct UsedBindings {
     read_buffers: BTreeSet<u32>,
     write_buffers: BTreeSet<u32>,
+    byte_length_buffers: BTreeSet<u32>,
     sampled_textures: BTreeSet<u32>,
     loaded_textures: BTreeSet<u32>,
     samplers: BTreeSet<u32>,
@@ -134,6 +136,12 @@ fn record_used_op(
 ) {
     match *op {
         IrOp::BufferLoad { buffer, .. } => usage.record_buffer_read(buffer),
+        IrOp::BufferByteLength { buffer } => {
+            usage.record_buffer_read(buffer);
+            if let ResourceRef::Binding(binding_index) = buffer {
+                usage.byte_length_buffers.extend([binding_index]);
+            }
+        }
         IrOp::BufferStride { buffer, .. } => usage.record_element_lookup(buffer),
         IrOp::BufferFormatLoad { buffer, .. } => {
             usage.record_buffer_read(buffer);
@@ -196,15 +204,10 @@ fn record_used_op(
 
 fn collect_used_bindings(blocks: &[IrBlock]) -> UsedBindings {
     let mut usage = UsedBindings::default();
-    let mut const_vals: BTreeMap<ValueId, u64> = BTreeMap::new();
     let mut heap_storage_ids: BTreeSet<ValueId> = BTreeSet::new();
-    let mut heap_storage_consts: BTreeSet<u64> = BTreeSet::new();
     let mut deferred_heap_reads: Vec<ValueId> = Vec::new();
     for block in blocks {
         for inst in &block.instructions {
-            if let (Some(id), IrOp::Const { bits }) = (inst.result, &inst.op) {
-                const_vals.extend([(id, *bits & 0xFFFF_FFFF)]);
-            }
             record_used_op(
                 &inst.op,
                 &mut usage,
@@ -213,16 +216,27 @@ fn collect_used_bindings(blocks: &[IrBlock]) -> UsedBindings {
             );
         }
     }
-    for id in &heap_storage_ids {
-        if let Some(&bits) = const_vals.get(id) {
-            heap_storage_consts.extend([bits]);
+    if deferred_heap_reads.is_empty() {
+        return usage;
+    }
+    let equiv = ValueEquiv::of_blocks(blocks);
+    let mut heap_storage_exprs: FxHashSet<ExprId> = FxHashSet::default();
+    let mut heap_storage_consts: FxHashSet<u64> = FxHashSet::default();
+    for id in heap_storage_ids {
+        for source in equiv.joined_sources(id) {
+            heap_storage_exprs.extend([equiv.expr_of(source)]);
+            if let Some(bits) = equiv.const_uint(source) {
+                heap_storage_consts.extend([bits]);
+            }
         }
     }
     for index in deferred_heap_reads {
-        let is_uav = heap_storage_ids.contains(&index)
-            || const_vals
-                .get(&index)
-                .is_some_and(|bits| heap_storage_consts.contains(bits));
+        let is_uav = equiv.joined_sources(index).into_iter().any(|source| {
+            heap_storage_exprs.contains(&equiv.expr_of(source))
+                || equiv
+                    .const_uint(source)
+                    .is_some_and(|bits| heap_storage_consts.contains(&bits))
+        });
         if !is_uav {
             usage
                 .special
@@ -250,58 +264,36 @@ fn explicit_bindings_valid(
         }
     }
 
-    let has_writable_buffers = usage.write_buffers.iter().all(|&idx| {
-        explicit
+    let has_kind = |indices: &BTreeSet<u32>, pred: fn(ResourceKind) -> bool| {
+        indices
             .iter()
-            .any(|b| b.binding == idx && b.kind == ResourceKind::StorageBuffer)
-    });
-    if !has_writable_buffers {
-        return false;
-    }
-
-    let has_readable_buffers = usage.read_buffers.iter().all(|&idx| {
-        explicit.iter().any(|b| {
-            b.binding == idx
-                && matches!(
-                    b.kind,
-                    ResourceKind::StorageBuffer
-                        | ResourceKind::UniformBuffer
-                        | ResourceKind::RootConstants { .. }
-                )
+            .all(|&idx| explicit.iter().any(|b| b.binding == idx && pred(b.kind)))
+    };
+    if !has_kind(&usage.write_buffers, |k| k == ResourceKind::StorageBuffer)
+        || !has_kind(&usage.byte_length_buffers, |k| {
+            k == ResourceKind::StorageBuffer
         })
-    });
-    if !has_readable_buffers {
-        return false;
-    }
-
-    let has_storage_textures = usage.storage_textures.iter().all(|&idx| {
-        explicit
-            .iter()
-            .any(|b| b.binding == idx && b.kind == ResourceKind::StorageTexture)
-    });
-    if !has_storage_textures {
-        return false;
-    }
-
-    let has_sampled_textures = usage.sampled_textures.iter().all(|&idx| {
-        explicit
-            .iter()
-            .any(|b| b.binding == idx && b.kind == ResourceKind::SampledTexture)
-    });
-    if !has_sampled_textures {
-        return false;
-    }
-
-    let has_loaded_textures = usage.loaded_textures.iter().all(|&idx| {
-        explicit.iter().any(|b| {
-            b.binding == idx
-                && matches!(
-                    b.kind,
-                    ResourceKind::SampledTexture | ResourceKind::StorageTexture
-                )
+        || !has_kind(&usage.read_buffers, |k| {
+            matches!(
+                k,
+                ResourceKind::StorageBuffer
+                    | ResourceKind::UniformBuffer
+                    | ResourceKind::RootConstants { .. }
+            )
         })
-    });
-    if !has_loaded_textures {
+        || !has_kind(&usage.storage_textures, |k| {
+            k == ResourceKind::StorageTexture
+        })
+        || !has_kind(&usage.sampled_textures, |k| {
+            k == ResourceKind::SampledTexture
+        })
+        || !has_kind(&usage.loaded_textures, |k| {
+            matches!(
+                k,
+                ResourceKind::SampledTexture | ResourceKind::StorageTexture
+            )
+        })
+    {
         return false;
     }
 

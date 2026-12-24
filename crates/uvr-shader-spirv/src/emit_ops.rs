@@ -224,6 +224,7 @@ impl Emitter<'_> {
                 buffer,
                 fallback_stride,
             } => self.emit_buffer_stride(*buffer, *fallback_stride, result_type),
+            IrOp::BufferByteLength { buffer } => self.emit_buffer_byte_length(*buffer, result_type),
             IrOp::GlobalLoad { addr } => self.emit_global_load(*addr, result_type),
             IrOp::GlobalAtomic {
                 op: atomic_op,
