@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "device_submit_gate.rs"]
+pub(crate) mod device_submit_gate;
+
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,6 +12,7 @@ use uvr_gfx_core::{GfxError, GraphicsDevice, OwnedBufferUploadSlice, QueueRole, 
 use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_u64};
 use uvr_runtime_core::{ComCallOutcome, SubmitStage};
 
+use self::device_submit_gate::DeviceSubmitGuard;
 use crate::abi::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY};
 use crate::buffer_stride_table::{
     BufferStrideTableReservation, BufferStrideTableReservationGuard,
@@ -353,12 +357,14 @@ pub(crate) fn prepare_and_execute(
     profile: &SubmitProfile,
 ) -> Result<ExecutedSubmission, D3D12XError> {
     let (queue_handle, dev_handle) = (request.queue_handle, request.dev_handle);
+    let submit_gate = DeviceSubmitGuard::acquire(inner, dev_handle)?;
     let mut prepared = prepare_execution_submission(inner, request, profile)?;
     let deferred_draws = prepared.deferred_draws;
     let query_value_writes = std::mem::take(&mut prepared.query_value_writes);
     let alias_undo = std::mem::take(&mut prepared.alias_undo);
     let submitted = execute_prepared_submission(inner, queue_handle, dev_handle, prepared, profile)
         .inspect_err(|_| inner.tables.undo_alias_plan(dev_handle, alias_undo))?;
+    drop(submit_gate);
     Ok(ExecutedSubmission {
         deferred_draws,
         query_value_writes,

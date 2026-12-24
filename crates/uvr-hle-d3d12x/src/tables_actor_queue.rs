@@ -19,6 +19,7 @@ use crate::queue_com::{
 };
 use crate::queue_page_mappings::invalidate_remapped_uma_resources_on_tables;
 use crate::queue_present::prepare_present_on_tables;
+use crate::queue_submit::device_submit_gate::SubmitGateOutcome;
 use crate::queue_submit::{
     collect_execute_command_lists_on_tables, commit_submitted_state_on_tables,
 };
@@ -188,6 +189,18 @@ impl D3D12TablesActor {
 
     fn handle_submit_release_and_seq(&mut self, msg: SubmitTablesMsg) {
         match msg {
+            SubmitTablesMsg::AcquireDeviceSubmit { dev_handle, reply } => {
+                if let Some(dev) = self.tables.devices.get_mut(&dev_handle) {
+                    dev.submit_gate.acquire(reply);
+                } else {
+                    reply.send(SubmitGateOutcome::Closed);
+                }
+            }
+            SubmitTablesMsg::ReleaseDeviceSubmit { dev_handle } => {
+                if let Some(dev) = self.tables.devices.get_mut(&dev_handle) {
+                    dev.submit_gate.release();
+                }
+            }
             SubmitTablesMsg::CommitSubmittedState { input, reply } => {
                 commit_submitted_state_on_tables(&mut self.tables, &input);
                 record_raw_span_activity(&self.services, &mut self.tables, input.dev_handle);

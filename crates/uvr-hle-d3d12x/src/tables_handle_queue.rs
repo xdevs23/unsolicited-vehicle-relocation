@@ -12,6 +12,7 @@ use crate::fence_cascade::FenceAdvanceEffects;
 use crate::global_va_table::GlobalVaTableReleaseToken;
 use crate::queue_alias_sync::AliasPlanUndo;
 use crate::queue_page_mappings::{EvictedRawUmaBuffers, RemappedVaSpans};
+use crate::queue_submit::device_submit_gate::SubmitGateOutcome;
 use crate::queue_submit_prepare::PreparedExecution;
 use crate::raw_uma_heap_buffers::UncoveredHeapStaging;
 use crate::state::RecordedCmdOp;
@@ -152,6 +153,26 @@ impl D3D12TablesHandle {
                 reply,
             }))
         })
+    }
+
+    pub(crate) fn acquire_device_submit(
+        &self,
+        dev_handle: u64,
+    ) -> Result<SubmitGateOutcome, D3D12XError> {
+        self.ask(|reply| {
+            TablesMsg::Submit(Box::new(SubmitTablesMsg::AcquireDeviceSubmit {
+                dev_handle,
+                reply,
+            }))
+        })
+    }
+
+    pub(crate) fn release_device_submit(&self, dev_handle: u64) {
+        if let Err(err) = self.tell(TablesMsg::Submit(Box::new(
+            SubmitTablesMsg::ReleaseDeviceSubmit { dev_handle },
+        ))) {
+            eprintln!("uvr-hle-d3d12x: failed releasing device submit gate: {err}");
+        }
     }
 
     pub(crate) fn collect_execute_command_lists(

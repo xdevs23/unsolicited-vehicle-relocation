@@ -36,6 +36,7 @@ use crate::guids::Guid;
 pub(crate) use crate::image_descriptor_access::FixedImageBindings;
 pub use crate::image_descriptor_access::ImageDescriptorAccess;
 use crate::pso_record::ShaderBytecodeStore;
+use crate::queue_submit::device_submit_gate::DeviceSubmitGate;
 use crate::raw_uma_heap_buffers::RawUmaHeapBufferPool;
 pub use crate::resource_table_scan::{TableScanLimit, resource_table_scan_limit, table_scan_limit};
 pub(crate) use crate::state_aux::UmaStagingSlotState;
@@ -138,6 +139,7 @@ pub struct DeviceState {
     pub(crate) image_tracking: DeviceImageTracking,
     pub storage_companions: StorageCompanionMap,
     pub(crate) background_images: BackgroundImagePacer,
+    pub(crate) submit_gate: DeviceSubmitGate,
     pub indirect_diagnostics: IndirectDiagnosticState,
 }
 
@@ -217,6 +219,7 @@ impl DeviceState {
             image_tracking: DeviceImageTracking::default(),
             storage_companions: StorageCompanionMap::default(),
             background_images: BackgroundImagePacer::default(),
+            submit_gate: DeviceSubmitGate::new(),
             indirect_diagnostics: IndirectDiagnosticState::default(),
         }
     }
@@ -281,6 +284,7 @@ impl DeviceState {
 
 impl Drop for DeviceState {
     fn drop(&mut self) {
+        self.submit_gate.close();
         self.destroy_uma_staging();
         if let Some(resolver) = &self.pipeline_resolver
             && let Err(err) = resolver.persist_cache_on_shutdown()

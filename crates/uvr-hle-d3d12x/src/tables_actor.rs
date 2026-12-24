@@ -488,5 +488,8 @@ impl Actor for D3D12TablesActor {
 
     fn on_stop(&mut self) {
         self.fence_waiters.clear();
+        for dev in self.tables.devices.values_mut() {
+            dev.submit_gate.close();
+        }
     }
 }

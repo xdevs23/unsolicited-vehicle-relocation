@@ -1,32 +1,32 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tables_msg_submit.rs"]
+mod submit;
+
 use std::num::NonZeroU64;
 use std::sync::{Arc, Weak};
 
 use uvr_actor::{ReplyReceiver, ReplySender};
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{
-    BufferHandle, GraphicsDevice, ImageHandle, ImageUsageFlags, PipelineResolver, QueueRole,
-    SubmissionTicket, SurfaceHandleOwner, Swapchain,
+    BufferHandle, GraphicsDevice, ImageHandle, ImageUsageFlags, PipelineResolver, SubmissionTicket,
+    SurfaceHandleOwner, Swapchain,
 };
 use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome, PhysicalPageStore};
 
+pub(crate) use self::submit::{
+    CollectedCommandLists, SubmitCommitInput, SubmitSnapshotOutput, SubmitTablesMsg,
+    SubmitTranslateInput,
+};
 use crate::abi::{D3D12Box, D3D12Range};
 use crate::buffer_dirty_track::UmaDirtyTracker;
-use crate::buffer_stride_table::{BufferStrideTableReleaseToken, BufferStrideTableReservation};
-use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::fast_cmd_ops::{PipelinedCmdOp, PipelinedDeviceOp};
 use crate::fence_cascade::FenceAdvanceEffects;
-use crate::global_va_table::{GlobalVaTableReleaseToken, GlobalVaTableReservation};
-use crate::pso_resolve::{PendingAsyncPipelines, ResolvedPipelineEntry, SubmittedPipelineJob};
-use crate::queue_alias_sync::AliasPlanUndo;
-use crate::queue_flush::{BufferSyncCommits, ResolvedSourceFlushes, SourceFlushSnapshot};
+use crate::pso_resolve::ResolvedPipelineEntry;
 use crate::queue_page_mappings::{EvictedRawUmaBuffers, RemappedVaSpans};
 use crate::queue_present::PresentJob;
-use crate::queue_submit_prepare::PreparedExecution;
-use crate::raw_uma_bindings::PooledRawUmaBindings;
-use crate::raw_uma_heap_buffers::{RawUmaHeapSpanCommit, RawUmaHeapSpanPrep, UncoveredHeapStaging};
+use crate::raw_uma_heap_buffers::{RawUmaHeapSpanCommit, RawUmaHeapSpanPrep};
 use crate::release::ReleaseOutcome;
 use crate::resource_image::{BackingCreateOutcome, ImageCommitOutcome, MaterializeStep};
 use crate::resource_image_upgrade::ImageUpgradeCommit;
@@ -37,15 +37,8 @@ use crate::resource_materialize_batch::{
 };
 use crate::resource_materialize_ops::UnmaterializedOps;
 use crate::state::{
-    BlobState, DeserializerState, DeviceState, RecordedCmdOp, RecordedTouch,
-    VersionedDeserializerState,
+    BlobState, DeserializerState, DeviceState, RecordedCmdOp, VersionedDeserializerState,
 };
-use crate::submit_detail::SnapshotTiming;
-use crate::uma_image_stream::BackgroundImageReport;
-use crate::uma_image_sync::{ImageDigestCommit, ImageUnreadableCommit};
-use crate::uma_mirror::{UmaStagingPrep, UmaStagingSnapshot};
-use crate::uma_staging_pool::UmaChunkStagingSlot;
-use crate::uma_upload_pipeline::UmaImagePreuploadResult;
 
 const COM_ARGS_INLINE_CAPACITY: usize = 10;
 
@@ -238,57 +231,6 @@ pub(crate) struct PreparedPresent {
     pub(crate) obsolete_chunk_staging: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
 }
 
-pub(crate) struct CollectedCommandLists {
-    pub(crate) dev_handle: u64,
-    pub(crate) role: QueueRole,
-    pub(crate) recorded_ops: Vec<RecordedCmdOp>,
-    pub(crate) submitted_touches: Vec<Vec<RecordedTouch>>,
-    pub(crate) pipeline_resolution: Option<(Arc<dyn PipelineResolver>, Vec<SubmittedPipelineJob>)>,
-}
-
-pub(crate) struct SubmitSnapshotOutput {
-    pub(crate) desc_cache: DescriptorTableCache,
-    pub(crate) uma_snapshot: Option<UmaStagingSnapshot>,
-    pub(crate) flush_snapshot: SourceFlushSnapshot,
-    pub(crate) pooled_raw_uma: PooledRawUmaBindings,
-    pub(crate) timing: SnapshotTiming,
-}
-
-pub(crate) struct SubmitTranslateInput {
-    pub(crate) queue_handle: u64,
-    pub(crate) dev_handle: u64,
-    pub(crate) role: QueueRole,
-    pub(crate) recorded_ops: Arc<[RecordedCmdOp]>,
-    pub(crate) live_guest_mem: bool,
-    pub(crate) pending_async: PendingAsyncPipelines,
-    pub(crate) desc_cache: DescriptorTableCache,
-    pub(crate) pooled_raw_uma: PooledRawUmaBindings,
-    pub(crate) uma_prep: Option<UmaStagingPrep>,
-    pub(crate) new_uma_staging: Option<(BufferHandle, u64)>,
-    pub(crate) resolved_flushes: ResolvedSourceFlushes,
-    pub(crate) preupload: UmaImagePreuploadResult,
-    pub(crate) page_store: Option<Arc<dyn PhysicalPageStore>>,
-}
-
-pub(crate) struct SubmitCommitInput {
-    pub(crate) queue_handle: u64,
-    pub(crate) dev_handle: u64,
-    pub(crate) ticket: SubmissionTicket,
-    pub(crate) consumed_waits: Vec<SubmissionTicket>,
-    pub(crate) active_staging: Option<BufferHandle>,
-    pub(crate) digest_commits: Vec<ImageDigestCommit>,
-    pub(crate) unreadable_image_commits: Vec<ImageUnreadableCommit>,
-    pub(crate) buffer_sync_commits: BufferSyncCommits,
-    pub(crate) gpu_written_images: Vec<ImageHandle>,
-    pub(crate) alias_written_images: Vec<ImageHandle>,
-    pub(crate) alias_refreshed_images: Vec<ImageHandle>,
-    pub(crate) gpu_written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
-    pub(crate) global_va_table_reservations: Vec<GlobalVaTableReservation>,
-    pub(crate) buffer_stride_table_reservation: Option<BufferStrideTableReservation>,
-    pub(crate) background_images: BackgroundImageReport,
-    pub(crate) page_store: Option<Arc<dyn PhysicalPageStore>>,
-}
-
 pub(crate) enum QueueTablesMsg {
     InvokeObjectSlot {
         handle: u64,
@@ -337,78 +279,6 @@ pub(crate) enum QueueTablesMsg {
         eager_fallback_extent: bool,
         init_failed: bool,
         reply: ReplySender<Option<Box<dyn Swapchain>>>,
-    },
-}
-
-pub(crate) enum SubmitTablesMsg {
-    CollectExecuteCommandLists {
-        handle: u64,
-        list_handles: Vec<u64>,
-        reply: ReplySender<Result<CollectedCommandLists, D3D12XError>>,
-    },
-    SnapshotSubmitPrep {
-        dev_handle: u64,
-        recorded_ops: Arc<[RecordedCmdOp]>,
-        live_guest_mem: bool,
-        uncovered_heap_staging: UncoveredHeapStaging,
-        map_version: Option<u64>,
-        reply: ReplySender<Result<SubmitSnapshotOutput, D3D12XError>>,
-    },
-    SelectUmaStagingAlloc {
-        dev_handle: u64,
-        gpu_dev: Arc<dyn GraphicsDevice>,
-        required_size: u64,
-        reply: ReplySender<Result<Option<u64>, D3D12XError>>,
-    },
-    TranslateSubmitExecution {
-        input: Box<SubmitTranslateInput>,
-        reply: ReplySender<Result<PreparedExecution, D3D12XError>>,
-    },
-    CommitSubmittedState {
-        input: Box<SubmitCommitInput>,
-        reply: ReplySender<()>,
-    },
-    TakeUmaChunkStagingSlots {
-        dev_handle: u64,
-        reply: ReplySender<[Option<UmaChunkStagingSlot>; 2]>,
-    },
-    ReturnUmaChunkStagingSlots {
-        dev_handle: u64,
-        slots: [Option<UmaChunkStagingSlot>; 2],
-        uploaded_any: bool,
-        reply: ReplySender<Vec<BufferHandle>>,
-    },
-    CommitClearedResourceHeapSlots {
-        cleared: Vec<(u64, Vec<u32>)>,
-        reply: ReplySender<()>,
-    },
-    UndoAliasPlan {
-        dev_handle: u64,
-        undo: AliasPlanUndo,
-    },
-    ReleaseReservedUmaStaging {
-        dev_handle: u64,
-        buffer: BufferHandle,
-        reply: ReplySender<()>,
-    },
-    ReleaseGlobalVaTableReservations {
-        dev_handle: u64,
-        tokens: Vec<GlobalVaTableReleaseToken>,
-        reply: ReplySender<()>,
-    },
-    ReleaseBufferStrideTableReservation {
-        dev_handle: u64,
-        token: BufferStrideTableReleaseToken,
-        reply: ReplySender<()>,
-    },
-    GetQueueWriteSeq {
-        handle: u64,
-        reply: ReplySender<u64>,
-    },
-    UpdateQueueWriteSeq {
-        handle: u64,
-        seq: u64,
-        reply: ReplySender<()>,
     },
 }
 

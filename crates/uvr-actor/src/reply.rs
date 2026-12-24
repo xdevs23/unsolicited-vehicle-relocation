@@ -9,6 +9,7 @@ use crate::sync::{lock_unpoisoned, wait_unpoisoned};
 struct ReplyState<R> {
     value: Option<R>,
     abandoned: bool,
+    receiver_dropped: bool,
 }
 
 struct ReplySlot<R> {
@@ -22,6 +23,7 @@ impl<R> ReplySlot<R> {
             state: Mutex::new(ReplyState {
                 value: None,
                 abandoned: false,
+                receiver_dropped: false,
             }),
             ready: Condvar::new(),
         }
@@ -34,11 +36,28 @@ impl<R> ReplySlot<R> {
         self.ready.notify_one();
     }
 
+    fn try_complete(&self, value: R) -> Result<(), R> {
+        let mut state = lock_unpoisoned(&self.state);
+        if state.receiver_dropped {
+            return Err(value);
+        }
+        state.value = Some(value);
+        drop(state);
+        self.ready.notify_one();
+        Ok(())
+    }
+
     fn abandon(&self) {
         let mut state = lock_unpoisoned(&self.state);
         state.abandoned = true;
         drop(state);
         self.ready.notify_one();
+    }
+
+    fn abandon_receiver(&self) {
+        let mut state = lock_unpoisoned(&self.state);
+        state.receiver_dropped = true;
+        drop(state);
     }
 
     fn recv(&self) -> Result<R, AskError> {
@@ -58,6 +77,13 @@ impl<R> ReplySender<R> {
     pub fn send(mut self, value: R) {
         if let Some(slot) = self.slot.take() {
             slot.complete(value);
+        }
+    }
+
+    pub fn try_send(mut self, value: R) -> Result<(), R> {
+        match self.slot.take() {
+            Some(slot) => slot.try_complete(value),
+            None => Err(value),
         }
     }
 }
@@ -80,6 +106,12 @@ impl<R> fmt::Debug for ReplySender<R> {
 
 pub struct ReplyReceiver<R> {
     slot: Arc<ReplySlot<R>>,
+}
+
+impl<R> Drop for ReplyReceiver<R> {
+    fn drop(&mut self) {
+        self.slot.abandon_receiver();
+    }
 }
 
 impl<R> fmt::Debug for ReplyReceiver<R> {
