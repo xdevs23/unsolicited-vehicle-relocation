@@ -116,6 +116,21 @@ pub(crate) fn emit_unary(
     op: UnaryOp,
     value: ValueId,
 ) -> ValueId {
+    if op == UnaryOp::BitReverse
+        && let Some(bits) = ctx.ssa.const_bits(value)
+    {
+        match scalar {
+            ScalarType::U32 => {
+                if let Ok(bits32) = u32::try_from(bits) {
+                    return ctx.ssa.emit_const(scalar, u64::from(bits32.reverse_bits()));
+                }
+            }
+            ScalarType::U64 => {
+                return ctx.ssa.emit_const(scalar, bits.reverse_bits());
+            }
+            _ => {}
+        }
+    }
     ctx.ssa
         .emit(block, IrType::Scalar(scalar), IrOp::Unary { op, value })
 }

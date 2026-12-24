@@ -7,9 +7,9 @@ use uvr_shader_core::{
 };
 
 use crate::opcodes::{
-    MIMG_OP_IMAGE_BVH_INTERSECT_RAY, SOP1_OP_MOV_B32, SOP2_OP_ADD_U32, SOP2_OP_AND_B32,
-    SOP2_OP_CSELECT_B32, SOP2_OP_OR_B32, SOP2_OP_SUB_U32, SOPC_OP_CMP_LG_U32, SOPP_OP_BRANCH,
-    SOPP_OP_CBRANCH_SCC0, SOPP_OP_CBRANCH_SCC1, SOPP_OP_ENDPGM,
+    MIMG_OP_IMAGE_BVH_INTERSECT_RAY, SOP1_OP_BREV_B32, SOP1_OP_MOV_B32, SOP2_OP_ADD_U32,
+    SOP2_OP_AND_B32, SOP2_OP_CSELECT_B32, SOP2_OP_OR_B32, SOP2_OP_SUB_U32, SOPC_OP_CMP_LG_U32,
+    SOPP_OP_BRANCH, SOPP_OP_CBRANCH_SCC0, SOPP_OP_CBRANCH_SCC1, SOPP_OP_ENDPGM,
 };
 use crate::operand::SMEM_SOFFSET_NULL;
 use crate::tests_bvh_audit::{fetch_view, lift_table};
@@ -275,4 +275,44 @@ fn inline_bvh_rejects_unproven_zero_box_grow_values() {
         Err(err) => panic!("masked inline word1 with proven-zero box grow must lift, got {err}"),
     };
     assert_eq!(verify_module(&module), Ok(()));
+}
+
+#[test]
+fn inline_bvh_word1_from_s_brev_b32_constant_folds_sort_and_grow_bits() {
+    let build = |src_inline: u8| {
+        let mut words = Vec::new();
+        words.extend_from_slice(&mov_sgpr_literal(8, 0x1000));
+        words.push(sop1(SOP1_OP_BREV_B32, 9, src_inline));
+        words.extend_from_slice(&mov_sgpr_literal(10, u32::MAX));
+        words.extend_from_slice(&mov_sgpr_literal(11, BVH_TYPE_WORD));
+        words.extend_from_slice(&encode_bvh_nsa(
+            MIMG_OP_IMAGE_BVH_INTERSECT_RAY,
+            0xF,
+            12,
+            8,
+            &VADDRS,
+            true,
+            false,
+        ));
+        words.push(sopp(SOPP_OP_ENDPGM, 0));
+        words
+    };
+
+    let module = match try_lift_compute(&build(INLINE_ONE), WaveSize::Wave32) {
+        Ok(module) => module,
+        Err(err) => panic!("s_brev_b32 s9, 1 (= 0x8000_0000) must lift cleanly, got {err}"),
+    };
+    assert_eq!(verify_module(&module), Ok(()));
+
+    let err = try_lift_compute(&build(0x82), WaveSize::Wave32);
+    assert!(
+        matches!(
+            err,
+            Err(ShaderError::InvalidIr {
+                reason: IrErrorKind::UnsupportedBvhBoxGrow { base_sgpr: 8, .. },
+                ..
+            })
+        ),
+        "s_brev_b32 s9, 2 (= 0x4000_0000, non-zero grow) must be rejected, got {err:?}"
+    );
 }
