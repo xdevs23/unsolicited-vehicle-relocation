@@ -102,7 +102,7 @@ impl TestEventRouter {
         }
     }
 
-    pub(super) fn submit_and_wait(&self, module: &XcrdModule, queue: u64, auto_submit: bool) {
+    pub(super) fn submit_and_wait(&self, module: &XcrdModule, queue: u64) {
         let q_id = ComInterfaceId::DStorageQueue.as_u32();
         let event_handle = self.alloc_event();
         assert_eq!(
@@ -111,12 +111,10 @@ impl TestEventRouter {
                 .return_value,
             HRESULT_S_OK
         );
-        if !auto_submit {
-            assert_eq!(
-                module.invoke_com(q_id, queue, 6, &[]).return_value,
-                HRESULT_S_OK
-            );
-        }
+        assert_eq!(
+            module.invoke_com(q_id, queue, 6, &[]).return_value,
+            HRESULT_S_OK
+        );
         self.wait_event(event_handle);
     }
 }

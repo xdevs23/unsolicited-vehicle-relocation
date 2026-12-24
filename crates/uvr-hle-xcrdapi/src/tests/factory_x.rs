@@ -253,7 +253,7 @@ pub(super) fn create_status_array_x(module: &XcrdModule, factory: u64, capacity:
 }
 
 #[test]
-fn console_x_queue1_decodes_swapped_request_layout_and_auto_submits() {
+fn console_x_queue1_decodes_swapped_request_layout() {
     let module = XcrdModule::new();
     let waiter = InflightDoneWaiter::attach(&module);
     let fac_x_id = ComInterfaceId::DStorageFactoryX.as_u32();
@@ -335,6 +335,12 @@ fn console_x_queue1_decodes_swapped_request_layout_and_auto_submits() {
         HRESULT_S_OK
     );
 
+    assert_eq!(
+        module
+            .invoke_com(q_iface, queue_handle, 6, &[])
+            .return_value,
+        HRESULT_S_OK
+    );
     let qinfo = waiter.wait_one_and_sync(&module, queue_handle);
     assert_eq!(qinfo.empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY);
     assert_eq!(
@@ -441,6 +447,7 @@ fn console_x_rejects_zero_or_undersized_destination_without_writing() {
         ret(q_iface, queue_handle, 4, &[status_ptr, 0]),
         HRESULT_S_OK
     );
+    assert_eq!(ret(q_iface, queue_handle, 6, &[]), HRESULT_S_OK);
     assert_eq!(ret(s_iface, status_handle, 3, &[0]), 1);
     assert_eq!(ret(s_iface, status_handle, 4, &[0]), HRESULT_E_INVALIDARG);
 
@@ -465,6 +472,7 @@ fn console_x_rejects_zero_or_undersized_destination_without_writing() {
         ret(q_iface, queue_handle, 4, &[status_ptr, 1]),
         HRESULT_S_OK
     );
+    assert_eq!(ret(q_iface, queue_handle, 6, &[]), HRESULT_S_OK);
     let qinfo = waiter.wait_one_and_sync(&module, queue_handle);
     assert_eq!(qinfo.empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY);
     assert_eq!(ret(s_iface, status_handle, 3, &[1]), 1);

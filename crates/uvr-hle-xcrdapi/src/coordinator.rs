@@ -96,7 +96,6 @@ pub enum CoordinatorCommand {
         desc: DStorageQueueDesc,
         priority: QueuePriority,
         abi: QueueAbiKind,
-        auto_submit: bool,
         reply: ReplySender<Option<u64>>,
     },
     RegisterOpenedFile {
@@ -311,13 +310,12 @@ impl XcrdCoordinator {
         desc: DStorageQueueDesc,
         priority: QueuePriority,
         abi: QueueAbiKind,
-        auto_submit: bool,
     ) -> Option<u64> {
         self.factories.contains_key(&factory_handle).then(|| {
             let handle = self.alloc_handle(ComInterfaceId::DStorageQueue);
             drop(
                 self.queues
-                    .insert(handle, QueueState::new(desc, priority, abi, auto_submit)),
+                    .insert(handle, QueueState::new(desc, priority, abi)),
             );
             handle
         })
@@ -353,10 +351,9 @@ impl XcrdCoordinator {
                 desc,
                 priority,
                 abi,
-                auto_submit,
                 reply,
             } => {
-                reply.send(self.create_queue(factory_handle, desc, priority, abi, auto_submit));
+                reply.send(self.create_queue(factory_handle, desc, priority, abi));
             }
             CoordinatorCommand::RegisterOpenedFile {
                 factory_handle,

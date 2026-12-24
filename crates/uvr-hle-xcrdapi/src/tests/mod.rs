@@ -8,6 +8,7 @@ mod physical_pages;
 mod queue_priority;
 mod semantics;
 mod signal_event;
+mod staged_submit;
 mod staging_failure;
 mod staging_failure_lifecycle;
 mod streaming;

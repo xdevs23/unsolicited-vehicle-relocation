@@ -241,7 +241,7 @@ fn enqueue_signal_and_set_event_wait_for_queued_requests_and_submit_in_order() {
 }
 
 #[test]
-fn auto_submit_fires_signal_and_event_and_invalid_handles_are_handled() {
+fn console_x_submit_fires_signal_and_event_in_order() {
     let (module, log, rx) = make_recording_module(None, None);
     let fac_x_id = ComInterfaceId::DStorageFactoryX.as_u32();
     let q_id = ComInterfaceId::DStorageQueue.as_u32();
@@ -252,7 +252,7 @@ fn auto_submit_fires_signal_and_event_and_invalid_handles_are_handled() {
     let status_proxy = make_proxy(ComInterfaceId::DStorageStatusArray, status_handle);
     let fence_proxy = make_proxy(ComInterfaceId::D3D12Fence, 0xD3D1_2000_0000_0009);
 
-    let payload = *b"AUTO_SUBMIT_SYNC";
+    let payload = *b"CONSOLE_X_SUBMIT";
     let mut dst = [0u8; 16];
     let req = DStorageRequestX {
         options: u64::from(DSTORAGE_SOURCE_MEMORY) << DSTORAGE_X_SOURCE_TYPE_SHIFT,
@@ -290,6 +290,10 @@ fn auto_submit_fires_signal_and_event_and_invalid_handles_are_handled() {
         module
             .invoke_com(q_id, queue, 4, &[ptr_u64(&raw const status_proxy), 0])
             .return_value,
+        HRESULT_S_OK
+    );
+    assert_eq!(
+        module.invoke_com(q_id, queue, 6, &[]).return_value,
         HRESULT_S_OK
     );
     wait_until_event_and_drain(&module, queue, &rx, 0xBEEF_0001);

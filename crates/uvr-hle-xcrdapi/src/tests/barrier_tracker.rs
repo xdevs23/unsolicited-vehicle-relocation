@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{BarrierAction, LateSlot, QueueBarrierTracker, StagedBarrier, StatusArrayState};
+use super::{BarrierAction, QueueBarrierTracker, StagedBarrier, StatusArrayState};
 use crate::abi::{DSTORAGE_COMMAND_TYPE_REQUEST, DSTORAGE_SOURCE_MEMORY, DStorageQueueDesc};
 use crate::error::{HRESULT_E_ABORT, HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY, HRESULT_S_OK};
 use crate::queue::QueueState;
@@ -122,14 +122,12 @@ fn closed_queue_enqueue_request_does_not_advance_seq_or_grow_failed_seqs() {
         desc,
         crate::queue_priority::QueuePriority::Normal,
         QueueAbiKind::Pc,
-        false,
     );
     queue.closed = true;
 
     let files = HashMap::new();
-    let page_store = LateSlot::new();
     for _ in 0..64 {
-        assert!(!stage_request(&mut queue, 0, &files, &page_store));
+        assert!(!stage_request(&mut queue, 0, &files));
     }
 
     assert_eq!(queue.enqueued_seq, 0);

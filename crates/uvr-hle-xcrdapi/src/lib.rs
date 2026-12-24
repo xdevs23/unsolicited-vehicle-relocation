@@ -15,6 +15,7 @@ mod queue;
 mod queue_barrier;
 mod queue_priority;
 mod queue_request;
+mod staged_transfer;
 mod status;
 #[cfg(test)]
 mod tests;

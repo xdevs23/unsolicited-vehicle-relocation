@@ -13,6 +13,7 @@ impl XcrdCoordinator {
     fn submit_queue(&mut self, handle: u64) {
         let mut next_request_id = self.next_request_id;
         let weak = self.weak.clone();
+        let page_store = self.page_store.clone();
         let telemetry = self.telemetry.clone();
         let profile_observer = self.profile_observer.clone();
         let drained = self.queues.get_mut(&handle).map(|queue| {
@@ -24,6 +25,7 @@ impl XcrdCoordinator {
                     next_request_id = next_request_id.wrapping_add(1);
                     id
                 },
+                &page_store,
                 &telemetry,
                 &profile_observer,
             );
@@ -77,41 +79,29 @@ impl XcrdCoordinator {
         let should_submit = self
             .queues
             .get_mut(&handle)
-            .is_some_and(|queue| stage_request(queue, req_ptr, &self.files, &self.page_store));
+            .is_some_and(|queue| stage_request(queue, req_ptr, &self.files));
         if should_submit {
             self.submit_queue(handle);
         }
     }
 
     fn enqueue_status(&mut self, handle: u64, status_ptr: u64, index: usize) {
-        let should_submit = self.queues.get_mut(&handle).is_some_and(|queue| {
+        if let Some(queue) = self.queues.get_mut(&handle) {
             stage_status(queue, status_ptr, index, &self.status_arrays);
-            queue.auto_submit
-        });
-        if should_submit {
-            self.submit_queue(handle);
         }
     }
 
     fn enqueue_signal(&mut self, handle: u64, fence_ptr: u64, value: u64) {
         let sink = self.fence_sink.get();
-        let should_submit = self.queues.get_mut(&handle).is_some_and(|queue| {
+        if let Some(queue) = self.queues.get_mut(&handle) {
             stage_signal(queue, fence_ptr, value, sink);
-            !queue.closed && queue.auto_submit
-        });
-        if should_submit {
-            self.submit_queue(handle);
         }
     }
 
     fn enqueue_event(&mut self, handle: u64, event_handle: std::num::NonZeroU64) {
         let host = self.carrier_host.get();
-        let should_submit = self.queues.get_mut(&handle).is_some_and(|queue| {
+        if let Some(queue) = self.queues.get_mut(&handle) {
             stage_event(queue, event_handle, host);
-            !queue.closed && queue.auto_submit
-        });
-        if should_submit {
-            self.submit_queue(handle);
         }
     }
 

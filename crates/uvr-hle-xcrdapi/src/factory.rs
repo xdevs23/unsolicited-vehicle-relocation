@@ -47,8 +47,7 @@ impl XcrdModule {
                 ],
                 &self.inner.telemetry,
             ),
-            3 => self.factory_create_queue_with_abi(handle, args, QueueAbiKind::ConsoleX, false),
-            10 => self.factory_create_queue_with_abi(handle, args, QueueAbiKind::ConsoleX, true),
+            3 | 10 => self.factory_create_queue_with_abi(handle, args, QueueAbiKind::ConsoleX),
             4 => self.factory_open_file(handle, args),
             5 => self.factory_create_status_array(handle, args),
             6 | 9 => com_hresult(HRESULT_S_OK),
@@ -59,7 +58,7 @@ impl XcrdModule {
     }
 
     pub(crate) fn factory_create_queue(&self, factory_handle: u64, args: &[u64]) -> ComCallOutcome {
-        self.factory_create_queue_with_abi(factory_handle, args, QueueAbiKind::Pc, false)
+        self.factory_create_queue_with_abi(factory_handle, args, QueueAbiKind::Pc)
     }
 
     pub(crate) fn factory_create_queue_with_abi(
@@ -67,7 +66,6 @@ impl XcrdModule {
         factory_handle: u64,
         args: &[u64],
         default_abi: QueueAbiKind,
-        allow_auto_submit_field: bool,
     ) -> ComCallOutcome {
         let (Some(&desc_ptr), Some(&riid_ptr), Some(&ppv_ptr)) =
             (args.first(), args.get(1), args.get(2))
@@ -106,13 +104,11 @@ impl XcrdModule {
         } else {
             default_abi
         };
-        let auto_submit = allow_auto_submit_field && desc.device_ptr != 0;
         let Ok(queue_handle) = self.inner.ask(|reply| CoordinatorCommand::CreateQueue {
             factory_handle,
             desc,
             priority,
             abi,
-            auto_submit,
             reply,
         }) else {
             return com_hresult(XcrdError::ActorStopped.to_hresult());

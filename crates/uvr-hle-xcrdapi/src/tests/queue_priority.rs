@@ -26,6 +26,7 @@ use crate::finalize::FinalizePool;
 use crate::queue::{QueueState, StagedRequest};
 use crate::queue_priority::{PendingJobs, QueuePriority};
 use crate::queue_request::QueueAbiKind;
+use crate::staged_transfer::{StagedDestination, StagedSource};
 use crate::status::{CompletionHub, LateSlot};
 use crate::uring_actor::{ActorJob, JobCompletionMeta, JobDestination, JobSource, UringActor};
 use crate::uring_ring::{EventFdWaker, derive_ring_entries};
@@ -313,20 +314,26 @@ fn submitted_requests_carry_the_priority_of_their_queue() {
         let Some(priority) = QueuePriority::from_dstorage(raw) else {
             panic!("priority {raw} is defined");
         };
-        let mut queue = QueueState::new(queue_desc(raw), priority, QueueAbiKind::Pc, false);
+        let mut queue = QueueState::new(queue_desc(raw), priority, QueueAbiKind::Pc);
         queue.staged.push(StagedRequest {
             seq: 1,
-            source: JobSource::Memory {
+            source: StagedSource::Ready(JobSource::Memory {
                 bytes: Box::new([]),
-            },
+            }),
             uncompressed_len: 0,
             codec: DecompressionCodec::None,
-            destination: JobDestination::VirtualAddress(0),
+            destination: StagedDestination::VirtualAddress(0),
             cancellation_tag: 0,
             cancelled: Arc::new(AtomicBool::new(false)),
         });
-        let (jobs, barriers) =
-            queue.drain_for_submit(1, None, || 1, &LateSlot::new(), &LateSlot::new());
+        let (jobs, barriers) = queue.drain_for_submit(
+            1,
+            None,
+            || 1,
+            &LateSlot::new(),
+            &LateSlot::new(),
+            &LateSlot::new(),
+        );
         assert!(barriers.is_empty());
         let priorities: Vec<QueuePriority> = jobs.iter().map(|job| job.meta.priority).collect();
         assert_eq!(priorities, [expected]);

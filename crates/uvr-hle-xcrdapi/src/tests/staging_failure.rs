@@ -280,7 +280,7 @@ fn mixed_batch_completes_valid_request_and_reports_staging_rejection_in_status()
 }
 
 #[test]
-fn console_x_staging_rejected_request_propagates_hresult_with_auto_submit() {
+fn console_x_staging_rejected_request_propagates_hresult_to_status() {
     let (module, log, rx) = make_recording_module(None, None);
     let fac_x_id = ComInterfaceId::DStorageFactoryX.as_u32();
     let q_id = ComInterfaceId::DStorageQueue.as_u32();
@@ -329,6 +329,11 @@ fn console_x_staging_rejected_request_propagates_hresult_with_auto_submit() {
         module
             .invoke_com(q_id, queue, 12, &[0xBEEF_3003])
             .return_value,
+        HRESULT_S_OK
+    );
+
+    assert_eq!(
+        module.invoke_com(q_id, queue, 6, &[]).return_value,
         HRESULT_S_OK
     );
 

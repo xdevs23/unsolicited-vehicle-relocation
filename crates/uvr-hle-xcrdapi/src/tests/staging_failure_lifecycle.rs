@@ -37,7 +37,7 @@ fn make_mem_request(src: &[u8], dst: &mut [u8]) -> DStorageRequest {
     }
 }
 
-fn query_queue_info(module: &XcrdModule, queue: u64) -> DStorageQueueInfo {
+pub(super) fn query_queue_info(module: &XcrdModule, queue: u64) -> DStorageQueueInfo {
     let mut info = DStorageQueueInfo {
         desc: DStorageQueueDesc {
             source_type: 0,
@@ -66,7 +66,7 @@ fn query_queue_info(module: &XcrdModule, queue: u64) -> DStorageQueueInfo {
     info
 }
 
-fn take_error_record(module: &XcrdModule, queue: u64) -> DStorageErrorRecord {
+pub(super) fn take_error_record(module: &XcrdModule, queue: u64) -> DStorageErrorRecord {
     let mut rec = DStorageErrorRecord {
         failure_count: 0,
         pad0: 0,

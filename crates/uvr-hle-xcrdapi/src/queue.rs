@@ -11,7 +11,7 @@ use uvr_guest_mem::{
     write_aligned,
 };
 use uvr_profile_core::ProfileObserver;
-use uvr_runtime_core::{ComCallOutcome, DecompressionCodec, TelemetrySink};
+use uvr_runtime_core::{ComCallOutcome, DecompressionCodec, PhysicalPageStore, TelemetrySink};
 
 use crate::abi::{
     DSTORAGE_COMMAND_TYPE_REQUEST, DStorageErrorRecord, DStorageQueueDesc, DStorageQueueInfo,
@@ -23,16 +23,17 @@ use crate::com_iid::handle_query_interface;
 use crate::coordinator::{CoordinatorCommand, QueueCommand};
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_E_OUTOFMEMORY, HRESULT_S_OK, XcrdError};
 use crate::queue_priority::QueuePriority;
-use crate::queue_request::QueueAbiKind;
+use crate::queue_request::{QueueAbiKind, RejectionLog};
+use crate::staged_transfer::{StagedDestination, StagedSource};
 use crate::status::{LateSlot, QueueBarrierTracker, QueueErrorTracker, StagedBarrier};
-use crate::uring_actor::{ActorJob, JobCompletionMeta, JobDestination, JobSource, QueueJobTarget};
+use crate::uring_actor::{ActorJob, JobCompletionMeta, QueueJobTarget};
 
 pub struct StagedRequest {
     pub seq: u64,
-    pub source: JobSource,
+    pub source: StagedSource,
     pub uncompressed_len: usize,
     pub codec: DecompressionCodec,
-    pub destination: JobDestination,
+    pub destination: StagedDestination,
     pub cancellation_tag: u64,
     pub cancelled: Arc<AtomicBool>,
 }
@@ -52,7 +53,6 @@ pub struct QueueState {
     pub desc: DStorageQueueDesc,
     pub priority: QueuePriority,
     pub abi: QueueAbiKind,
-    pub auto_submit: bool,
     pub closed: bool,
     pub enqueued_seq: u64,
     pub last_status_seq: u64,
@@ -69,17 +69,11 @@ pub struct QueueState {
 
 impl QueueState {
     #[must_use]
-    pub fn new(
-        desc: DStorageQueueDesc,
-        priority: QueuePriority,
-        abi: QueueAbiKind,
-        auto_submit: bool,
-    ) -> Self {
+    pub fn new(desc: DStorageQueueDesc, priority: QueuePriority, abi: QueueAbiKind) -> Self {
         Self {
             desc,
             priority,
             abi,
-            auto_submit,
             closed: false,
             enqueued_seq: 0,
             last_status_seq: 0,
@@ -118,11 +112,23 @@ impl QueueState {
         cancelled_seqs
     }
 
+    #[must_use]
+    pub fn staged_request_count(&self) -> usize {
+        self.staged.len().saturating_add(self.staged_failures.len())
+    }
+
+    fn fail_request(&mut self, seq: u64, hresult: u64) {
+        self.errors
+            .record_failure(hresult, DSTORAGE_COMMAND_TYPE_REQUEST);
+        self.barriers.complete_seq(seq, hresult);
+    }
+
     pub fn drain_for_submit<F>(
         &mut self,
         queue_handle: u64,
         coordinator: Option<&WeakActorHandle<CoordinatorCommand>>,
         mut alloc_request_id: F,
+        page_store: &LateSlot<dyn PhysicalPageStore>,
         telemetry: &LateSlot<dyn TelemetrySink>,
         profile_observer: &LateSlot<dyn ProfileObserver>,
     ) -> (Vec<ActorJob>, Vec<StagedBarrier>)
@@ -144,14 +150,25 @@ impl QueueState {
                 self.barriers.complete_seq(failure.seq, failure.hresult);
             }
             for req in staged {
-                self.errors
-                    .record_failure(HRESULT_E_OUTOFMEMORY, DSTORAGE_COMMAND_TYPE_REQUEST);
-                self.barriers.complete_seq(req.seq, HRESULT_E_OUTOFMEMORY);
+                self.fail_request(req.seq, HRESULT_E_OUTOFMEMORY);
             }
             return (Vec::new(), staged_barriers);
         }
 
         for req in staged {
+            let resolved = req.destination.resolve().and_then(|destination| {
+                req.source
+                    .resolve(page_store)
+                    .map(|source| (source, destination))
+            });
+            let (source, destination) = match resolved {
+                Ok(transfer) => transfer,
+                Err(err) => {
+                    RejectionLog::new(&mut self.logged_rejections).log_xcrd(&err);
+                    self.fail_request(req.seq, err.to_hresult());
+                    continue;
+                }
+            };
             self.active_cancellations.push(ActiveCancellation {
                 cancellation_tag: req.cancellation_tag,
                 cancelled: Arc::clone(&req.cancelled),
@@ -161,13 +178,13 @@ impl QueueState {
                 coordinator: coord.clone(),
             });
             jobs.push(ActorJob {
-                source: req.source,
+                source,
                 meta: JobCompletionMeta {
                     request_id: alloc_request_id(),
                     seq: req.seq,
                     uncompressed_len: req.uncompressed_len,
                     codec: req.codec,
-                    destination: req.destination,
+                    destination,
                     cancelled: req.cancelled,
                     priority: self.priority,
                     queue_target,
@@ -234,7 +251,7 @@ impl QueueState {
                 reserved: 0,
             };
         }
-        let staged_requests = self.staged.len().saturating_add(self.staged_failures.len());
+        let staged_requests = self.staged_request_count();
         let occupied = staged_requests
             .saturating_add(self.staged_barriers.len())
             .saturating_add(self.in_flight);
@@ -243,15 +260,10 @@ impl QueueState {
             .capacity
             .saturating_sub(u16::try_from(occupied).unwrap_or(u16::MAX));
         let staged_u16 = u16::try_from(staged_requests).unwrap_or(u16::MAX);
-        let until_auto_submit = if self.auto_submit {
-            u16::from(empty > 0)
-        } else {
-            self.desc.capacity.saturating_sub(staged_u16)
-        };
         DStorageQueueInfo {
             desc: self.desc,
             empty_slot_count: empty,
-            request_count_until_auto_submit: until_auto_submit,
+            request_count_until_auto_submit: self.desc.capacity.saturating_sub(staged_u16),
             reserved: 0,
         }
     }

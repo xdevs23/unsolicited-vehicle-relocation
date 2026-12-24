@@ -171,7 +171,7 @@ fn cross_submit_status_barrier_waits_for_previously_submitted_read() {
             .return_value,
         HRESULT_S_OK
     );
-    events.submit_and_wait(&module, queue, false);
+    events.submit_and_wait(&module, queue);
     assert_eq!(
         module
             .invoke_com(st_id, status_handle, 3, &[0])
@@ -238,7 +238,7 @@ fn win64_upper_32_bit_garbage_is_masked_and_out_of_range_status_completes() {
             .return_value,
         HRESULT_S_OK
     );
-    events.submit_and_wait(&module, queue, false);
+    events.submit_and_wait(&module, queue);
     assert_eq!(
         module
             .invoke_com(st_id, status_handle, 3, &[GARBAGE_HIGH_32 | 2])
@@ -390,7 +390,6 @@ fn zlib_trailing_bytes_inflight_cancel_queue2_and_unimplemented_slots() {
         desc,
         crate::queue_priority::QueuePriority::Normal,
         crate::queue_request::QueueAbiKind::Pc,
-        false,
     );
     let src = b"CANCEL_ME";
     let mut dst = [0u8; 9];
@@ -403,9 +402,9 @@ fn zlib_trailing_bytes_inflight_cancel_queue2_and_unimplemented_slots() {
         &mut qstate,
         ptr_u64(&raw const req),
         &files,
-        &page_store,
     ));
-    let (jobs, _) = qstate.drain_for_submit(0, None, || 1, &telemetry, &profile_observer);
+    let (jobs, _) =
+        qstate.drain_for_submit(0, None, || 1, &page_store, &telemetry, &profile_observer);
     assert_eq!(jobs.len(), 1);
     assert!(!jobs[0].meta.cancelled.load(Ordering::Acquire));
     let seqs = qstate.cancel_with_tag(0xFFFF_0000, 0xABCD_0000);
@@ -417,15 +416,14 @@ fn zlib_trailing_bytes_inflight_cancel_queue2_and_unimplemented_slots() {
         &mut qstate,
         ptr_u64(&raw const req2),
         &files,
-        &page_store,
     ));
     assert!(crate::queue_request::stage_request(
         &mut qstate,
         ptr_u64(&raw const req2),
         &files,
-        &page_store,
     ));
-    let (jobs2, _) = qstate.drain_for_submit(0, None, || 2, &telemetry, &profile_observer);
+    let (jobs2, _) =
+        qstate.drain_for_submit(0, None, || 2, &page_store, &telemetry, &profile_observer);
     assert_eq!(jobs2.len(), 2);
     assert!(!jobs2[0].meta.cancelled.load(Ordering::Acquire));
     let seqs2 = qstate.cancel_all();

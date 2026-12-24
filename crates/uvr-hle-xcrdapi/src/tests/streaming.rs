@@ -59,7 +59,7 @@ fn submit_and_wait_status(
 ) {
     let q_id = ComInterfaceId::DStorageQueue.as_u32();
     let st_id = ComInterfaceId::DStorageStatusArray.as_u32();
-    events.submit_and_wait(module, queue, false);
+    events.submit_and_wait(module, queue);
     for idx in 0..slots {
         assert_eq!(module.invoke_com(st_id, status, 3, &[idx]).return_value, 1);
     }

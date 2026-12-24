@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_guest_mem::read_aligned;
-use uvr_runtime_core::{DecompressionCodec, PhysicalPageStore};
+use uvr_runtime_core::DecompressionCodec;
 
 use crate::abi::{
     DSTORAGE_COMMAND_TYPE_REQUEST, DSTORAGE_DEST_MEMORY, DSTORAGE_SOURCE_FILE,
@@ -22,8 +22,8 @@ use crate::factory::log_xcrd_error;
 use crate::queue::{
     QueueState, StagedFailure, StagedRequest, read_memory_source, resolve_com_proxy_handle,
 };
-use crate::status::LateSlot;
-use crate::uring_actor::{JobDestination, JobSource};
+use crate::staged_transfer::{StagedDestination, StagedSource};
+use crate::uring_actor::JobSource;
 
 const MAX_LOGGED_REJECTIONS_PER_QUEUE: u32 = 32;
 
@@ -33,12 +33,12 @@ pub enum QueueAbiKind {
     ConsoleX,
 }
 
-struct RejectionLog<'a> {
+pub(crate) struct RejectionLog<'a> {
     logged: &'a mut u32,
 }
 
 impl<'a> RejectionLog<'a> {
-    fn new(logged: &'a mut u32) -> Self {
+    pub(crate) fn new(logged: &'a mut u32) -> Self {
         Self { logged }
     }
 
@@ -48,7 +48,7 @@ impl<'a> RejectionLog<'a> {
             *self.logged += 1;
             if *self.logged == MAX_LOGGED_REJECTIONS_PER_QUEUE {
                 eprintln!(
-                    "uvr-hle-xcrdapi: suppressing further EnqueueRequest rejection logs on this queue"
+                    "uvr-hle-xcrdapi: suppressing further request rejection logs on this queue"
                 );
             }
         }
@@ -58,7 +58,7 @@ impl<'a> RejectionLog<'a> {
         self.record_slot(|| eprintln!("uvr-hle-xcrdapi: {detail}"));
     }
 
-    fn log_xcrd(&mut self, err: &XcrdError) {
+    pub(crate) fn log_xcrd(&mut self, err: &XcrdError) {
         self.record_slot(|| log_xcrd_error(err));
     }
 }
@@ -208,10 +208,10 @@ fn build_pc_staged_request(
     }
     Ok(StagedRequest {
         seq: next_seq,
-        source,
+        source: StagedSource::Ready(source),
         uncompressed_len,
         codec,
-        destination: JobDestination::VirtualAddress(req.dest_buffer),
+        destination: StagedDestination::VirtualAddress(req.dest_buffer),
         cancellation_tag: req.cancellation_tag,
         cancelled: Arc::new(AtomicBool::new(false)),
     })
@@ -221,7 +221,6 @@ fn build_staged_request(
     queue: &mut QueueState,
     req_ptr: u64,
     files: &HashMap<u64, Option<OpenedFile>>,
-    page_store: &LateSlot<dyn PhysicalPageStore>,
 ) -> Result<StagedRequest, u64> {
     let expected_source_type = queue.desc.source_type;
     let next_seq = queue.enqueued_seq.saturating_add(1);
@@ -235,7 +234,6 @@ fn build_staged_request(
             next_seq,
             req_ptr,
             files,
-            page_store,
             &mut log,
         ),
     }
@@ -265,19 +263,13 @@ fn record_staged_failure(queue: &mut QueueState, hr: u64) -> bool {
     queue
         .staged_failures
         .push(StagedFailure { seq, hresult: hr });
-    queue.auto_submit
-        || queue
-            .staged
-            .len()
-            .saturating_add(queue.staged_failures.len())
-            >= usize::from(queue.desc.capacity)
+    queue.staged_request_count() >= usize::from(queue.desc.capacity)
 }
 
 pub fn stage_request(
     queue: &mut QueueState,
     req_ptr: u64,
     files: &HashMap<u64, Option<OpenedFile>>,
-    page_store: &LateSlot<dyn PhysicalPageStore>,
 ) -> bool {
     if queue.closed {
         RejectionLog::new(&mut queue.logged_rejections)
@@ -287,7 +279,7 @@ pub fn stage_request(
             .record_failure(HRESULT_E_INVALIDARG, DSTORAGE_COMMAND_TYPE_REQUEST);
         return false;
     }
-    let staged = match build_staged_request(queue, req_ptr, files, page_store) {
+    let staged = match build_staged_request(queue, req_ptr, files) {
         Ok(req) => req,
         Err(hr) => return record_staged_failure(queue, hr),
     };
@@ -299,10 +291,5 @@ pub fn stage_request(
     }
     queue.enqueued_seq = staged.seq;
     queue.staged.push(staged);
-    queue.auto_submit
-        || queue
-            .staged
-            .len()
-            .saturating_add(queue.staged_failures.len())
-            >= usize::from(queue.desc.capacity)
+    queue.staged_request_count() >= usize::from(queue.desc.capacity)
 }

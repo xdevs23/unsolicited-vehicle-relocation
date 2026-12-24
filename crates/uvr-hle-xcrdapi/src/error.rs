@@ -6,6 +6,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
+use uvr_guest_mem::GuestMemError;
 use uvr_runtime_core::{ApiStatus, DecompressionCodec, RuntimeError};
 
 pub const HRESULT_S_OK: u64 = 0x0000_0000;
@@ -62,6 +63,21 @@ impl fmt::Display for DecompressErrorKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageTableSide {
+    Source,
+    Destination,
+}
+
+impl fmt::Display for PageTableSide {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Source => f.write_str("physical source"),
+            Self::Destination => f.write_str("physical destination"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum XcrdError {
     Io {
@@ -100,6 +116,16 @@ pub enum XcrdError {
         operation: &'static str,
         source: RuntimeError,
     },
+    PageOffsetOutOfRange {
+        side: PageTableSide,
+        first_page_offset: usize,
+    },
+    PageTableRead {
+        side: PageTableSide,
+        pfn_array_ptr: u64,
+        page_count: usize,
+        source: GuestMemError,
+    },
 }
 
 impl XcrdError {
@@ -111,8 +137,16 @@ impl XcrdError {
                 io::ErrorKind::PermissionDenied => HRESULT_ACCESS_DENIED,
                 _ => HRESULT_E_FAIL,
             },
-            Self::InvalidArgument | Self::InvalidPath => HRESULT_E_INVALIDARG,
-            Self::AllocationCapacity { .. } | Self::OutOfMemory => HRESULT_E_OUTOFMEMORY,
+            Self::AllocationCapacity { .. }
+            | Self::OutOfMemory
+            | Self::PageTableRead {
+                source: GuestMemError::AllocationFailed,
+                ..
+            } => HRESULT_E_OUTOFMEMORY,
+            Self::InvalidArgument
+            | Self::InvalidPath
+            | Self::PageOffsetOutOfRange { .. }
+            | Self::PageTableRead { .. } => HRESULT_E_INVALIDARG,
             Self::Cancelled => HRESULT_E_ABORT,
             Self::PhysicalPageIo { source, .. } => match source {
                 RuntimeError::Api {
@@ -142,10 +176,17 @@ impl XcrdError {
     #[must_use]
     pub const fn to_api_status(&self) -> ApiStatus {
         match self {
-            Self::InvalidArgument | Self::InvalidPath | Self::HandleNotFound => {
-                ApiStatus::InvalidArgument
-            }
-            Self::AllocationCapacity { .. } | Self::OutOfMemory => ApiStatus::OutOfMemory,
+            Self::AllocationCapacity { .. }
+            | Self::OutOfMemory
+            | Self::PageTableRead {
+                source: GuestMemError::AllocationFailed,
+                ..
+            } => ApiStatus::OutOfMemory,
+            Self::InvalidArgument
+            | Self::InvalidPath
+            | Self::HandleNotFound
+            | Self::PageOffsetOutOfRange { .. }
+            | Self::PageTableRead { .. } => ApiStatus::InvalidArgument,
             Self::PhysicalPageIo { source, .. } => match source {
                 RuntimeError::Api { status, .. } => *status,
                 RuntimeError::InvalidAddress { .. } | RuntimeError::UnmappedRegion { .. } => {
@@ -211,6 +252,23 @@ impl fmt::Display for XcrdError {
             Self::PhysicalPageIo { operation, source } => {
                 write!(f, "xcrdapi {operation} failed: {source}")
             }
+            Self::PageOffsetOutOfRange {
+                side,
+                first_page_offset,
+            } => {
+                write!(f, "{side} page offset {first_page_offset} is out of range")
+            }
+            Self::PageTableRead {
+                side,
+                pfn_array_ptr,
+                page_count,
+                source,
+            } => {
+                write!(
+                    f,
+                    "{side} page table read failed at 0x{pfn_array_ptr:x} ({page_count} pages): {source}"
+                )
+            }
         }
     }
 }
@@ -224,6 +282,7 @@ impl Error for XcrdError {
             | Self::ZlibDecode { source } => Some(source),
             Self::AllocationCapacity { source } => Some(source),
             Self::PhysicalPageIo { source, .. } => Some(source),
+            Self::PageTableRead { source, .. } => Some(source),
             Self::WorkerExited
             | Self::InvalidArgument
             | Self::InvalidPath
@@ -233,7 +292,8 @@ impl Error for XcrdError {
             | Self::ActorStopped
             | Self::Cancelled
             | Self::HandleNotFound
-            | Self::PhysicalPageStoreUnavailable => None,
+            | Self::PhysicalPageStoreUnavailable
+            | Self::PageOffsetOutOfRange { .. } => None,
         }
     }
 }

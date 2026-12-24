@@ -27,9 +27,9 @@ use super::event_waiter::TestEventRouter;
 use super::factory_x::{create_factory_x2, create_queue_x2, create_status_array_x};
 use super::{TempDir, len_u32, make_proxy, mut_ptr_u64, ptr_u64, utf16_nul};
 
-const PAGE_64K: usize = 65_536;
+pub(super) const PAGE_64K: usize = 65_536;
 
-const fn zero_request_x(options: u64) -> DStorageRequestX {
+pub(super) const fn zero_request_x(options: u64) -> DStorageRequestX {
     DStorageRequestX {
         options,
         destination: 0,
@@ -45,12 +45,12 @@ const fn zero_request_x(options: u64) -> DStorageRequestX {
     }
 }
 
-struct MockPhysicalPageStore {
+pub(super) struct MockPhysicalPageStore {
     pages: ConsistentCell<HashMap<u64, Vec<u8>>>,
 }
 
 impl MockPhysicalPageStore {
-    fn with_pfns(pfns: &[u64]) -> Arc<Self> {
+    pub(super) fn with_pfns(pfns: &[u64]) -> Arc<Self> {
         let mut map = HashMap::new();
         for &pfn in pfns {
             let prev = map.insert(pfn, vec![0u8; PAGE_64K]);
@@ -61,7 +61,7 @@ impl MockPhysicalPageStore {
         })
     }
 
-    fn read_page(&self, pfn: u64) -> Vec<u8> {
+    pub(super) fn read_page(&self, pfn: u64) -> Vec<u8> {
         let snapshot = self.pages.read();
         match snapshot.get(&pfn) {
             Some(bytes) => bytes.clone(),
@@ -219,7 +219,7 @@ fn enqueue_and_wait(
             .return_value,
         HRESULT_S_OK
     );
-    events.submit_and_wait(module, queue_handle, true);
+    events.submit_and_wait(module, queue_handle);
     assert_eq!(
         module
             .invoke_com(s_iface, status_handle, 3, &[slot])
@@ -284,7 +284,7 @@ fn console_x_rejects_unsupported_bcpack_mode_on_enqueue() {
     module.release_com(fac_x_id, factory);
 }
 
-fn zlib_compress(data: &[u8]) -> Vec<u8> {
+pub(super) fn zlib_compress(data: &[u8]) -> Vec<u8> {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
     if let Err(err) = encoder.write_all(data) {
         panic!("zlib write failed: {err}");
@@ -295,7 +295,7 @@ fn zlib_compress(data: &[u8]) -> Vec<u8> {
     }
 }
 
-fn assert_physical_pages_match(
+pub(super) fn assert_physical_pages_match(
     store: &MockPhysicalPageStore,
     pfns: &[u64],
     offset: usize,
