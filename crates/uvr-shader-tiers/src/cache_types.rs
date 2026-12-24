@@ -147,6 +147,7 @@ bitflags! {
         const RESOURCE_HEAP_STRIDE_TABLE = 1 << 4;
         const RESOURCE_HEAP_SAMPLED_IMAGES = 1 << 5;
         const RESOURCE_HEAP_STORAGE_IMAGES = 1 << 6;
+        const HEAP_GUEST_ADDRESS = 1 << 7;
     }
 }
 

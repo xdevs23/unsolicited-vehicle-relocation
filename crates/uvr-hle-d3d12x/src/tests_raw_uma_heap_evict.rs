@@ -57,7 +57,7 @@ impl SubmittingPool {
                 assert!(self.pool.try_insert_with_kind(span, false));
             }
         }
-        let evicted = self.pool.evict_lru_bound_only(cap, |_| true);
+        let evicted = self.pool.evict_lru_bound_only(cap, |_| false);
         self.evicted.extend(evicted);
     }
 
@@ -325,4 +325,45 @@ fn unmapping_removes_only_spans_without_a_mapped_page_whoever_references_them() 
     let first_page = PageMappingEvent::Unmapped(BIG_VA, BIG_VA + BUFFER_SYNC_PAGE_SIZE);
     assert_eq!(pool.note_remapped(&[first_page]), [buffer(10)]);
     assert_eq!((pool.bound_only_bytes(), pool.resident_bytes()), (0, 0));
+}
+
+#[test]
+fn pinned_gpu_written_span_does_not_evict_recent_unpinned_spans_within_cap() {
+    let cap = BoundSpanCap::KeepRecentFrames {
+        soft_cap_bytes: 200 * BUFFER_SYNC_PAGE_SIZE,
+        vram_share_bytes: 200 * BUFFER_SYNC_PAGE_SIZE,
+    };
+    let mut pool = RawUmaHeapBufferPool::default();
+    let pinned = buffer(1);
+    assert!(pool.try_insert_with_kind(
+        RawUmaHeapSpan {
+            base_va: BIG_VA,
+            byte_size: 256 * BUFFER_SYNC_PAGE_SIZE,
+            buffer: pinned,
+        },
+        false,
+    ));
+    let mut recent = Vec::new();
+    for idx in 0..8u64 {
+        let bh = buffer(10 + idx);
+        assert!(pool.try_insert_with_kind(
+            RawUmaHeapSpan {
+                base_va: SLICES_VA + idx * 32 * BUFFER_SYNC_PAGE_SIZE,
+                byte_size: 16 * BUFFER_SYNC_PAGE_SIZE,
+                buffer: bh,
+            },
+            false,
+        ));
+        recent.push(bh);
+    }
+    pool.advance_submit_gen();
+    let evicted = pool.evict_lru_bound_only(cap, |b| b == pinned);
+    assert_eq!(evicted, []);
+    for (idx, _) in recent.iter().enumerate() {
+        let va = SLICES_VA + u64::try_from(idx).unwrap_or(0) * 32 * BUFFER_SYNC_PAGE_SIZE;
+        assert!(
+            pool.resolve(va, 16 * BUFFER_SYNC_PAGE_SIZE).is_some(),
+            "recent unpinned span {idx} must not be evicted by pinned span pressure"
+        );
+    }
 }

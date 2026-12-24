@@ -67,6 +67,21 @@ fn scan_element_lookup(
     Ok(())
 }
 
+fn scan_guest_address_lookup(
+    ctx: &ScanCtx<'_>,
+    usage: &mut ModuleUsage,
+    buffer: ResourceRef,
+) -> Result<(), ShaderError> {
+    usage.uses_global_memory = true;
+    usage.feature_needs |=
+        LoweringFeatureFlags::BUFFER_DEVICE_ADDRESS | LoweringFeatureFlags::INT64;
+    match buffer {
+        ResourceRef::Binding(_) => usage.buffer_stride_table = BufferStrideUsage::Used,
+        ResourceRef::Heap { index, .. } => require_int32_heap_index(ctx, index)?,
+    }
+    Ok(())
+}
+
 pub(crate) fn scan_buffer_op(
     ctx: &ScanCtx<'_>,
     usage: &mut ModuleUsage,
@@ -83,6 +98,7 @@ pub(crate) fn scan_buffer_op(
             }
         }
         IrOp::BufferStride { buffer, .. } => scan_element_lookup(ctx, usage, buffer)?,
+        IrOp::BufferGuestAddress { buffer } => scan_guest_address_lookup(ctx, usage, buffer)?,
         IrOp::BufferFormatLoad { buffer, access, .. } => {
             scan_buffer_access(ctx, usage, buffer, BufferAccessMode::ReadOnly)?;
             scan_element_lookup(ctx, usage, buffer)?;

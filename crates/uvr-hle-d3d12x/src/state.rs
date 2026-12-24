@@ -20,9 +20,7 @@ use uvr_guest_mem::GuestBuffer;
 
 use self::image_tracking::device_luid_for;
 pub(crate) use self::image_tracking::{DeviceImageTracking, StencilAliasTracker, StencilAliasUndo};
-use crate::abi::{
-    D3D12CommandQueueDesc, D3D12HeapDesc, D3D12HeapProperties, D3D12Luid, D3D12ResourceDesc,
-};
+use crate::abi::{D3D12CommandQueueDesc, D3D12HeapProperties, D3D12Luid, D3D12ResourceDesc};
 use crate::buffer_dirty_track::UmaDirtyTracker;
 use crate::buffer_stride_table::BufferStrideTableState;
 use crate::depth_color_alias::DepthColorAliasTracker;
@@ -43,10 +41,10 @@ pub use crate::resource_table_scan::{TableScanLimit, resource_table_scan_limit, 
 pub(crate) use crate::state_aux::UmaStagingSlotState;
 pub use crate::state_aux::{
     BlobState, BufferSyncState, CommandSignatureState, DeferredFenceSignal, DescriptorHeapState,
-    DeserializerState, FenceState, IndirectActionKind, IndirectArgumentDesc,
-    IndirectDiagnosticState, PendingFenceSignal, PipelineState, QueryHeapState,
-    ResourceBackingFlags, RootSignatureState, UmaStagingSlot, VersionedDeserializerState,
-    alloc_guest_arena,
+    DeserializerState, FenceState, HeapGuestAddressCache, HeapState, IndirectActionKind,
+    IndirectArgumentDesc, IndirectDiagnosticState, PendingFenceSignal, PipelineState,
+    QueryHeapState, ResourceBackingFlags, RootSignatureState, UmaStagingSlot,
+    VersionedDeserializerState, alloc_guest_arena,
 };
 pub use crate::state_inner::D3D12XInner;
 pub use crate::state_ops::{
@@ -111,6 +109,7 @@ pub struct DeviceState {
     pub pipeline_uses_resource_heap_storage_images: HashMap<PipelineHandle, bool>,
     pub resource_heap_variants: HashMap<ContentDigest, Vec<DrawVariantKey>>,
     pub pipeline_uses_global_va_table: HashMap<PipelineHandle, bool>,
+    pub pipeline_uses_heap_guest_address: HashMap<PipelineHandle, bool>,
     pub pipeline_uses_buffer_stride_table: HashMap<PipelineHandle, bool>,
     pub pipeline_workgroup_sizes: HashMap<PipelineHandle, [u32; 3]>,
     pub pipeline_writes_depth: HashMap<PipelineHandle, bool>,
@@ -127,6 +126,7 @@ pub struct DeviceState {
     pub(crate) raw_uma_heap_buffers: RawUmaHeapBufferPool,
     pub(crate) global_va_table: GlobalVaTableState,
     pub global_va_write_epoch: u64,
+    pub gpu_write_seq: u64,
     pub(crate) buffer_stride_table: BufferStrideTableState,
     pub buffer_refcounts: HashMap<BufferHandle, usize>,
     pub buffer_sync: HashMap<BufferHandle, BufferSyncState>,
@@ -188,6 +188,7 @@ impl DeviceState {
             pipeline_uses_resource_heap_storage_images: HashMap::new(),
             resource_heap_variants: HashMap::new(),
             pipeline_uses_global_va_table: HashMap::new(),
+            pipeline_uses_heap_guest_address: HashMap::new(),
             pipeline_uses_buffer_stride_table: HashMap::new(),
             pipeline_workgroup_sizes: HashMap::new(),
             pipeline_writes_depth: HashMap::new(),
@@ -204,6 +205,7 @@ impl DeviceState {
             raw_uma_heap_buffers: RawUmaHeapBufferPool::default(),
             global_va_table: GlobalVaTableState::default(),
             global_va_write_epoch: 0,
+            gpu_write_seq: 0,
             buffer_stride_table: BufferStrideTableState::default(),
             buffer_refcounts: HashMap::new(),
             buffer_sync: HashMap::new(),
@@ -286,13 +288,6 @@ impl Drop for DeviceState {
             eprintln!("uvr-hle-d3d12x: failed persisting pipeline cache on device drop: {err}");
         }
     }
-}
-
-pub struct HeapState {
-    pub meta: ObjectMeta,
-    pub device_handle: u64,
-    pub desc: D3D12HeapDesc,
-    pub base_va: u64,
 }
 
 pub struct ResourceState {

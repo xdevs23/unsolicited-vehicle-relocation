@@ -432,6 +432,10 @@ impl PipelineResolver for Tier1PipelineResolver {
         self.has_layout_flag(handle, PipelineLayoutFlags::GLOBAL_VA_TABLE)
     }
 
+    fn pipeline_uses_heap_guest_address(&self, handle: PipelineHandle) -> bool {
+        self.has_layout_flag(handle, PipelineLayoutFlags::HEAP_GUEST_ADDRESS)
+    }
+
     fn pipeline_uses_buffer_stride_table(&self, handle: PipelineHandle) -> bool {
         self.has_layout_flag(handle, PipelineLayoutFlags::BUFFER_STRIDE_TABLE)
     }

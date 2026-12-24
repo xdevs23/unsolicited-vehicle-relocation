@@ -376,6 +376,10 @@ pub trait PipelineResolver: Send + Sync {
 
     fn pipeline_uses_global_va_table(&self, handle: PipelineHandle) -> bool;
 
+    fn pipeline_uses_heap_guest_address(&self, _handle: PipelineHandle) -> bool {
+        false
+    }
+
     fn pipeline_uses_buffer_stride_table(&self, _handle: PipelineHandle) -> bool {
         false
     }

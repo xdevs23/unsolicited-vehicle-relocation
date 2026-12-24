@@ -20,10 +20,10 @@ use self::fixture::{
     execute_dispatch, find_set5_binding, register_uma_buffer, setup_dispatch_fixture,
     split_u64_dwords,
 };
-use crate::error::HRESULT_S_OK;
-use crate::global_va_table::{
+use super::spans::{
     GlobalVaSpan, GlobalVaSpanPriority, normalize_global_va_spans, pack_global_va_table,
 };
+use crate::error::HRESULT_S_OK;
 use crate::tests::mock_gfx::MockGpuState;
 use crate::va_map::{GpuVaEntry, GpuVaMap};
 

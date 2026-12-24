@@ -233,7 +233,7 @@ fn a_span_enclosed_by_a_larger_one_is_evicted_unless_only_the_gpu_holds_its_cont
         spans.point_slot_at(3, 1, 12);
         if has_gpu_writes {
             let sync = spans.device().buffer_sync.entry(buffer(1)).or_default();
-            sync.gpu_diverged_pages.push((0, 1));
+            sync.mark_diverged(&[(0, 1)]);
             assert_eq!(spans.make_room(0, 1), [buffer(2)]);
             assert_eq!(spans.resolved(12), Some(buffer(1)));
         } else {
@@ -334,7 +334,15 @@ fn gpu_written_heap_span_is_not_capacity_evicted_after_leaving_frame_window() {
             .buffer_sync
             .get(&buffer(1))
             .map(|sync| sync.gpu_diverged_pages.as_slice()),
-        Some([(0, 2)].as_slice())
+        Some(
+            [crate::buffer_sync_state::DivergedPageRange {
+                start_page: 0,
+                end_page: 2,
+                write_seq: 1,
+                definite: true,
+            }]
+            .as_slice()
+        )
     );
 }
 

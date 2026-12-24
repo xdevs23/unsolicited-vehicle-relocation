@@ -321,6 +321,7 @@ fn stub_stage_entry(stage: ShaderStage, kind: ResourceKind) -> CompiledStageEntr
         vs_outputs: Vec::new(),
         ps_flat_inputs: Vec::new(),
         workgroup_size: [0, 0, 0],
+        uses_heap_guest_address: false,
     }
 }
 

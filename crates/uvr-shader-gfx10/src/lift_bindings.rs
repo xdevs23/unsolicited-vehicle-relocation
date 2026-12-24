@@ -120,6 +120,14 @@ impl UsedBindings {
         }
     }
 
+    fn record_guest_address_lookup(&mut self, buffer: ResourceRef) {
+        self.special.insert(SpecialBindingFlags::GLOBAL_VA_TABLE);
+        if let ResourceRef::Binding(_) = buffer {
+            self.special
+                .insert(SpecialBindingFlags::BUFFER_STRIDE_TABLE);
+        }
+    }
+
     fn record_element_lookup(&mut self, buffer: ResourceRef) {
         self.special.insert(match buffer {
             ResourceRef::Binding(_) => SpecialBindingFlags::BUFFER_STRIDE_TABLE,
@@ -143,6 +151,7 @@ fn record_used_op(
             }
         }
         IrOp::BufferStride { buffer, .. } => usage.record_element_lookup(buffer),
+        IrOp::BufferGuestAddress { buffer } => usage.record_guest_address_lookup(buffer),
         IrOp::BufferFormatLoad { buffer, .. } => {
             usage.record_buffer_read(buffer);
             usage.record_element_lookup(buffer);

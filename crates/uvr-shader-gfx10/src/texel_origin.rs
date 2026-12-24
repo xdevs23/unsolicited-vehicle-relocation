@@ -214,6 +214,7 @@ pub(crate) fn classify_origin(
         IrOp::ImageQuerySize { .. }
         | IrOp::BufferStride { .. }
         | IrOp::BufferByteLength { .. }
+        | IrOp::BufferGuestAddress { .. }
         | IrOp::LoadBuiltIn(_)
         | IrOp::Subgroup {
             op: SubgroupOp::Ballot | SubgroupOp::LaneId,

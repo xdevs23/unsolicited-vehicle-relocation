@@ -36,6 +36,7 @@ mod depth_color_alias;
 mod descriptor_mem;
 #[forbid(unsafe_code)]
 mod descriptor_table_cache;
+mod descriptor_write_collector;
 mod device_com;
 mod device_descriptors;
 mod device_descriptors_copy;
@@ -67,6 +68,7 @@ mod fence_com;
 mod fence_worker;
 #[forbid(unsafe_code)]
 mod global_va_table;
+mod guest_address;
 #[forbid(unsafe_code)]
 mod guids;
 mod heap_com;

@@ -199,6 +199,7 @@ fn sample_stage_artifact(
         vs_outputs: Vec::new(),
         ps_flat_inputs: Vec::new(),
         workgroup_size: [64, 1, 1],
+        uses_heap_guest_address: false,
     };
     let pre_bindings = entry.bindings.clone();
     StageArtifact {

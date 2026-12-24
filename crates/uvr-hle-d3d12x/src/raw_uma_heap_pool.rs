@@ -48,6 +48,7 @@ enum SpanLocator {
 pub(crate) struct RawUmaHeapBufferPool {
     spans: BTreeMap<u64, PooledSpan>,
     extra_spans: BTreeMap<(u64, u64), PooledSpan>,
+    by_buffer: HashMap<BufferHandle, RawUmaHeapSpan>,
     max_extra_span_bytes: u64,
     next_insert_order: u64,
     submit_gen: u64,
@@ -195,6 +196,11 @@ impl RawUmaHeapBufferPool {
     }
 
     #[must_use]
+    pub(crate) fn span_by_buffer(&self, buffer: BufferHandle) -> Option<RawUmaHeapSpan> {
+        self.by_buffer.get(&buffer).copied()
+    }
+
+    #[must_use]
     pub(crate) fn resolve(&self, gpu_va: u64, size: u64) -> Option<(BufferHandle, u64)> {
         self.resolve_span(gpu_va, size)
             .map(|span| (span.buffer, gpu_va - span.base_va))
@@ -252,6 +258,7 @@ impl RawUmaHeapBufferPool {
         } else {
             self.spans.extend([(span.base_va, pooled)]);
         }
+        self.by_buffer.extend([(span.buffer, span)]);
         true
     }
 
@@ -293,6 +300,13 @@ impl RawUmaHeapBufferPool {
             .map(|pooled| &pooled.span)
     }
 
+    pub(crate) fn spans_with_order(&self) -> impl Iterator<Item = (&RawUmaHeapSpan, u64)> {
+        self.spans
+            .values()
+            .chain(self.extra_spans.values())
+            .map(|pooled| (&pooled.span, pooled.insert_order))
+    }
+
     pub(crate) fn resource_heap_spans(&self) -> impl Iterator<Item = &RawUmaHeapSpan> {
         self.spans
             .values()
@@ -317,6 +331,7 @@ impl RawUmaHeapBufferPool {
         self.max_extra_span_bytes = 0;
         self.span_epoch = self.span_epoch.wrapping_add(1);
         self.fruitless_eviction = None;
+        self.by_buffer.clear();
         std::mem::take(&mut self.spans)
             .into_values()
             .chain(std::mem::take(&mut self.extra_spans).into_values())

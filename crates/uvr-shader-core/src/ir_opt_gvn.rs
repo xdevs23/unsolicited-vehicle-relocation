@@ -91,6 +91,10 @@ enum GvnExpr {
         ty: IrType,
         buffer: ResourceRef,
     },
+    BufferGuestAddress {
+        ty: IrType,
+        buffer: ResourceRef,
+    },
     LoadRootConstant {
         ty: IrType,
         parameter: u32,
@@ -173,6 +177,10 @@ fn expr_for_pure_resource(ty: IrType, op: &IrOp) -> Option<GvnExpr> {
             fallback_stride: *fallback_stride,
         }),
         IrOp::BufferByteLength { buffer } => Some(GvnExpr::BufferByteLength {
+            ty,
+            buffer: *buffer,
+        }),
+        IrOp::BufferGuestAddress { buffer } => Some(GvnExpr::BufferGuestAddress {
             ty,
             buffer: *buffer,
         }),

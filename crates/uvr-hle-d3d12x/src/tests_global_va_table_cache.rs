@@ -7,6 +7,9 @@ use uvr_gfx_core::{BufferHandle, DeviceOpenRequest, GlobalVaTableEntry, Graphics
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::ComDispatcher;
 
+use super::super::spans::{
+    GlobalVaSpan, GlobalVaSpanPriority, normalize_global_va_spans, overlay_staging_spans_onto_base,
+};
 use super::decode_packed_table;
 use super::fixture::{
     execute_dispatch, find_set5_binding, register_uma_buffer, setup_dispatch_fixture,
@@ -14,9 +17,6 @@ use super::fixture::{
 };
 use crate::error::HRESULT_S_OK;
 use crate::fast_views::FastTableViews;
-use crate::global_va_table::{
-    GlobalVaSpan, GlobalVaSpanPriority, normalize_global_va_spans, overlay_staging_spans_onto_base,
-};
 use crate::resource_image::release_buffer_ref;
 use crate::state::{DeviceState, ObjectTables, UmaStagingSlot, UmaStagingSlotState};
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};

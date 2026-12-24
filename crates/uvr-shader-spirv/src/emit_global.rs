@@ -102,7 +102,7 @@ impl Emitter<'_> {
                 .map_err(|_| self.err(EmissionErrorKind::BuilderFailed));
         }
 
-        let Some(resolve_fn) = self.resolve_global_va_fn.as_ref() else {
+        let Some(resolve_fn) = self.guest_addresses.guest_spans.as_ref() else {
             return Err(self.err(EmissionErrorKind::UnsupportedGlobalMemory));
         };
         let fn_id = resolve_fn.fn_id;

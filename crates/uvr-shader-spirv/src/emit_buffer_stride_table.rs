@@ -2,22 +2,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rspirv::dr::Builder;
 use spirv::{StorageClass, Word};
 use uvr_shader_core::{
     BUFFER_STRIDE_TABLE_HEADER_DWORDS, BUFFER_STRIDE_TABLE_LANE_BASE_DWORD,
     BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD, BUFFER_STRIDE_TABLE_LANE_DWORDS,
     BUFFER_STRIDE_TABLE_LANE_GROUP_LEN_DWORD, BUFFER_STRIDE_TABLE_LANE_MIN_GROUP_DWORD,
     BUFFER_STRIDE_TABLE_ZERO_DWORD, DESCRIPTOR_BINDING_PARAM_STRIDE, EmissionErrorKind,
-    IrErrorKind, IrModule, IrOp, IrType, ResourceRef, ScalarType, ShaderError, ShaderStage,
+    IrErrorKind, IrModule, IrOp, IrType, ResourceRef, ScalarType, ShaderError,
 };
 
 use crate::buffer_dword_offsets::TableStrideKey;
 use crate::emit_buffer_load::StrideDwordScale;
-use crate::emit_global_va_table::{ResolveGlobalVaFn, maybe_emit_resolve_global_va_fn};
 use crate::emit_ops::Emitter;
-use crate::resources::Resources;
-use crate::types::{EmittedValue, TypeCache};
+use crate::types::EmittedValue;
 
 #[derive(Debug, Clone, Copy)]
 pub struct HoistedBufferStride {
@@ -25,19 +22,18 @@ pub struct HoistedBufferStride {
     pub(crate) dword_scale: Option<StrideDwordScale>,
 }
 
-pub fn emit_table_lookup_helpers(
-    builder: &mut Builder,
-    types: &mut TypeCache,
-    stage: ShaderStage,
-    resources: &Resources,
-) -> Result<Option<ResolveGlobalVaFn>, ShaderError> {
-    maybe_emit_resolve_global_va_fn(builder, types, stage, resources.global_va_table_var)
-}
-
 #[derive(Default)]
 struct TableElementUses {
     fallback_strides: BTreeSet<u32>,
     has_typed_access: bool,
+    reads_guest_address: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TablePayloadWord {
+    pub(crate) index: Word,
+    pub(crate) in_range: Word,
+    pub(crate) lane_count: Word,
 }
 
 fn collect_table_element_uses(module: &IrModule) -> BTreeMap<u32, TableElementUses> {
@@ -66,6 +62,14 @@ fn collect_table_element_uses(module: &IrModule) -> BTreeMap<u32, TableElementUs
                     .entry(binding_index)
                     .or_default()
                     .has_typed_access = true;
+            }
+            IrOp::BufferGuestAddress {
+                buffer: ResourceRef::Binding(binding_index),
+            } => {
+                uses_by_binding
+                    .entry(binding_index)
+                    .or_default()
+                    .reads_guest_address = true;
             }
             _ => {}
         }
@@ -163,9 +167,22 @@ impl Emitter<'_> {
                 .builder
                 .select(u32_ty, None, in_range, payload_idx, c_zero_idx)
                 .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
-            let element =
-                self.load_u32_element(StorageClass::StorageBuffer, table_var, &[safe_idx])?;
-            self.hoist_element_uses(binding_index, uses, element)?;
+            if uses.reads_guest_address {
+                self.hoist_buffer_guest_address(
+                    table_var,
+                    binding_index,
+                    TablePayloadWord {
+                        index: payload_idx,
+                        in_range,
+                        lane_count,
+                    },
+                )?;
+            }
+            if uses.has_typed_access || !uses.fallback_strides.is_empty() {
+                let element =
+                    self.load_u32_element(StorageClass::StorageBuffer, table_var, &[safe_idx])?;
+                self.hoist_element_uses(binding_index, uses, element)?;
+            }
         }
         Ok(())
     }

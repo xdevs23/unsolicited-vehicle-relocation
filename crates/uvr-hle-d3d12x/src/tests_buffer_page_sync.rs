@@ -138,6 +138,7 @@ fn make_live_snapshot(
             global_va_write_epoch: 0,
             prev_digests,
             armed_runs: None,
+            diverged_pages: Vec::new(),
             runs: vec![BufferPageRun {
                 start_page: 0,
                 end_page,
@@ -323,6 +324,7 @@ fn pre_read_run_with_nonzero_start_page_split_across_chunks_preserves_offsets_an
             global_va_write_epoch: 0,
             prev_digests,
             armed_runs: None,
+            diverged_pages: Vec::new(),
             runs: vec![BufferPageRun {
                 start_page,
                 end_page,

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use rustc_hash::FxHashMap;
-use uvr_shader_core::{BinaryOp, ComparePredicate, IrInst, IrOp, ScalarType, SubgroupOp, ValueId};
+use rustc_hash::{FxHashMap, FxHashSet};
+use uvr_shader_core::{
+    BinaryOp, ComparePredicate, IrInst, IrModule, IrOp, ScalarType, SubgroupOp, ValueId,
+};
 
 use crate::image_descriptor_fields::DescriptorWord;
 use crate::texel_reads::ValueUsers;
@@ -44,15 +46,110 @@ const fn low_mask(count: u32) -> u64 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForeignMerges {
+    Counted,
+    Ignored,
+}
+
+fn word_bits(demanded: &FxHashMap<ValueId, u64>, read: ValueId) -> u32 {
+    let bits = demanded.get(&read).copied().unwrap_or(0) & u64::from(u32::MAX);
+    u32::try_from(bits).unwrap_or(u32::MAX)
+}
+
+fn collect_global_addr_feeders(module: &IrModule, defs: &ValueDefs<'_>) -> FxHashSet<ValueId> {
+    let mut feeders = FxHashSet::default();
+    let mut worklist = Vec::new();
+    for inst in module.blocks.iter().flat_map(|block| &block.instructions) {
+        let (IrOp::GlobalLoad { addr }
+        | IrOp::GlobalStore { addr, .. }
+        | IrOp::GlobalAtomic { addr, .. }
+        | IrOp::GlobalAtomicCompareExchange { addr, .. }) = inst.op
+        else {
+            continue;
+        };
+        if feeders.insert(addr) {
+            worklist.push(addr);
+        }
+    }
+    while let Some(value) = worklist.pop() {
+        let Some(inst) = defs.inst(value) else {
+            continue;
+        };
+        let mut push = |operand: ValueId| {
+            if feeders.insert(operand) {
+                worklist.push(operand);
+            }
+        };
+        match &inst.op {
+            IrOp::Phi { incoming } => {
+                for &(_, src) in incoming {
+                    push(src);
+                }
+            }
+            IrOp::Select {
+                if_true, if_false, ..
+            } => {
+                push(*if_true);
+                push(*if_false);
+            }
+            IrOp::Bitcast { value }
+            | IrOp::Convert { value }
+            | IrOp::Unary { value, .. }
+            | IrOp::BitFieldExtract { value, .. } => push(*value),
+            IrOp::Binary { op, lhs, rhs } => {
+                push(*lhs);
+                if !matches!(
+                    op,
+                    BinaryOp::Shl | BinaryOp::ShrLogical | BinaryOp::ShrArith
+                ) {
+                    push(*rhs);
+                }
+            }
+            IrOp::BitFieldInsert { base, insert, .. } => {
+                push(*base);
+                push(*insert);
+            }
+            IrOp::Subgroup { args, .. } => {
+                for &arg in args {
+                    push(arg);
+                }
+            }
+            IrOp::Extract { vector, .. } => push(*vector),
+            IrOp::Construct { elements } => {
+                for &elem in elements {
+                    push(elem);
+                }
+            }
+            IrOp::Insert {
+                vector, element, ..
+            } => {
+                push(*vector);
+                push(*element);
+            }
+            IrOp::Fma { a, b, c } => {
+                push(*a);
+                push(*b);
+                push(*c);
+            }
+            _ => {}
+        }
+    }
+    feeders
+}
+
 pub(crate) struct DescriptorWordDemand<'d, 'm> {
     defs: &'d ValueDefs<'m>,
     users: &'d ValueUsers<'m>,
+    feeds_global_addr: FxHashSet<ValueId>,
     content: FxHashMap<ValueId, Content>,
     demanded: FxHashMap<ValueId, u64>,
+    demanded_as_address: FxHashMap<ValueId, u64>,
 }
 
 impl<'d, 'm> DescriptorWordDemand<'d, 'm> {
     pub(crate) fn of_reads(
+        module: &IrModule,
         defs: &'d ValueDefs<'m>,
         users: &'d ValueUsers<'m>,
         reads: impl IntoIterator<Item = (ValueId, DescriptorWord)>,
@@ -60,21 +157,27 @@ impl<'d, 'm> DescriptorWordDemand<'d, 'm> {
         let mut demand = Self {
             defs,
             users,
+            feeds_global_addr: collect_global_addr_feeders(module, defs),
             content: reads
                 .into_iter()
                 .map(|(read, word)| (read, Content::Word(word)))
                 .collect(),
             demanded: FxHashMap::default(),
+            demanded_as_address: FxHashMap::default(),
         };
         let carriers = demand.collect_carriers();
         demand.settle_content(&carriers);
-        demand.settle_demand(&carriers);
+        demand.demanded = demand.settle_demand(&carriers, ForeignMerges::Counted);
+        demand.demanded_as_address = demand.settle_demand(&carriers, ForeignMerges::Ignored);
         demand
     }
 
     pub(crate) fn bits_of(&self, read: ValueId) -> u32 {
-        let bits = self.demanded.get(&read).copied().unwrap_or(0) & u64::from(u32::MAX);
-        u32::try_from(bits).unwrap_or(u32::MAX)
+        word_bits(&self.demanded, read)
+    }
+
+    pub(crate) fn address_bits_of(&self, read: ValueId) -> u32 {
+        word_bits(&self.demanded_as_address, read)
     }
 
     fn collect_carriers(&mut self) -> Vec<ValueId> {
@@ -207,22 +310,43 @@ impl<'d, 'm> DescriptorWordDemand<'d, 'm> {
         }
     }
 
-    fn settle_demand(&mut self, carriers: &[ValueId]) {
+    fn settle_demand(
+        &self,
+        carriers: &[ValueId],
+        foreign_merges: ForeignMerges,
+    ) -> FxHashMap<ValueId, u64> {
+        let mut demanded: FxHashMap<ValueId, u64> = FxHashMap::default();
         let mut changed = true;
         while changed {
             changed = false;
             for &carrier in carriers.iter().rev() {
-                let demanded = self
+                let bits = self
                     .users
                     .of_value(carrier)
                     .iter()
-                    .fold(0, |bits, user| bits | self.demanded_by(user, carrier));
-                if self.demanded.get(&carrier) != Some(&demanded) {
-                    self.demanded.extend([(carrier, demanded)]);
+                    .filter(|user| {
+                        foreign_merges == ForeignMerges::Counted
+                            || !self.merges_whole_word_with_foreign_value(user, carrier)
+                    })
+                    .fold(0, |bits, user| {
+                        bits | self.demanded_by(&demanded, user, carrier)
+                    });
+                if demanded.get(&carrier) != Some(&bits) {
+                    demanded.extend([(carrier, bits)]);
                     changed = true;
                 }
             }
         }
+        demanded
+    }
+
+    fn merges_whole_word_with_foreign_value(&self, user: &IrInst, carrier: ValueId) -> bool {
+        matches!(user.op, IrOp::Phi { .. } | IrOp::Select { .. })
+            && self.content_of(carrier).is_lossless()
+            && user.result.is_some_and(|result| {
+                self.content_of(result) == Content::Unrelated
+                    && !self.feeds_global_addr.contains(&result)
+            })
     }
 
     fn compared_whole_descriptor_peer(&self, user: &IrInst, carrier: ValueId) -> Option<ValueId> {
@@ -241,14 +365,19 @@ impl<'d, 'm> DescriptorWordDemand<'d, 'm> {
         }
     }
 
-    fn demanded_by(&self, user: &IrInst, carrier: ValueId) -> u64 {
+    fn demanded_by(
+        &self,
+        demanded: &FxHashMap<ValueId, u64>,
+        user: &IrInst,
+        carrier: ValueId,
+    ) -> u64 {
         if let Some(peer) = self.compared_whole_descriptor_peer(user, carrier) {
-            return self.demanded.get(&peer).copied().unwrap_or(0);
+            return demanded.get(&peer).copied().unwrap_or(0);
         }
         let Some(result) = user.result.filter(|_| self.forwards_bits(user, carrier)) else {
             return u64::MAX;
         };
-        let of_result = self.demanded.get(&result).copied().unwrap_or(0);
+        let of_result = demanded.get(&result).copied().unwrap_or(0);
         match user.op {
             IrOp::Convert { .. } => of_result & low_mask(u32::BITS),
             IrOp::Binary {

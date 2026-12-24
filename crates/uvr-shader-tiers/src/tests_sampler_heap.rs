@@ -95,6 +95,7 @@ fn sampler_heap_excluded_from_sampler_slot_count_and_root_push_constants_propaga
         vs_outputs: Vec::new(),
         ps_flat_inputs: Vec::new(),
         workgroup_size: [1, 1, 1],
+        uses_heap_guest_address: false,
     };
     let Ok(layout_desc) = build_pipeline_layout_desc(
         &[&stage],
@@ -193,6 +194,7 @@ fn sampler_heap_layout_desc_adds_task_and_mesh_stages_when_enabled() {
         vs_outputs: Vec::new(),
         ps_flat_inputs: Vec::new(),
         workgroup_size: [1, 1, 1],
+        uses_heap_guest_address: false,
     };
     let Ok(mesh_layout_desc) = build_pipeline_layout_desc(
         &[&stage],

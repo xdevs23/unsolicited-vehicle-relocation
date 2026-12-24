@@ -374,6 +374,7 @@ fn parallel_probing_across_many_mixed_candidates_matches_single_worker() {
         global_va_write_epoch: 0,
         prev_digests: None,
         armed_runs: None,
+        diverged_pages: Vec::new(),
         runs: vec![BufferPageRun {
             start_page: 0,
             end_page: pages,

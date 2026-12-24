@@ -9,12 +9,14 @@ use crate::tests::decode_spirv_module;
 use crate::tests_spirv_interp_float::{
     float_to_i32, float_to_u32, i32_to_float, pack_half, u32_to_float, unpack_half,
 };
+use crate::tests_spirv_interp_wide::eval_wide;
 
 pub(crate) type BufferMemory = BTreeMap<(u32, u32), Vec<u32>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Value {
+pub(crate) enum Value {
     Bits(Vec<u32>),
+    Wide(Vec<u64>),
     Buffer((u32, u32)),
     Element((u32, u32), u32),
 }
@@ -48,7 +50,7 @@ fn id_operand(inst: &Instruction, index: usize) -> Word {
     }
 }
 
-fn literal_operand(inst: &Instruction, index: usize) -> u32 {
+pub(crate) fn literal_operand(inst: &Instruction, index: usize) -> u32 {
     match inst.operands.get(index) {
         Some(Operand::LiteralBit32(value) | Operand::LiteralExtInstInteger(value)) => *value,
         other => panic!(
@@ -65,7 +67,7 @@ fn result_id(inst: &Instruction) -> Word {
     id
 }
 
-fn index(value: u32) -> usize {
+pub(crate) fn index(value: u32) -> usize {
     let Ok(index) = usize::try_from(value) else {
         panic!("index {value} overflows");
     };
@@ -105,6 +107,7 @@ fn eval_binary(op: Op, a: u32, b: u32) -> Option<u32> {
         Op::IAdd => a.wrapping_add(b),
         Op::ISub => a.wrapping_sub(b),
         Op::IMul => a.wrapping_mul(b),
+        Op::UDiv => a / b,
         Op::BitwiseAnd | Op::LogicalAnd => a & b,
         Op::BitwiseOr | Op::LogicalOr => a | b,
         Op::ShiftLeftLogical => a << b,
@@ -174,7 +177,10 @@ impl<'m> Machine<'m> {
         let mut globals = HashMap::new();
         for inst in &module.types_global_values {
             let value = match inst.class.opcode {
-                Op::Constant => Value::scalar(literal_operand(inst, 0)),
+                Op::Constant => match inst.operands[0] {
+                    Operand::LiteralBit64(value) => Value::Wide(vec![value]),
+                    _ => Value::scalar(literal_operand(inst, 0)),
+                },
                 Op::ConstantTrue => Value::scalar(1),
                 Op::ConstantFalse => Value::scalar(0),
                 Op::ConstantComposite => Value::Bits(
@@ -368,7 +374,7 @@ impl<'m> Machine<'m> {
                 };
                 get(position).clone()
             }
-            _ => Value::Bits(eval_pure(inst, &get)),
+            _ => eval_wide(inst, &get).unwrap_or_else(|| Value::Bits(eval_pure(inst, &get))),
         };
         frame.locals.extend([(result_id(inst), value)]);
         Step::Next

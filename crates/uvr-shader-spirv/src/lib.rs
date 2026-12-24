@@ -15,6 +15,7 @@ mod emit_buffer_format;
 mod emit_buffer_format_decode;
 mod emit_buffer_format_encode;
 mod emit_buffer_format_resolve;
+mod emit_buffer_guest_address;
 mod emit_buffer_load;
 mod emit_buffer_stride_table;
 mod emit_cast;
@@ -40,6 +41,7 @@ mod emit_ops;
 mod emit_phi;
 mod emit_resource_heap;
 mod emit_resource_heap_image;
+mod emit_resource_heap_length;
 mod emit_select_branch;
 mod emit_subgroup;
 mod emit_subgroup_reduce;
@@ -64,6 +66,7 @@ mod resources_images;
 mod resources_io;
 mod resources_mesh;
 mod types;
+mod va_table_words;
 
 #[cfg(test)]
 mod tests;
@@ -87,6 +90,8 @@ mod tests_buffer_format_heap;
 mod tests_buffer_format_hoist;
 #[cfg(test)]
 mod tests_buffer_format_reference;
+#[cfg(test)]
+mod tests_buffer_guest_address;
 #[cfg(test)]
 mod tests_buffer_stride;
 #[cfg(test)]
@@ -138,6 +143,8 @@ mod tests_spirv_interp;
 #[cfg(test)]
 mod tests_spirv_interp_float;
 #[cfg(test)]
+mod tests_spirv_interp_wide;
+#[cfg(test)]
 mod tests_stage_abi;
 #[cfg(test)]
 mod tests_stage_abi_link;
@@ -147,6 +154,8 @@ mod tests_storage_image;
 mod tests_storage_image_rw;
 #[cfg(test)]
 mod tests_subgroup_reduce;
+#[cfg(test)]
+mod tests_u64_buffer_offset;
 #[cfg(test)]
 mod tests_wave64_emulation;
 #[cfg(test)]

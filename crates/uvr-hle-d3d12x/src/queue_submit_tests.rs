@@ -155,9 +155,10 @@ fn commit_submitted_state_preserves_newer_same_role_and_added_role_pending_waits
             alias_written_images: Vec::new(),
             alias_refreshed_images: Vec::new(),
             gpu_written_buffer_pages: Vec::new(),
-            global_va_table_reservation: None,
+            global_va_table_reservations: Vec::new(),
             buffer_stride_table_reservation: None,
             background_images: BackgroundImageReport::default(),
+            page_store: None,
         },
     );
 
@@ -251,7 +252,7 @@ fn idle_execution() -> PreparedExecution {
         alias_refreshed_images: Vec::new(),
         gpu_written_buffer_pages: Vec::new(),
         query_value_writes: Vec::new(),
-        global_va_table_reservation: None,
+        global_va_table_reservations: Vec::new(),
         obsolete_global_va_buffers: None,
         buffer_stride_table_reservation: None,
         obsolete_buffer_stride_buffer: None,

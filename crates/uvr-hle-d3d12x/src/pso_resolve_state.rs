@@ -95,6 +95,7 @@ impl ResolvedPipelineUsage {
     const RESOURCE_HEAP_STORAGE_IMAGES: u16 = 1 << 6;
     const STENCIL_READ: u16 = 1 << 7;
     const STENCIL_WRITE: u16 = 1 << 8;
+    const HEAP_GUEST_ADDRESS: u16 = 1 << 9;
 
     #[must_use]
     pub(crate) fn from_resolver(resolver: &dyn PipelineResolver, handle: PipelineHandle) -> Self {
@@ -113,6 +114,9 @@ impl ResolvedPipelineUsage {
         }
         if resolver.pipeline_uses_global_va_table(handle) {
             bits |= Self::GLOBAL_VA_TABLE;
+        }
+        if resolver.pipeline_uses_heap_guest_address(handle) {
+            bits |= Self::HEAP_GUEST_ADDRESS;
         }
         if resolver.pipeline_uses_buffer_stride_table(handle) {
             bits |= Self::BUFFER_STRIDE_TABLE;
@@ -229,6 +233,10 @@ pub(crate) fn apply_resolved_pipelines_on_tables(
         dev.pipeline_uses_global_va_table.extend([(
             entry.handle,
             entry.usage.has(ResolvedPipelineUsage::GLOBAL_VA_TABLE),
+        )]);
+        dev.pipeline_uses_heap_guest_address.extend([(
+            entry.handle,
+            entry.usage.has(ResolvedPipelineUsage::HEAP_GUEST_ADDRESS),
         )]);
         dev.pipeline_uses_buffer_stride_table.extend([(
             entry.handle,

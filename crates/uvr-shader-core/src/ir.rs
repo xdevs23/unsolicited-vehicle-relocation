@@ -225,6 +225,9 @@ pub enum IrOp {
     BufferByteLength {
         buffer: ResourceRef,
     },
+    BufferGuestAddress {
+        buffer: ResourceRef,
+    },
     BufferStore {
         buffer: ResourceRef,
         byte_offset: ValueId,

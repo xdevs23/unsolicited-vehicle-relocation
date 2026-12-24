@@ -9,8 +9,8 @@ mod pass;
 mod written;
 
 use uvr_gfx_core::{
-    BarrierStage, BufferHandle, DrawIndexedOp, DrawMeshTasksOp, DrawOp, ImageHandle,
-    MemoryBarrierOp, RecordedGpuOp,
+    BarrierStage, DrawIndexedOp, DrawMeshTasksOp, DrawOp, ImageHandle, MemoryBarrierOp,
+    RecordedGpuOp,
 };
 use uvr_runtime_core::PhysicalPageStore;
 
@@ -21,6 +21,7 @@ pub(crate) use self::written::{
 };
 use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
+use crate::global_va_table::GlobalVaTableBindings;
 use crate::image_binding_resolve::ImageWriteOverlay;
 use crate::pso_resolve::PendingAsyncPipelines;
 use crate::queue_ops_clear::translate_clear_or_barrier_op;
@@ -100,7 +101,7 @@ pub(crate) struct TranslateOpsCtx<'a> {
     pub uma_staging: Option<UmaStagingView<'a>>,
     pub pooled_raw_uma: &'a PooledRawUmaBindings,
     pub query_staging: Option<QueryStagingView<'a>>,
-    pub global_va_table: Option<(BufferHandle, u64)>,
+    pub global_va_table: Option<&'a GlobalVaTableBindings>,
     pub uploaded_images: &'a [ImageHandle],
     pub live_guest_mem: bool,
     pub pending_async: &'a PendingAsyncPipelines,

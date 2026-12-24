@@ -224,13 +224,15 @@ impl D3D12TablesActor {
                 release_reserved_uma_staging(&mut self.tables, dev_handle, buffer);
                 reply.send(());
             }
-            SubmitTablesMsg::ReleaseGlobalVaTableReservation {
+            SubmitTablesMsg::ReleaseGlobalVaTableReservations {
                 dev_handle,
-                token,
+                tokens,
                 reply,
             } => {
                 if let Some(dev) = self.tables.devices.get_mut(&dev_handle) {
-                    dev.global_va_table.release_reservation(token);
+                    for token in tokens {
+                        dev.global_va_table.release_reservation(token);
+                    }
                 }
                 reply.send(());
             }

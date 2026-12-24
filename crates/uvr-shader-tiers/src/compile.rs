@@ -8,8 +8,8 @@ use uvr_gfx_core::{
     RootArgumentLayout, ShaderStage, StageBytecodeRef,
 };
 use uvr_shader_core::{
-    DecodedContainer, IrModule, LoweringProfile, RectListVaryingDesc, ResourceBinding, ShaderError,
-    ShaderStageTools, VertexInputSemantic,
+    DecodedContainer, IrModule, IrOp, LoweringProfile, RectListVaryingDesc, ResourceBinding,
+    ResourceRef, ShaderError, ShaderStageTools, VertexInputSemantic,
 };
 
 pub use crate::layout_desc::{LayoutHeapCaps, build_pipeline_layout_desc};
@@ -115,6 +115,7 @@ pub struct CompiledStageEntry {
     pub vs_outputs: Vec<RectListVaryingDesc>,
     pub ps_flat_inputs: Vec<u32>,
     pub workgroup_size: [u32; 3],
+    pub uses_heap_guest_address: bool,
 }
 
 pub fn decode_stage_container(
@@ -209,6 +210,19 @@ pub fn emit_stage_with_profile(
             },
         })?;
 
+    let uses_heap_guest_address = module
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .any(|inst| {
+            matches!(
+                inst.op,
+                IrOp::BufferGuestAddress {
+                    buffer: ResourceRef::Heap { .. }
+                }
+            )
+        });
+
     Ok(CompiledStageEntry {
         stage: CompiledShaderStage {
             stage: spv.stage,
@@ -225,6 +239,7 @@ pub fn emit_stage_with_profile(
         vs_outputs: extract_vs_outputs(module),
         ps_flat_inputs: extract_ps_flat_inputs(module),
         workgroup_size: module.workgroup_size,
+        uses_heap_guest_address,
     })
 }
 

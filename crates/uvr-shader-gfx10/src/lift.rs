@@ -378,6 +378,19 @@ impl<'a> LiftContext<'a> {
     }
 }
 
+fn fragment_control_of(container: &DecodedContainer) -> FragmentExecutionControl {
+    if container.stage != ShaderStage::Fragment {
+        return FragmentExecutionControl::default();
+    }
+    container
+        .register_contract
+        .ps_stage
+        .as_ref()
+        .map_or_else(FragmentExecutionControl::default, |ps| {
+            ps.execution_control()
+        })
+}
+
 pub fn lift_module(
     container: &DecodedContainer,
     program: &DecodedProgram,
@@ -451,21 +464,12 @@ pub fn lift_module(
     let root_argument_layout = ctx.root_layout;
     let mut blocks = ctx.ssa.finish();
     forward_lane_spills(&mut blocks, &ctx.lane_writes);
+    ctx.image_descriptor_words
+        .restore_index_uses(&mut blocks, &mut ctx.masked_writes);
     ctx.code_pointers
         .set_instruction_extents(&program.instructions);
     let code_data = embed_code_data(&mut blocks, &ctx.code_pointers, &container.bytecode)?;
     resolve_heap_uniformity(&mut blocks);
-    let fragment_control = if container.stage == ShaderStage::Fragment {
-        container
-            .register_contract
-            .ps_stage
-            .as_ref()
-            .map_or_else(FragmentExecutionControl::default, |ps| {
-                ps.execution_control()
-            })
-    } else {
-        FragmentExecutionControl::default()
-    };
     let mut module = IrModule {
         stage: container.stage,
         hw_stage: container.hw_stage,
@@ -475,7 +479,7 @@ pub fn lift_module(
         bindings: Vec::new(),
         root_argument_layout,
         mesh: container.register_contract.mesh.clone(),
-        fragment_control,
+        fragment_control: fragment_control_of(container),
         code_data,
         blocks,
     };

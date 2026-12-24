@@ -5,6 +5,10 @@ use uvr_shader_core::{
     SubgroupOp, ValueId, WaveSize,
 };
 
+#[path = "ssa_query.rs"]
+mod query;
+
+pub(crate) use self::query::PhiOperands;
 use crate::reg_table::BlockRegDefs;
 pub use crate::ssa_fold::RegKey;
 use crate::ssa_fold::{InstLoc, SsaFoldCache};
@@ -317,7 +321,7 @@ impl SsaBuilder {
         val
     }
 
-    fn push_entry_inst(&mut self, result_type: IrType, op: IrOp) -> ValueId {
+    pub(crate) fn push_entry_inst(&mut self, result_type: IrType, op: IrOp) -> ValueId {
         let id = self.alloc_value(result_type);
         let entry_idx = self.entry_prefix.len();
         self.entry_prefix.push(IrInst {

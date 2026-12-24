@@ -19,12 +19,16 @@ use crate::pso_enums::decode_dxgi_format;
 use crate::resource_materialize::mark_resource_attachment_usage;
 use crate::sampler_decode::{decode_console_sampler_desc, decode_d3d12_sampler_desc};
 use crate::srv_decode::{
-    BufferViewRange, D3D12ShaderResourceViewDescRaw, D3D12UnorderedAccessViewDescRaw,
-    decode_buffer_srv_range, decode_buffer_uav_range, decode_image_srv_view, decode_image_uav_view,
+    BufferViewRange, D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12ShaderResourceViewDescRaw, D3D12UnorderedAccessViewDescRaw, decode_buffer_srv_range,
+    decode_buffer_uav_range, decode_image_srv_view, decode_image_uav_view,
 };
 use crate::state::{
-    CbvSrvUavDescriptor, DsvDescriptor, ImageDescriptorAccess, ObjectTables, RtvDescriptor,
+    CbvSrvUavDescriptor, DeviceState, DsvDescriptor, ImageDescriptorAccess, ObjectTables,
+    RtvDescriptor,
 };
+
+const ACCELERATION_STRUCTURE_HEADER_BYTES: u64 = 128;
 
 pub(crate) fn set_tracked_view<V: Copy>(map: &mut HashMap<u64, V>, handle: u64, value: Option<V>) {
     match value {
@@ -116,6 +120,32 @@ pub fn handle_create_rtv_or_dsv(
     com_ok(HRESULT_S_OK)
 }
 
+fn buffer_view_at_gpu_va(
+    dev: &DeviceState,
+    gpu_va: u64,
+    resource_view_bytes: u64,
+    raw_view_bytes: u64,
+) -> Option<CbvSrvUavDescriptor> {
+    if gpu_va == 0 {
+        return None;
+    }
+    if let Some((entry, offset)) = dev.va_map.resolve(gpu_va) {
+        return Some(CbvSrvUavDescriptor::Buffer {
+            resource_handle: entry.resource_handle,
+            offset,
+            size: resource_view_bytes,
+            is_uav: false,
+            element: BufferElement::UNSPECIFIED,
+        });
+    }
+    (raw_view_bytes > 0).then_some(CbvSrvUavDescriptor::RawUmaBuffer {
+        gpu_va,
+        size: raw_view_bytes,
+        is_uav: false,
+        element: BufferElement::UNSPECIFIED,
+    })
+}
+
 pub fn handle_create_cbv(
     tables: &mut ObjectTables,
     device_handle: u64,
@@ -137,27 +167,12 @@ pub fn handle_create_cbv(
     let mut wrote_view = None;
     if let Some(dev) = tables.devices.get_mut(&device_handle) {
         let view = cbv_desc.and_then(|desc| {
-            if desc.buffer_location == 0 {
-                return None;
-            }
-            if let Some((entry, offset)) = dev.va_map.resolve(desc.buffer_location) {
-                Some(CbvSrvUavDescriptor::Buffer {
-                    resource_handle: entry.resource_handle,
-                    offset,
-                    size: u64::from(desc.size_in_bytes),
-                    is_uav: false,
-                    element: BufferElement::UNSPECIFIED,
-                })
-            } else if desc.size_in_bytes > 0 {
-                Some(CbvSrvUavDescriptor::RawUmaBuffer {
-                    gpu_va: desc.buffer_location,
-                    size: u64::from(desc.size_in_bytes),
-                    is_uav: false,
-                    element: BufferElement::UNSPECIFIED,
-                })
-            } else {
-                None
-            }
+            buffer_view_at_gpu_va(
+                dev,
+                desc.buffer_location,
+                u64::from(desc.size_in_bytes),
+                u64::from(desc.size_in_bytes),
+            )
         });
         dev.set_cbv_srv_uav_view(dest_cpu_handle, view, true);
         wrote_view = Some(view);
@@ -259,6 +274,17 @@ pub(crate) struct DecodedSrvUavArgs {
     pub(crate) dest_cpu_handle: u64,
     pub(crate) srv_desc: Option<D3D12ShaderResourceViewDescRaw>,
     pub(crate) uav_desc: Option<D3D12UnorderedAccessViewDescRaw>,
+}
+
+impl DecodedSrvUavArgs {
+    #[must_use]
+    pub(crate) fn acceleration_structure_va(&self) -> Option<u64> {
+        self.srv_desc
+            .filter(|desc| {
+                desc.view_dimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
+            })
+            .map(|desc| desc.payload_u64)
+    }
 }
 
 pub(crate) fn decode_srv_or_uav_args(args: &[u64], is_uav: bool) -> Option<DecodedSrvUavArgs> {
@@ -366,6 +392,14 @@ pub fn handle_create_srv_or_uav(
     let Some(decoded) = decode_srv_or_uav_args(args, is_uav) else {
         return com_ok(HRESULT_S_OK);
     };
+    if let Some(gpu_va) = decoded.acceleration_structure_va() {
+        if let Some(dev) = tables.devices.get_mut(&device_handle) {
+            let view = buffer_view_at_gpu_va(dev, gpu_va, 0, ACCELERATION_STRUCTURE_HEADER_BYTES);
+            dev.set_cbv_srv_uav_view(decoded.dest_cpu_handle, view, true);
+            write_srv_or_uav_guest_mem(live_guest_mem, decoded.dest_cpu_handle, view);
+        }
+        return com_ok(HRESULT_S_OK);
+    }
     let resource_meta = decoded.res_handle.and_then(|h| {
         tables
             .resources

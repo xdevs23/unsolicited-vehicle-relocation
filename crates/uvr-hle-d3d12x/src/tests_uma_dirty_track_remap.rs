@@ -132,6 +132,7 @@ fn snapshot_buffer_from_tables(
             global_va_write_epoch: 0,
             prev_digests: sync.map(|s| Arc::clone(&s.page_digests)),
             armed_runs: sync.map(|s| Arc::clone(&s.armed_runs)),
+            diverged_pages: Vec::new(),
             runs: vec![BufferPageRun {
                 start_page: 0,
                 end_page: total_bytes / BUFFER_SYNC_PAGE_SIZE,

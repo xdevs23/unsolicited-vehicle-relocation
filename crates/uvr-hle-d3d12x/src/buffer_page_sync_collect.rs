@@ -25,6 +25,7 @@ struct PendingRunSlice<'a> {
     start_page: u64,
     end_page: u64,
     upload: bool,
+    confirmed_cpu_write: bool,
     run_pages: u64,
     arm_slot: Option<usize>,
 }
@@ -177,6 +178,7 @@ impl<'a> SyncChunkCollector<'a> {
             start_page: run.start_page,
             end_page: run.end_page,
             upload: run.upload,
+            confirmed_cpu_write: false,
             run_pages,
             arm_slot: None,
         });
@@ -192,6 +194,7 @@ impl<'a> SyncChunkCollector<'a> {
         base_addr: u64,
         page_range: (u64, u64),
         upload: bool,
+        confirmed_cpu_write: bool,
         arm_slot: Option<usize>,
     ) -> Result<(), D3D12XError> {
         let (start_page, end_page) = page_range;
@@ -221,6 +224,7 @@ impl<'a> SyncChunkCollector<'a> {
             start_page,
             end_page,
             upload,
+            confirmed_cpu_write,
             run_pages,
             arm_slot,
         });
@@ -253,6 +257,7 @@ impl<'a> SyncChunkCollector<'a> {
                         start_page: slice.start_page,
                         end_page: slice.end_page,
                         upload: slice.upload,
+                        confirmed_cpu_write: slice.confirmed_cpu_write,
                         run_pages: slice.run_pages,
                         arm_slot: slice.arm_slot,
                     },
@@ -297,6 +302,7 @@ impl<'a> SyncChunkCollector<'a> {
                             start_page,
                             end_page,
                             upload: base_slice.upload,
+                            confirmed_cpu_write: base_slice.confirmed_cpu_write,
                             run_pages: pages,
                             arm_slot: base_slice.arm_slot,
                         },
@@ -345,6 +351,7 @@ fn split_runs_into_chunks<'a>(
             chunks.push(BufferSyncChunk {
                 cand: slice.cand,
                 upload: slice.upload,
+                confirmed_cpu_write: slice.confirmed_cpu_write,
                 start_page: page,
                 end_page: end,
                 arm_slot: slice.arm_slot,
@@ -398,6 +405,7 @@ pub(super) fn collect_sync_chunks<'a>(
                                     *base_addr,
                                     dirty_range,
                                     run.upload,
+                                    sub.confirmed_cpu_write,
                                     arm_slot,
                                 )?;
                             }
@@ -408,6 +416,7 @@ pub(super) fn collect_sync_chunks<'a>(
                             *base_addr,
                             (run.start_page, run.end_page),
                             run.upload,
+                            false,
                             None,
                         )?;
                     }

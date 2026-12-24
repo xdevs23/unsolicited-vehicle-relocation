@@ -124,6 +124,7 @@ fn dispatch_chain(
             rhs: target_const,
         },
     );
+    ctx.image_descriptor_words.record_selector_compare(cond);
     let true_arm = ctx.ssa.alloc_block(vec![header], true)?;
     let false_entry = ctx.ssa.alloc_block(vec![header], true)?;
     let merge_blk = ctx.ssa.alloc_block(Vec::new(), false)?;

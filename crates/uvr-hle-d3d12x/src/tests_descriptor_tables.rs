@@ -441,9 +441,9 @@ fn sampler_tables_and_resource_tables_use_independent_binding_namespaces() {
 fn write_collector_deduplicates_sparse_high_bindings_without_shift_overflow() {
     use std::num::NonZeroU64;
 
-    use crate::queue_ops_descriptors::WriteCollector;
+    use crate::descriptor_write_collector::{StrideCollection, WriteCollector};
 
-    let mut collector = WriteCollector::with_capacity(4, false);
+    let mut collector = WriteCollector::with_capacity(4, StrideCollection::Skipped);
     let buf_res = DescriptorResourceRef::Buffer {
         buffer: BufferHandle::new(NonZeroU64::MIN),
         offset: 0,

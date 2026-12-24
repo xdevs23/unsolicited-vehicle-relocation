@@ -2,19 +2,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use uvr_shader_core::{
-    BinaryOp, BlockId, ComparePredicate, ImageDim, IrBlock, IrInst, IrModule, IrOp, IrType,
-    ResourceRef, ScalarType, UnaryOp, ValueId,
+    BlockId, ImageDim, IrBlock, IrModule, IrOp, IrType, ResourceRef, ScalarType, ValueId,
 };
 
 use crate::dense_val::DenseValSet;
+use crate::descriptor_index_uses::restore_index_uses;
 use crate::image_descriptor_demand::DescriptorWordDemand;
 use crate::image_descriptor_dims::{DescriptorAccess, DescriptorAccesses};
-use crate::image_descriptor_fields::{
-    BUFFER_STRIDE_BITS_MASK, BUFFER_STRIDE_MASK, BUFFER_STRIDE_SHIFT, DescriptorFetchShape,
-    DescriptorField, DescriptorWord, FieldSource, dim_of_slice_reads,
-};
+use crate::image_descriptor_fields::{DescriptorFetchShape, DescriptorWord, dim_of_slice_reads};
+use crate::image_descriptor_word_emitter::{ResolvedKind, ResolvedWord, WordEmitter};
 use crate::ir_dce::eliminate_dead_instructions;
 use crate::lift::LiftContext;
 use crate::lift_bindings::ResourceChoices;
@@ -23,16 +21,44 @@ use crate::ssa_rewrite::map_uses_in_op;
 use crate::texel_reads::ValueUsers;
 use crate::texel_walk::ValueDefs;
 
-const QUERY_LANES: u8 = 4;
-
 #[derive(Default)]
 pub(crate) struct ImageDescriptorWords {
     word_by_read: BTreeMap<ValueId, (DescriptorWord, DescriptorFetchShape)>,
+    index_of_base_word: BTreeMap<ValueId, ValueId>,
+    base_word_of_binding: BTreeMap<(u32, DescriptorFetchShape), ValueId>,
+    selector_compares: FxHashSet<ValueId>,
+    index_values: FxHashMap<ValueId, ValueId>,
     cube_bindings: BTreeSet<u32>,
     cube_heap_indices: Vec<ValueId>,
 }
 
 impl ImageDescriptorWords {
+    pub(crate) fn is_word_read(&self, value: ValueId) -> bool {
+        self.word_by_read.contains_key(&value)
+    }
+
+    pub(crate) fn record_selector_compare(&mut self, compare: ValueId) {
+        self.selector_compares.extend([compare]);
+    }
+
+    pub(crate) fn restore_index_uses(
+        &mut self,
+        blocks: &mut [IrBlock],
+        masked_writes: &mut DenseValSet,
+    ) {
+        self.index_values = restore_index_uses(
+            blocks,
+            &self.index_of_base_word,
+            &self.selector_compares,
+            masked_writes,
+        );
+        for index in &mut self.cube_heap_indices {
+            if let Some(&restored) = self.index_values.get(index) {
+                *index = restored;
+            }
+        }
+    }
+
     pub(crate) fn record_cube_resource(&mut self, resource: &ResourceChoices) {
         match resource {
             ResourceChoices::Bindings(bindings) => {
@@ -44,62 +70,59 @@ impl ImageDescriptorWords {
 }
 
 impl LiftContext<'_> {
+    fn base_word_read(
+        &mut self,
+        block: BlockId,
+        resource: ResourceRef,
+        index: ValueId,
+        shape: DescriptorFetchShape,
+        read_op: IrOp,
+    ) -> ValueId {
+        let word_ty = IrType::Scalar(ScalarType::U32);
+        let read = match resource {
+            ResourceRef::Binding(binding) => *self
+                .image_descriptor_words
+                .base_word_of_binding
+                .entry((binding, shape))
+                .or_insert_with(|| self.ssa.push_entry_inst(word_ty, read_op)),
+            ResourceRef::Heap { .. } => self.ssa.emit(block, word_ty, read_op),
+        };
+        self.image_descriptor_words
+            .index_of_base_word
+            .extend([(read, index)]);
+        read
+    }
+
     pub(crate) fn write_descriptor_words(
         &mut self,
         block: BlockId,
         first_sgpr: u8,
         resource: ResourceRef,
+        index: ValueId,
         shape: DescriptorFetchShape,
     ) {
-        match shape {
-            DescriptorFetchShape::Resource8 => {
-                let lod = self.ssa.emit_const(ScalarType::U32, 0);
-                for word in DescriptorWord::ALL {
-                    let read = self.ssa.emit(
-                        block,
-                        IrType::Scalar(ScalarType::U32),
-                        IrOp::ImageQuerySize {
-                            texture: resource,
-                            dim: ImageDim::D2,
-                            lod,
-                        },
-                    );
-                    self.image_descriptor_words
-                        .word_by_read
-                        .extend([(read, (word, shape))]);
-                    let sgpr = first_sgpr.wrapping_add(word.sgpr_offset());
-                    self.ssa.write_reg(RegKey::Sgpr(sgpr), block, read);
-                }
-            }
-            DescriptorFetchShape::BufferOnly => {
-                for word in DescriptorWord::BUFFER_WORDS {
-                    let read = self.ssa.emit(
-                        block,
-                        IrType::Scalar(ScalarType::U32),
-                        IrOp::BufferByteLength { buffer: resource },
-                    );
-                    self.image_descriptor_words
-                        .word_by_read
-                        .extend([(read, (word, shape))]);
-                    let sgpr = first_sgpr.wrapping_add(word.sgpr_offset());
-                    self.ssa.write_reg(RegKey::Sgpr(sgpr), block, read);
-                }
-            }
+        let read_op = match shape {
+            DescriptorFetchShape::Resource8 => IrOp::ImageQuerySize {
+                texture: resource,
+                dim: ImageDim::D2,
+                lod: self.ssa.emit_const(ScalarType::U32, 0),
+            },
+            DescriptorFetchShape::BufferOnly => IrOp::BufferByteLength { buffer: resource },
+        };
+        for &word in DescriptorWord::fetched_by(shape) {
+            let read = if word == DescriptorWord::Zero {
+                self.base_word_read(block, resource, index, shape, read_op.clone())
+            } else {
+                self.ssa
+                    .emit(block, IrType::Scalar(ScalarType::U32), read_op.clone())
+            };
+            self.image_descriptor_words
+                .word_by_read
+                .extend([(read, (word, shape))]);
+            let sgpr = first_sgpr.wrapping_add(word.sgpr_offset());
+            self.ssa.write_reg(RegKey::Sgpr(sgpr), block, read);
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum ResolvedKind {
-    Image { dim: ImageDim, is_cube: bool },
-    Buffer,
-}
-
-#[derive(Clone, Copy)]
-struct ResolvedWord {
-    word: DescriptorWord,
-    demanded_bits: u32,
-    kind: ResolvedKind,
 }
 
 fn resolved_reads(
@@ -119,6 +142,7 @@ fn resolved_reads(
         return BTreeMap::new();
     }
     let demand = DescriptorWordDemand::of_reads(
+        module,
         &defs,
         &users,
         live_reads.iter().map(|&(read, word, _)| (read, word)),
@@ -145,7 +169,6 @@ fn resolved_reads(
         .copied()
         .filter_map(|(read, word, shape)| {
             let resource = queried_resource(&defs.inst(read)?.op)?;
-            let demanded_bits = demand.bits_of(read);
             let kind = match shape {
                 DescriptorFetchShape::BufferOnly => match accesses.access_of(resource) {
                     Some(DescriptorAccess::Image { dim, is_cube }) => {
@@ -168,7 +191,8 @@ fn resolved_reads(
                 read,
                 ResolvedWord {
                     word,
-                    demanded_bits,
+                    demanded_bits: demand.bits_of(read),
+                    address_bits: demand.address_bits_of(read),
                     kind,
                 },
             ))
@@ -184,231 +208,30 @@ const fn queried_resource(op: &IrOp) -> Option<ResourceRef> {
     }
 }
 
-struct WordEmitter {
-    out: Vec<IrInst>,
-    next_id: u32,
-    size_query: Option<(ResourceRef, ValueId)>,
-    buffer_stride: Option<(ResourceRef, ValueId)>,
-    buffer_byte_len: Option<(ResourceRef, ValueId)>,
-}
-
-impl WordEmitter {
-    fn emit(&mut self, result_type: IrType, op: IrOp) -> ValueId {
-        let id = ValueId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
-        self.out.push(IrInst {
-            result: Some(id),
-            result_type,
-            op,
-        });
-        id
-    }
-
-    fn emit_u32(&mut self, op: IrOp) -> ValueId {
-        self.emit(IrType::Scalar(ScalarType::U32), op)
-    }
-
-    fn constant(&mut self, bits: u32) -> ValueId {
-        self.emit_u32(IrOp::Const {
-            bits: u64::from(bits),
-        })
-    }
-
-    fn with_constant(&mut self, op: BinaryOp, lhs: ValueId, rhs: u32) -> ValueId {
-        let rhs = self.constant(rhs);
-        self.emit_u32(IrOp::Binary { op, lhs, rhs })
-    }
-
-    fn size_query(&mut self, texture: ResourceRef, dim: ImageDim, lod: ValueId) -> ValueId {
-        if let Some((queried, size)) = self.size_query
-            && queried == texture
-        {
-            return size;
-        }
-        let size = self.emit(
-            IrType::Vector {
-                lanes: QUERY_LANES,
-                scalar: ScalarType::U32,
-            },
-            IrOp::ImageQuerySize { texture, dim, lod },
-        );
-        self.size_query = Some((texture, size));
-        size
-    }
-
-    fn buffer_stride_query(&mut self, buffer: ResourceRef) -> ValueId {
-        if let Some((queried, stride)) = self.buffer_stride
-            && queried == buffer
-        {
-            return stride;
-        }
-        let stride = self.emit_u32(IrOp::BufferStride {
-            buffer,
-            fallback_stride: 0,
-        });
-        self.buffer_stride = Some((buffer, stride));
-        stride
-    }
-
-    fn buffer_byte_length_query(&mut self, buffer: ResourceRef) -> ValueId {
-        if let Some((queried, len)) = self.buffer_byte_len
-            && queried == buffer
-        {
-            return len;
-        }
-        let len = self.emit_u32(IrOp::BufferByteLength { buffer });
-        self.buffer_byte_len = Some((buffer, len));
-        len
-    }
-
-    fn field(
-        &mut self,
-        field: DescriptorField,
-        dim: ImageDim,
-        is_cube: bool,
-        size_of_texture: impl FnOnce(&mut Self) -> ValueId,
-    ) -> ValueId {
-        let source = field.source(dim, is_cube);
-        let query_lane = match source {
-            FieldSource::Fixed(value) => return self.constant(value << field.shift()),
-            FieldSource::LastIndex { query_lane } | FieldSource::SampleCountLog2 { query_lane } => {
-                query_lane
-            }
-        };
-        let vector = size_of_texture(self);
-        let count = self.emit_u32(IrOp::Extract {
-            vector,
-            index: query_lane,
-        });
-        let count = self.with_constant(BinaryOp::Max, count, 1);
-        let value = match source {
-            FieldSource::SampleCountLog2 { .. } => self.emit_u32(IrOp::Unary {
-                op: UnaryOp::FindLsb,
-                value: count,
-            }),
-            _ => self.with_constant(BinaryOp::Sub, count, 1),
-        };
-        let value = match field.dropped_low_bits() {
-            0 => value,
-            dropped => self.with_constant(BinaryOp::ShrLogical, value, dropped),
-        };
-        match field.shift() {
-            0 => value,
-            shift => self.with_constant(BinaryOp::Shl, value, shift),
-        }
-    }
-
-    fn buffer_word(
-        &mut self,
-        word: DescriptorWord,
-        demanded_bits: u32,
-        buffer: ResourceRef,
-    ) -> ValueId {
-        match word {
-            DescriptorWord::One if demanded_bits & BUFFER_STRIDE_MASK != 0 => {
-                let stride = self.buffer_stride_query(buffer);
-                let masked = self.with_constant(BinaryOp::BitAnd, stride, BUFFER_STRIDE_BITS_MASK);
-                self.with_constant(BinaryOp::Shl, masked, BUFFER_STRIDE_SHIFT)
-            }
-            DescriptorWord::Two if demanded_bits != 0 => {
-                let byte_len = self.buffer_byte_length_query(buffer);
-                let stride = self.buffer_stride_query(buffer);
-                let safe_stride = self.with_constant(BinaryOp::Max, stride, 1);
-                let records = self.emit_u32(IrOp::Binary {
-                    op: BinaryOp::Div,
-                    lhs: byte_len,
-                    rhs: safe_stride,
-                });
-                let zero = self.constant(0);
-                let is_raw = self.emit(
-                    IrType::Scalar(ScalarType::Bool),
-                    IrOp::Compare {
-                        predicate: ComparePredicate::Eq,
-                        lhs: stride,
-                        rhs: zero,
-                    },
-                );
-                self.emit_u32(IrOp::Select {
-                    cond: is_raw,
-                    if_true: byte_len,
-                    if_false: records,
-                })
-            }
-            _ => self.constant(0),
-        }
-    }
-
-    fn word(
-        &mut self,
-        resolved: ResolvedWord,
-        resource: ResourceRef,
-        lod: Option<ValueId>,
-    ) -> ValueId {
-        let ResolvedWord {
-            word,
-            demanded_bits,
-            kind,
-        } = resolved;
-        match kind {
-            ResolvedKind::Buffer => self.buffer_word(word, demanded_bits, resource),
-            ResolvedKind::Image { dim, is_cube } => {
-                let lod = lod.unwrap_or_else(|| self.constant(0));
-                let fields: Vec<ValueId> = word
-                    .fields_within(demanded_bits)
-                    .map(|field| {
-                        self.field(field, dim, is_cube, |emitter| {
-                            emitter.size_query(resource, dim, lod)
-                        })
-                    })
-                    .collect();
-                fields
-                    .into_iter()
-                    .reduce(|lhs, rhs| {
-                        self.emit_u32(IrOp::Binary {
-                            op: BinaryOp::BitOr,
-                            lhs,
-                            rhs,
-                        })
-                    })
-                    .unwrap_or_else(|| self.constant(0))
-            }
-        }
-    }
-
-    fn replace_reads(
-        &mut self,
-        block: &mut IrBlock,
-        reads: &BTreeMap<ValueId, ResolvedWord>,
-        replacements: &mut FxHashMap<ValueId, ValueId>,
-    ) {
-        self.size_query = None;
-        self.buffer_stride = None;
-        self.buffer_byte_len = None;
-        let original = std::mem::take(&mut block.instructions);
-        self.out.reserve(original.len());
-        for inst in original {
-            if let Some(read) = inst.result
-                && let Some(&resolved) = reads.get(&read)
-            {
-                let (resource, lod) = match inst.op {
-                    IrOp::ImageQuerySize { texture, lod, .. } => (texture, Some(lod)),
-                    IrOp::BufferByteLength { buffer } => (buffer, None),
-                    _ => {
-                        self.out.push(inst);
-                        continue;
-                    }
-                };
-                let value = self.word(resolved, resource, lod);
-                replacements.extend([(read, value)]);
-            } else {
-                self.out.push(inst);
-            }
-        }
-        block.instructions = std::mem::take(&mut self.out);
-    }
-}
-
 impl ImageDescriptorWords {
+    fn redundant_index_copies(
+        &self,
+        module: &IrModule,
+        reads: &BTreeMap<ValueId, ResolvedWord>,
+    ) -> FxHashMap<ValueId, ValueId> {
+        if self.index_values.is_empty() || reads.values().any(ResolvedWord::is_guest_address) {
+            return FxHashMap::default();
+        }
+        let defined: FxHashSet<ValueId> = module
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter_map(|inst| inst.result)
+            .collect();
+        self.index_values
+            .iter()
+            .filter(|(carrier, _)| {
+                !self.index_of_base_word.contains_key(carrier) && defined.contains(carrier)
+            })
+            .map(|(&carrier, &index_copy)| (index_copy, carrier))
+            .collect()
+    }
+
     pub(crate) fn resolve_reads(&self, module: &mut IrModule, masked_writes: &DenseValSet) {
         let reads = resolved_reads(module, self, masked_writes);
         if reads.is_empty() {
@@ -421,14 +244,8 @@ impl ImageDescriptorWords {
             .filter_map(|inst| inst.result)
             .max()
             .map_or(0, |id| id.0.saturating_add(1));
-        let mut emitter = WordEmitter {
-            out: Vec::new(),
-            next_id,
-            size_query: None,
-            buffer_stride: None,
-            buffer_byte_len: None,
-        };
-        let mut replacements = FxHashMap::default();
+        let mut emitter = WordEmitter::numbered_from(next_id);
+        let mut replacements = self.redundant_index_copies(module, &reads);
         for block in &mut module.blocks {
             emitter.replace_reads(block, &reads, &mut replacements);
         }

@@ -14,8 +14,8 @@ use crate::abi::{format_block_dim, format_bytes_per_element};
 pub(crate) use crate::buffer_dirty_track::BufferSyncCommits;
 pub(crate) use crate::buffer_page_sync::{
     BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, PersistentFlushJob, ResolvedSourceFlushes,
-    SourceFlushSnapshot, bump_buffer_dirty_generation, commit_uma_buffer_sync,
-    record_gpu_written_buffer_pages, resolve_source_flushes,
+    SourceFlushSnapshot, bump_buffer_dirty_generation, commit_uma_buffer_sync_with_store,
+    record_gpu_written_buffer_pages_with_store, resolve_source_flushes,
 };
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
@@ -237,6 +237,9 @@ impl FlushCollector<'_> {
             if entry.buffer.is_some() {
                 self.push_range(entry.resource_handle, 0, None, true)?;
             }
+        }
+        for &span in dev.raw_uma_heap_buffers.spans() {
+            self.push_raw_uma_span_range(span, 0, None, true)?;
         }
         Ok(())
     }

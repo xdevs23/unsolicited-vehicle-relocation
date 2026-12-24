@@ -348,6 +348,7 @@ pub(crate) fn encode_compiled_stage(
     for dim in entry.workgroup_size {
         w.write_u32(dim);
     }
+    w.write_bool(entry.uses_heap_guest_address);
     Ok(())
 }
 
@@ -415,6 +416,7 @@ pub(crate) fn decode_compiled_stage(
         ps_flat_inputs.push(r.read_u32()?);
     }
     let workgroup_size = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
+    let uses_heap_guest_address = r.read_bool()?;
     Ok(CompiledStageEntry {
         stage: CompiledShaderStage {
             stage,
@@ -431,5 +433,6 @@ pub(crate) fn decode_compiled_stage(
         vs_outputs,
         ps_flat_inputs,
         workgroup_size,
+        uses_heap_guest_address,
     })
 }

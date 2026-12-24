@@ -219,6 +219,7 @@ fn make_flush_snapshot(
             global_va_write_epoch: 0,
             prev_digests: None,
             armed_runs: None,
+            diverged_pages: Vec::new(),
             runs: vec![BufferPageRun {
                 start_page: 0,
                 end_page: 1,

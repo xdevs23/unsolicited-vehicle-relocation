@@ -293,17 +293,19 @@ impl D3D12TablesHandle {
         })
     }
 
-    pub(crate) fn release_global_va_table_reservation(
+    pub(crate) fn release_global_va_table_reservations(
         &self,
         dev_handle: u64,
-        token: GlobalVaTableReleaseToken,
+        tokens: Vec<GlobalVaTableReleaseToken>,
     ) -> Result<(), D3D12XError> {
         self.ask(|reply| {
-            TablesMsg::Submit(Box::new(SubmitTablesMsg::ReleaseGlobalVaTableReservation {
-                dev_handle,
-                token,
-                reply,
-            }))
+            TablesMsg::Submit(Box::new(
+                SubmitTablesMsg::ReleaseGlobalVaTableReservations {
+                    dev_handle,
+                    tokens,
+                    reply,
+                },
+            ))
         })
     }
 

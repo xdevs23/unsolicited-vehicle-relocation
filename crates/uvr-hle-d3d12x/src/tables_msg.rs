@@ -283,9 +283,10 @@ pub(crate) struct SubmitCommitInput {
     pub(crate) alias_written_images: Vec<ImageHandle>,
     pub(crate) alias_refreshed_images: Vec<ImageHandle>,
     pub(crate) gpu_written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
-    pub(crate) global_va_table_reservation: Option<GlobalVaTableReservation>,
+    pub(crate) global_va_table_reservations: Vec<GlobalVaTableReservation>,
     pub(crate) buffer_stride_table_reservation: Option<BufferStrideTableReservation>,
     pub(crate) background_images: BackgroundImageReport,
+    pub(crate) page_store: Option<Arc<dyn PhysicalPageStore>>,
 }
 
 pub(crate) enum QueueTablesMsg {
@@ -390,9 +391,9 @@ pub(crate) enum SubmitTablesMsg {
         buffer: BufferHandle,
         reply: ReplySender<()>,
     },
-    ReleaseGlobalVaTableReservation {
+    ReleaseGlobalVaTableReservations {
         dev_handle: u64,
-        token: GlobalVaTableReleaseToken,
+        tokens: Vec<GlobalVaTableReleaseToken>,
         reply: ReplySender<()>,
     },
     ReleaseBufferStrideTableReservation {

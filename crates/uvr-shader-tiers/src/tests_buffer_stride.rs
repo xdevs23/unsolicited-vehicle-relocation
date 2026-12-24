@@ -133,6 +133,7 @@ fn buffer_stride_table_maps_to_set5_binding1_and_sets_pipeline_flag() {
         vs_outputs: Vec::new(),
         ps_flat_inputs: Vec::new(),
         workgroup_size: [64, 1, 1],
+        uses_heap_guest_address: false,
     };
     let Ok(layout_desc) = build_pipeline_layout_desc(
         &[&stage],

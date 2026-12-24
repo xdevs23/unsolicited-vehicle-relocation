@@ -337,7 +337,7 @@ pub fn lift_heap_fetch(
                 index: val,
                 uniformity: IndexUniformity::NonUniform,
             };
-            ctx.write_descriptor_words(block, reg, resource, shape);
+            ctx.write_descriptor_words(block, reg, resource, val, shape);
         }
     }
     Ok(())

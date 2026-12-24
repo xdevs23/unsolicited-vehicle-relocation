@@ -30,6 +30,8 @@ const NEXT_DESCRIPTOR: u8 = 16;
 const TABLE: u8 = 28;
 const LITERAL: u8 = 255;
 const DIM_2D: u8 = 1;
+const GUEST_ADDRESS_HIGH: u32 = 0x12;
+const GUEST_ADDRESS: u64 = ((GUEST_ADDRESS_HIGH as u64) << 32) | 0x3456_7800;
 
 fn export_sgprs(sgprs: [u8; 4], target: u8, last: bool) -> Vec<u32> {
     let mut words: Vec<u32> = (4u8..)
@@ -140,6 +142,7 @@ fn eval_with_env(
         IrOp::Extract { index, .. } => u64::from(image_size[usize::try_from(index).unwrap_or(0)]),
         IrOp::BufferByteLength { .. } => u64::from(buf_byte_len),
         IrOp::BufferStride { .. } => u64::from(buf_stride),
+        IrOp::BufferGuestAddress { .. } => GUEST_ADDRESS,
         ref other => panic!("unexpected {other:?} in descriptor evaluation"),
     }
 }
@@ -253,24 +256,24 @@ fn four_dword_and_eight_dword_buffer_descriptors_emit_real_stride_and_num_record
         );
         assert_eq!(
             exported_words::<4>(&module, [0; 4], 800, 80),
-            [80 << 16, 10, 0, 10],
+            [(80 << 16) | GUEST_ADDRESS_HIGH, 10, 0, 10],
             "{name} structured buffer"
         );
         assert_eq!(
             exported_words::<4>(&module, [0; 4], 800, 0),
-            [0, 800, 0, 800],
+            [GUEST_ADDRESS_HIGH, 800, 0, 800],
             "{name} raw buffer"
         );
         assert_eq!(
             exported_words::<4>(&module, [0; 4], 0, 0),
-            [0, 0, 0, 0],
+            [GUEST_ADDRESS_HIGH, 0, 0, 0],
             "{name} null buffer"
         );
     }
 }
 
 #[test]
-fn four_dword_buffer_descriptor_unused_or_low_bits_emit_no_queries() {
+fn four_dword_buffer_descriptor_address_bits_read_only_the_guest_address() {
     let mut low_bits =
         smem_soff(LOAD_DWORDS_4, DESCRIPTOR, TABLE, SMEM_SOFFSET_NULL, 0x40).to_vec();
     low_bits.extend([
@@ -283,7 +286,10 @@ fn four_dword_buffer_descriptor_unused_or_low_bits_emit_no_queries() {
         inst.op,
         IrOp::BufferByteLength { .. } | IrOp::BufferStride { .. }
     )));
-    assert_eq!(exported_words::<4>(&module, [0; 4], 800, 80), [0; 4]);
+    assert_eq!(
+        exported_words::<4>(&module, [0; 4], 800, 80),
+        [GUEST_ADDRESS_HIGH; 4]
+    );
 }
 
 #[test]

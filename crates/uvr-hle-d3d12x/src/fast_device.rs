@@ -79,10 +79,13 @@ fn fast_create_srv_or_uav(
     args: &[u64],
     is_uav: bool,
     live_guest_mem: bool,
-) -> ComCallOutcome {
+) -> Option<ComCallOutcome> {
     let Some(decoded) = decode_srv_or_uav_args(args, is_uav) else {
-        return com_ok(HRESULT_S_OK);
+        return Some(com_ok(HRESULT_S_OK));
     };
+    if decoded.acceleration_structure_va().is_some() {
+        return None;
+    }
     let views = tables.fast_views();
     let resource_meta = decoded.res_handle.and_then(|h| {
         views
@@ -91,20 +94,21 @@ fn fast_create_srv_or_uav(
     });
     let view = match resolve_srv_or_uav_view(&decoded, resource_meta, is_uav) {
         Ok(view) => view,
-        Err(outcome) => return outcome,
+        Err(outcome) => return Some(outcome),
     };
     if views.device(device_handle).is_none() {
-        return com_ok(HRESULT_S_OK);
+        return Some(com_ok(HRESULT_S_OK));
     }
     write_srv_or_uav_guest_mem(live_guest_mem, decoded.dest_cpu_handle, view);
-    match tables.tell(TablesMsg::PipelinedDevice(PipelinedDeviceOp::CbvSrvUav {
+    let told = tables.tell(TablesMsg::PipelinedDevice(PipelinedDeviceOp::CbvSrvUav {
         device_handle,
         dest_cpu_handle: decoded.dest_cpu_handle,
         view,
-    })) {
+    }));
+    Some(match told {
         Ok(()) => com_ok(HRESULT_S_OK),
         Err(err) => com_err(&err),
-    }
+    })
 }
 
 fn fast_create_sampler(
@@ -145,8 +149,8 @@ pub(crate) fn try_fast_device(
         return Some(ComInvokeOutcome::Completed(outcome));
     }
     let outcome = match slot {
-        18 => fast_create_srv_or_uav(tables, handle, args, false, ctx.has_host_allocator),
-        19 => fast_create_srv_or_uav(tables, handle, args, true, ctx.has_host_allocator),
+        18 => fast_create_srv_or_uav(tables, handle, args, false, ctx.has_host_allocator)?,
+        19 => fast_create_srv_or_uav(tables, handle, args, true, ctx.has_host_allocator)?,
         20 => fast_create_rtv_or_dsv(tables, handle, args, false),
         21 => fast_create_rtv_or_dsv(tables, handle, args, true),
         22 | 61 => fast_create_sampler(

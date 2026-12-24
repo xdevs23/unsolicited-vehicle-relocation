@@ -9,7 +9,8 @@ pub const BUFFER_STRIDE_TABLE_BINDING: u32 = 1;
 
 pub const BUFFER_STRIDE_TABLE_ZERO_DWORD: u32 = 0;
 pub const BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD: u32 = 1;
-pub const BUFFER_STRIDE_TABLE_HEADER_DWORDS: u32 = 2;
+pub const BUFFER_STRIDE_TABLE_GUEST_ADDRESS_BASE_DWORD: u32 = 2;
+pub const BUFFER_STRIDE_TABLE_HEADER_DWORDS: u32 = 3;
 pub const BUFFER_STRIDE_TABLE_HEADER_BYTES: usize =
     (BUFFER_STRIDE_TABLE_HEADER_DWORDS as usize) * 4;
 
@@ -18,16 +19,31 @@ pub const BUFFER_STRIDE_TABLE_LANE_MIN_GROUP_DWORD: u32 = 1;
 pub const BUFFER_STRIDE_TABLE_LANE_GROUP_LEN_DWORD: u32 = 2;
 pub const BUFFER_STRIDE_TABLE_LANE_DWORDS: u32 = 3;
 
+pub const BUFFER_STRIDE_TABLE_GUEST_ADDRESS_DWORDS: u32 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct BufferStrideTableEntry {
     pub binding: u32,
     pub element: BufferElement,
+    pub guest_address: u64,
 }
 
 impl BufferStrideTableEntry {
     #[must_use]
     pub const fn new(binding: u32, element: BufferElement) -> Self {
-        Self { binding, element }
+        Self {
+            binding,
+            element,
+            guest_address: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_guest_address(self, guest_address: u64) -> Self {
+        Self {
+            guest_address,
+            ..self
+        }
     }
 }
 
@@ -56,6 +72,7 @@ pub fn pack_buffer_stride_table(entries: &[BufferStrideTableEntry]) -> Option<Ve
         .ok()?
         .checked_add(dir_dwords)?;
 
+    let payload_start = total_dwords;
     let mut lane_bases: Vec<(u32, u32, u32)> = Vec::new();
     lane_bases.try_reserve(lane_count_usize).ok()?;
     for bounds in lane_bounds.iter().take(lane_count_usize) {
@@ -69,11 +86,24 @@ pub fn pack_buffer_stride_table(entries: &[BufferStrideTableEntry]) -> Option<Ve
         }
     }
 
+    let address_dwords = usize::try_from(BUFFER_STRIDE_TABLE_GUEST_ADDRESS_DWORDS).ok()?;
+    let address_base = entries
+        .iter()
+        .any(|entry| entry.guest_address != 0)
+        .then_some(total_dwords);
+    if address_base.is_some() {
+        total_dwords = (total_dwords - payload_start)
+            .checked_mul(address_dwords)
+            .and_then(|dwords| total_dwords.checked_add(dwords))?;
+    }
+
     let mut words = Vec::new();
     words.try_reserve(total_dwords).ok()?;
     words.resize(total_dwords, 0u32);
     words[usize::try_from(BUFFER_STRIDE_TABLE_ZERO_DWORD).ok()?] = 0;
     words[usize::try_from(BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD).ok()?] = lane_count;
+    words[usize::try_from(BUFFER_STRIDE_TABLE_GUEST_ADDRESS_BASE_DWORD).ok()?] =
+        u32::try_from(address_base.unwrap_or(0)).ok()?;
 
     let hdr_dwords = usize::try_from(BUFFER_STRIDE_TABLE_HEADER_DWORDS).ok()?;
     let lane_dwords = usize::try_from(BUFFER_STRIDE_TABLE_LANE_DWORDS).ok()?;
@@ -92,6 +122,12 @@ pub fn pack_buffer_stride_table(entries: &[BufferStrideTableEntry]) -> Option<Ve
         let rel = group.checked_sub(min_group)?;
         let word_idx = usize::try_from(base.checked_add(rel)?).ok()?;
         words[word_idx] = entry.element.pack();
+        if let Some(address_base) = address_base {
+            let address_idx = address_base + (word_idx - payload_start) * address_dwords;
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = entry.guest_address.to_le_bytes();
+            words[address_idx] = u32::from_le_bytes([b0, b1, b2, b3]);
+            words[address_idx + 1] = u32::from_le_bytes([b4, b5, b6, b7]);
+        }
     }
 
     let total_bytes = total_dwords.checked_mul(4)?;
@@ -106,8 +142,9 @@ pub fn pack_buffer_stride_table(entries: &[BufferStrideTableEntry]) -> Option<Ve
 const _: () = {
     assert!(BUFFER_STRIDE_TABLE_ZERO_DWORD == 0);
     assert!(BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD == 1);
-    assert!(BUFFER_STRIDE_TABLE_HEADER_DWORDS == 2);
-    assert!(BUFFER_STRIDE_TABLE_HEADER_BYTES == 8);
+    assert!(BUFFER_STRIDE_TABLE_GUEST_ADDRESS_BASE_DWORD == 2);
+    assert!(BUFFER_STRIDE_TABLE_HEADER_DWORDS == 3);
+    assert!(BUFFER_STRIDE_TABLE_HEADER_BYTES == 12);
     assert!(BUFFER_STRIDE_TABLE_LANE_DWORDS == 3);
     assert!(DESCRIPTOR_BINDING_PARAM_STRIDE > 0);
 };

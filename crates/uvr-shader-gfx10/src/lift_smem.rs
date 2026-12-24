@@ -56,7 +56,13 @@ fn try_lift_smem_descriptor_fetch(
                         .write_reg(RegKey::Sgpr(reg.wrapping_add(lane)), block, zero);
                 }
                 if let Some(shape) = descriptor_fetch_shape(slot_dwords, dwords) {
-                    ctx.write_descriptor_words(block, reg, ResourceRef::Binding(binding), shape);
+                    ctx.write_descriptor_words(
+                        block,
+                        reg,
+                        ResourceRef::Binding(binding),
+                        val,
+                        shape,
+                    );
                 }
             }
         }

@@ -40,10 +40,12 @@ mod descriptor_flow_meet;
 mod descriptor_flow_resolve;
 mod descriptor_flow_shortcircuit;
 mod descriptor_flow_vgpr;
+mod descriptor_index_uses;
 mod descriptor_track;
 mod image_descriptor_demand;
 mod image_descriptor_dims;
 mod image_descriptor_fields;
+mod image_descriptor_word_emitter;
 mod image_descriptor_words;
 mod inline_sampler;
 mod ir_dce;
@@ -62,6 +64,8 @@ mod lift_buffer_format;
 mod lift_buffer_format_static;
 mod lift_bvh;
 mod lift_bvh_intersect;
+mod lift_bvh_node;
+mod lift_bvh_word1;
 mod lift_cfg;
 mod lift_dispatch;
 mod lift_dpp;
@@ -132,6 +136,18 @@ mod tests_buffer_format;
 mod tests_buffer_idxen;
 #[cfg(test)]
 mod tests_bvh;
+#[cfg(test)]
+mod tests_bvh_audit;
+#[cfg(test)]
+mod tests_bvh_descriptor;
+#[cfg(test)]
+mod tests_bvh_fetched;
+#[cfg(test)]
+mod tests_bvh_nodes;
+#[cfg(test)]
+mod tests_bvh_support;
+#[cfg(test)]
+mod tests_bvh_word1;
 #[cfg(test)]
 mod tests_cfg;
 #[cfg(test)]

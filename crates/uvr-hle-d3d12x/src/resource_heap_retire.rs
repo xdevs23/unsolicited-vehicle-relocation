@@ -232,7 +232,10 @@ pub(crate) fn evict_destroyed_resource_from_heaps(
         let Some(heap) = tables.descriptor_heaps.get_mut(&heap_handle) else {
             continue;
         };
-        cleared_any_slot |= heap.decoded_guest_slots.remove(&slot_idx).is_some();
+        if heap.decoded_guest_slots.remove(&slot_idx).is_some() {
+            cleared_any_slot = true;
+            heap.note_decoded_guest_slots_changed();
+        }
         clear_slot_secondary_indices(heap, slot_idx);
         evict_set_key(&mut heap.pending_uma_image_resources, &resource_handle);
         if let Some(off) = usize::try_from(slot_idx)
@@ -452,6 +455,7 @@ pub(super) fn clear_all_decoded_slots(
 ) {
     if !heap.decoded_guest_slots.is_empty() {
         *heap_topology_epoch = heap_topology_epoch.wrapping_add(1);
+        heap.note_decoded_guest_slots_changed();
     }
     for (slot_idx, desc) in heap.decoded_guest_slots.drain() {
         if let Some(res_h) = descriptor_resource_handle(desc) {

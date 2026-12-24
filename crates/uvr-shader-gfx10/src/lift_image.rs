@@ -6,7 +6,7 @@ use uvr_shader_core::{
 };
 
 use crate::decoder::Gfx10InstKind;
-use crate::descriptor_track::mimg_srsrc_dwords;
+use crate::descriptor_track::{mimg_is_bvh_intersect, mimg_srsrc_dwords};
 use crate::lift::LiftContext;
 use crate::lift_atomic::lift_mimg_atomic;
 use crate::lift_bindings::ResourceChoices;
@@ -20,7 +20,6 @@ use crate::lift_mimg_operands::{
 use crate::mimg_operands::{
     MimgAddressLayout, image_dim_from_mimg, mimg_address_layout, mimg_data_access,
 };
-use crate::opcodes::{MIMG_OP_IMAGE_BVH_INTERSECT_RAY, MIMG_OP_IMAGE_BVH64_INTERSECT_RAY};
 use crate::ssa::RegKey;
 
 pub struct MimgArgs<'a> {
@@ -185,22 +184,17 @@ pub fn lift_mimg(
     args: &MimgArgs<'_>,
     pc: usize,
 ) -> Result<(), ShaderError> {
+    if mimg_is_bvh_intersect(args.op) {
+        return lift_mimg_bvh_intersect_ray(ctx, cur_block, args, pc);
+    }
     let srsrc_dwords = mimg_srsrc_dwords(args.op, args.r128);
     let dim = image_dim_from_mimg(args.dim);
     let texture = ctx.resolve_resource(*cur_block, pc, args.srsrc, srsrc_dwords)?;
-    if (args.dim & 0x7) == 3
-        && !matches!(
-            args.op,
-            MIMG_OP_IMAGE_BVH_INTERSECT_RAY | MIMG_OP_IMAGE_BVH64_INTERSECT_RAY
-        )
-    {
+    if (args.dim & 0x7) == 3 {
         ctx.image_descriptor_words.record_cube_resource(&texture);
     }
 
     match args.op {
-        MIMG_OP_IMAGE_BVH_INTERSECT_RAY | MIMG_OP_IMAGE_BVH64_INTERSECT_RAY => {
-            lift_mimg_bvh_intersect_ray(ctx, cur_block, args, &texture)?;
-        }
         0x00 | 0x01 | 0x80 => {
             lift_mimg_load(ctx, cur_block, args, &texture, dim, pc)?;
         }

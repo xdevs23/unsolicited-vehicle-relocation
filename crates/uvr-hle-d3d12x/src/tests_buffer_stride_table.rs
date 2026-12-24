@@ -304,13 +304,7 @@ fn sync_buffer_stride_table_rejects_non_bind_op_index() {
     let mut dt = DirectTables::new();
     let dev = dt.create_device(Some(&backend), None);
     let mut batch = BufferStrideBatch::new(4);
-    batch.record_bind(
-        0,
-        &[BufferStrideTableEntry {
-            binding: 0,
-            element: raw_element(16),
-        }],
-    );
+    batch.record_bind(0, &[BufferStrideTableEntry::new(0, raw_element(16))]);
     let mut ops = vec![RecordedGpuOp::EndRendering];
     let mut flushes = Vec::new();
     let res = sync_buffer_stride_table(&mut dt.tables, dev.handle, batch, &mut ops, &mut flushes);
@@ -441,7 +435,7 @@ fn dispatch_submission_binds_sorted_deduped_stride_table_only_when_pipeline_uses
             BufferNumericFormat::Unorm
         ))
     );
-    assert_eq!(decode_stride_slice(packed, off2, len2), vec![0, 0]);
+    assert_eq!(decode_stride_slice(packed, off2, len2), vec![0, 0, 0]);
 
     if let Some(reservation) = prepared.buffer_stride_table_reservation {
         assert!(

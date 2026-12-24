@@ -5,13 +5,13 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    BufferHandle, ContentDigest, GraphicsDevice, ImageHandle, PipelineStateDescriptor, PixelFormat,
-    ResourceHeapSetHandle, ResourceHeapSlot, RootArgumentLayout, SamplerDesc, SamplerHeapSetHandle,
-    SubmissionTicket,
+    BufferHandle, ContentDigest, GlobalVaTableEntry, GraphicsDevice, ImageHandle,
+    PipelineStateDescriptor, PixelFormat, ResourceHeapSetHandle, ResourceHeapSlot,
+    RootArgumentLayout, SamplerDesc, SamplerHeapSetHandle, SubmissionTicket,
 };
 use uvr_guest_mem::GuestBuffer;
 
-use crate::abi::{D3D12DescriptorHeapDesc, D3D12QueryHeapDesc};
+use crate::abi::{D3D12DescriptorHeapDesc, D3D12HeapDesc, D3D12QueryHeapDesc};
 pub use crate::buffer_sync_state::BufferSyncState;
 use crate::error::D3D12XError;
 use crate::fast_views::FenceAtomicState;
@@ -127,6 +127,13 @@ pub struct RootSignatureState {
     pub static_samplers: Vec<(u32, SamplerDesc)>,
 }
 
+#[derive(Clone)]
+pub struct HeapGuestAddressCache {
+    pub generation: u64,
+    pub entries: Arc<[GlobalVaTableEntry]>,
+    pub rebuilds: u64,
+}
+
 pub struct DescriptorHeapState {
     pub meta: ObjectMeta,
     pub device_handle: u64,
@@ -144,6 +151,8 @@ pub struct DescriptorHeapState {
     pub image_to_synced_slots: HashMap<ImageHandle, HashSet<u32>>,
     pub raw_heap_shadow: Vec<u8>,
     pub decoded_guest_slots: HashMap<u32, CbvSrvUavDescriptor>,
+    pub decoded_guest_slots_generation: u64,
+    pub guest_address_cache: Option<HeapGuestAddressCache>,
     pub explicit_null_slots: HashSet<u32>,
     pub uav_image_slots: HashMap<u32, u64>,
     pub uav_image_stencil_slots: HashSet<u32>,
@@ -190,6 +199,8 @@ impl DescriptorHeapState {
             image_to_synced_slots: HashMap::new(),
             raw_heap_shadow: Vec::new(),
             decoded_guest_slots: HashMap::new(),
+            decoded_guest_slots_generation: 0,
+            guest_address_cache: None,
             explicit_null_slots: HashSet::new(),
             uav_image_slots: HashMap::new(),
             uav_image_stencil_slots: HashSet::new(),
@@ -208,6 +219,10 @@ impl DescriptorHeapState {
             raw_heap_wp_epoch: None,
             last_unresolved_retry_va_gen: 0,
         }
+    }
+
+    pub(crate) const fn note_decoded_guest_slots_changed(&mut self) {
+        self.decoded_guest_slots_generation = self.decoded_guest_slots_generation.wrapping_add(1);
     }
 
     pub(crate) fn uav_image_target(&self, slot_idx: u32) -> Option<(u64, Option<PixelFormat>)> {
@@ -247,6 +262,13 @@ impl Drop for DescriptorHeapState {
             }
         }
     }
+}
+
+pub struct HeapState {
+    pub meta: ObjectMeta,
+    pub device_handle: u64,
+    pub desc: D3D12HeapDesc,
+    pub base_va: u64,
 }
 
 pub struct PipelineState {

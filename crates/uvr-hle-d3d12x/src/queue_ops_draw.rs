@@ -11,6 +11,7 @@ use uvr_gfx_core::{
 
 use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
+use crate::global_va_table::GlobalVaTableBindings;
 use crate::image_binding_resolve::ImageWriteOverlay;
 use crate::queue_ops::{ActiveRenderPass, build_rendering_pass};
 use crate::queue_ops_descriptors::{DescriptorWriteInputs, build_descriptor_writes};
@@ -28,7 +29,7 @@ pub(crate) struct DrawTranslateCtx<'a> {
     pub dev_handle: u64,
     pub uma_staging: Option<UmaStagingView<'a>>,
     pub pooled_raw_uma: &'a PooledRawUmaBindings,
-    pub global_va_table: Option<(BufferHandle, u64)>,
+    pub global_va_table: Option<&'a GlobalVaTableBindings>,
     pub live_guest_mem: bool,
     pub write_overlay: Option<&'a ImageWriteOverlay>,
 }
@@ -143,7 +144,10 @@ fn build_root_descriptor_writes(
     let uses_sampler_heap = flag(|d| &d.pipeline_uses_sampler_heap);
     let uses_resource_heap = flag(|d| &d.pipeline_uses_resource_heap);
     let global_va_table = flag(|d| &d.pipeline_uses_global_va_table)
-        .then_some(ctx.global_va_table)
+        .then(|| {
+            ctx.global_va_table
+                .and_then(|tables| tables.for_heap(inputs.bound_resource_heap))
+        })
         .flatten();
     let uses_buffer_stride_table = flag(|d| &d.pipeline_uses_buffer_stride_table);
     let (writes, strides) = build_descriptor_writes(

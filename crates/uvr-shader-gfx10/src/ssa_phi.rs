@@ -73,6 +73,15 @@ impl PhiStore {
             .is_some_and(|(b_idx, p_idx)| self.block_phis[b_idx][p_idx].alive)
     }
 
+    #[must_use]
+    pub fn phi_slot_info(&self, val: ValueId) -> Option<(usize, &[(BlockId, ValueId)])> {
+        let resolved = self.resolve(val);
+        let (b_idx, p_idx) =
+            val_idx(resolved).and_then(|i| self.phi_loc.get(i).copied().flatten())?;
+        let slot = &self.block_phis[b_idx][p_idx];
+        slot.alive.then_some((b_idx, slot.incoming.as_slice()))
+    }
+
     pub fn record_phi(&mut self, b_idx: usize, id: ValueId, ty: IrType) {
         let p_idx = self.block_phis[b_idx].len();
         self.block_phis[b_idx].push(PhiSlot {

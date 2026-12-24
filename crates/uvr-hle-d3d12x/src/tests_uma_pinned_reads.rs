@@ -224,6 +224,7 @@ fn remap_between_submit_snapshot_and_dirty_resolve_is_uploaded_on_next_submit() 
                 global_va_write_epoch: 0,
                 prev_digests: sync.map(|s| Arc::clone(&s.page_digests)),
                 armed_runs: sync.map(|s| Arc::clone(&s.armed_runs)),
+                diverged_pages: Vec::new(),
                 runs: vec![BufferPageRun {
                     start_page: 0,
                     end_page: TILE_BYTES / BUFFER_SYNC_PAGE_SIZE,

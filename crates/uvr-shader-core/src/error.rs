@@ -51,6 +51,14 @@ pub enum IrErrorKind {
         pc: usize,
         base_sgpr: u8,
     },
+    UnresolvedBvhDescriptor {
+        pc: usize,
+        base_sgpr: u8,
+    },
+    UnsupportedBvhBoxGrow {
+        pc: usize,
+        base_sgpr: u8,
+    },
     DescriptorBindingOverflow,
     InvalidRootConstantParameter {
         parameter: u32,
@@ -197,29 +205,28 @@ fn fmt_code_data_error(
     }
 }
 
-fn fmt_ir_error(f: &mut fmt::Formatter<'_>, block: BlockId, reason: IrErrorKind) -> fmt::Result {
+fn fmt_ir_error(
+    f: &mut fmt::Formatter<'_>,
+    BlockId(block): BlockId,
+    reason: IrErrorKind,
+) -> fmt::Result {
     match reason {
-        IrErrorKind::MissingTerminator => write!(f, "IR block {} is missing a terminator", block.0),
+        IrErrorKind::MissingTerminator => write!(f, "IR block {block} is missing a terminator"),
         IrErrorKind::UndefinedValue { value_id } => {
-            write!(
-                f,
-                "IR block {} references undefined value %{value_id}",
-                block.0
-            )
+            write!(f, "IR block {block} references undefined value %{value_id}")
         }
-        IrErrorKind::TypeMismatch => write!(f, "IR type mismatch in block {}", block.0),
+        IrErrorKind::TypeMismatch => write!(f, "IR type mismatch in block {block}"),
         IrErrorKind::InvalidBranchTarget { target_block } => {
             write!(
                 f,
-                "IR block {} branches to unknown block {}",
-                block.0, target_block.0
+                "IR block {block} branches to unknown block {}",
+                target_block.0
             )
         }
         IrErrorKind::IrreducibleControlFlow => {
             write!(
                 f,
-                "IR block {} participates in irreducible control flow",
-                block.0
+                "IR block {block} participates in irreducible control flow"
             )
         }
         IrErrorKind::UnsupportedWaveSize {
@@ -229,73 +236,73 @@ fn fmt_ir_error(f: &mut fmt::Formatter<'_>, block: BlockId, reason: IrErrorKind)
         } => {
             write!(
                 f,
-                "unsupported wave size {requested} in block {} (supported {min_supported}..={max_supported})",
-                block.0
+                "unsupported wave size {requested} in block {block} (supported {min_supported}..={max_supported})"
             )
         }
         IrErrorKind::ConflictingDescriptorSource { pc, base_sgpr } => {
             write!(
                 f,
-                "conflicting descriptor source for s{base_sgpr} at pc 0x{pc:x} in block {}",
-                block.0
+                "conflicting descriptor source for s{base_sgpr} at pc 0x{pc:x} in block {block}"
+            )
+        }
+        IrErrorKind::UnresolvedBvhDescriptor { pc, base_sgpr } => {
+            write!(
+                f,
+                "s{base_sgpr} at pc 0x{pc:x} holds no resolvable acceleration structure descriptor in block {block}"
+            )
+        }
+        IrErrorKind::UnsupportedBvhBoxGrow { pc, base_sgpr } => {
+            write!(
+                f,
+                "s{base_sgpr} at pc 0x{pc:x} sets unsupported non-zero BVH box_grow_value in block {block}"
             )
         }
         IrErrorKind::DescriptorBindingOverflow => {
-            write!(f, "descriptor binding space overflow in block {}", block.0)
+            write!(f, "descriptor binding space overflow in block {block}")
         }
         IrErrorKind::InvalidRootConstantParameter { parameter } => {
             write!(
                 f,
-                "invalid root constant parameter {parameter} in block {}",
-                block.0
+                "invalid root constant parameter {parameter} in block {block}"
             )
         }
         IrErrorKind::InvalidDescriptorTableParameter { parameter } => {
             write!(
                 f,
-                "invalid descriptor table parameter {parameter} in block {}",
-                block.0
+                "invalid descriptor table parameter {parameter} in block {block}"
             )
         }
         IrErrorKind::InvalidRootDescriptorParameter { parameter } => {
             write!(
                 f,
-                "invalid root descriptor parameter {parameter} in block {}",
-                block.0
+                "invalid root descriptor parameter {parameter} in block {block}"
             )
         }
         IrErrorKind::InvalidDescriptorTableSlot { parameter, slot } => {
             write!(
                 f,
-                "invalid descriptor table slot {slot} for parameter {parameter} in block {}",
-                block.0
+                "invalid descriptor table slot {slot} for parameter {parameter} in block {block}"
             )
         }
         IrErrorKind::InvalidDescriptorTableOffset { offset } => {
             write!(
                 f,
-                "invalid descriptor table offset {offset} in block {}",
-                block.0
+                "invalid descriptor table offset {offset} in block {block}"
             )
         }
         IrErrorKind::InvalidSamplerHeapOffset { offset } => {
-            write!(
-                f,
-                "unaligned sampler heap offset {offset} in block {}",
-                block.0
-            )
+            write!(f, "unaligned sampler heap offset {offset} in block {block}")
         }
         IrErrorKind::InvalidResourceHeapOffset { offset } => {
             write!(
                 f,
-                "unaligned resource heap offset {offset} in block {}",
-                block.0
+                "unaligned resource heap offset {offset} in block {block}"
             )
         }
         IrErrorKind::ScalarReadOfDescriptorHandle => {
-            write!(f, "scalar read of descriptor handle in block {}", block.0)
+            write!(f, "scalar read of descriptor handle in block {block}")
         }
-        IrErrorKind::CodeData(reason) => fmt_code_data_error(f, block, reason),
+        IrErrorKind::CodeData(reason) => fmt_code_data_error(f, BlockId(block), reason),
     }
 }
 

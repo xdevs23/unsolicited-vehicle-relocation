@@ -210,7 +210,7 @@ pub(crate) fn commit_raw_uma_heap_spans_on_tables(
         let buffer_sync = &dev.buffer_sync;
         let evicted = dev
             .raw_uma_heap_buffers
-            .evict_lru_bound_only(cap, |buf| !buffer_has_gpu_only_contents(buffer_sync, buf));
+            .evict_lru_bound_only(cap, |buf| buffer_has_gpu_only_contents(buffer_sync, buf));
         release_evicted_raw_uma_buffers(tables, dev_handle, &evicted);
         redundant.extend(evicted);
     }

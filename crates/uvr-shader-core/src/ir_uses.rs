@@ -215,7 +215,9 @@ fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
             visit_resource_ref(*buffer, visit);
             visit(*byte_offset);
         }
-        IrOp::BufferStride { buffer, .. } | IrOp::BufferByteLength { buffer } => {
+        IrOp::BufferStride { buffer, .. }
+        | IrOp::BufferByteLength { buffer }
+        | IrOp::BufferGuestAddress { buffer } => {
             visit_resource_ref(*buffer, visit);
         }
         IrOp::BufferStore {
@@ -364,17 +366,14 @@ impl IrOp {
                     visit(elem);
                 }
             }
-            Self::Phi { incoming } => {
-                for &(_, val) in incoming {
-                    visit(val);
-                }
-            }
+            Self::Phi { incoming } => incoming.iter().for_each(|&(_, val)| visit(val)),
             Self::BufferLoad { .. }
             | Self::BufferFormatLoad { .. }
             | Self::BufferFormatStore { .. }
             | Self::BufferMaskedStore { .. }
             | Self::BufferStride { .. }
             | Self::BufferByteLength { .. }
+            | Self::BufferGuestAddress { .. }
             | Self::StoreOutput { .. }
             | Self::StoreBuiltIn { .. }
             | Self::StoreMeshPosition { .. }

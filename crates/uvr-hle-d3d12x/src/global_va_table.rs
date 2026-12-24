@@ -2,17 +2,18 @@
 
 #[path = "global_va_table_pool.rs"]
 mod pool;
+#[path = "global_va_table_sources.rs"]
+mod sources;
 #[path = "global_va_table_spans.rs"]
 mod spans;
 
 use std::borrow::Cow;
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    BufferHandle, ContentDigest, DrawVariantKey, GpuFeatureFlags, GraphicsDevice,
-    RootArgumentLayout,
+    BufferHandle, ContentDigest, DrawVariantKey, GlobalVaTableEntry, GpuFeatureFlags,
+    GraphicsDevice, RootArgumentLayout,
 };
 use uvr_runtime_core::UmaUploadSource;
 
@@ -20,11 +21,12 @@ pub(crate) use self::pool::{
     GlobalVaTableReleaseToken, GlobalVaTableReservation, GlobalVaTableReservationGuard,
     GlobalVaTableState, destroy_global_va_table_buffers,
 };
-pub(crate) use self::spans::{
-    GlobalVaSpan, GlobalVaSpanPriority, MIN_GLOBAL_VA_SPAN_BYTES, global_va_table_byte_size,
-    normalize_global_va_spans, overlay_staging_spans_onto_base, pack_global_va_table,
+use self::sources::{collect_staging_global_va_spans, ensure_cached_base_entries};
+use self::spans::{
+    global_va_table_byte_size, overlay_staging_spans_onto_base, pack_global_va_table,
 };
 use crate::error::D3D12XError;
+use crate::guest_address::cached_heap_slot_entries;
 use crate::queue_flush::PersistentFlushJob;
 use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::state::{
@@ -36,8 +38,28 @@ use crate::uma_upload_metrics::FlushAttribution;
 
 const MIN_RAW_GLOBAL_VA: u64 = 0x1_0000;
 
+#[derive(Default)]
+pub(crate) struct GlobalVaTableBindings {
+    pub default: Option<(BufferHandle, u64)>,
+    pub by_heap: BTreeMap<u64, (BufferHandle, u64)>,
+}
+
+impl GlobalVaTableBindings {
+    #[must_use]
+    pub(crate) const fn is_active(&self) -> bool {
+        self.default.is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn for_heap(&self, heap: Option<u64>) -> Option<(BufferHandle, u64)> {
+        heap.and_then(|handle| self.by_heap.get(&handle).copied())
+            .or(self.default)
+    }
+}
+
 pub(crate) struct GlobalVaTableSync {
-    pub reservation: Option<GlobalVaTableReservation>,
+    pub reservations: Vec<GlobalVaTableReservation>,
+    pub bindings: GlobalVaTableBindings,
     pub retired_buffers: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
 }
 
@@ -60,9 +82,29 @@ pub(crate) fn pipeline_uses_global_va_table(
         .unwrap_or(false)
 }
 
+#[must_use]
+pub(crate) fn pipeline_uses_heap_guest_address(
+    tables: &ObjectTables,
+    dev_handle: u64,
+    digest: ContentDigest,
+    variant: &DrawVariantKey,
+) -> bool {
+    let Some(dev) = tables.devices.get(&dev_handle) else {
+        return false;
+    };
+    let Some(pipeline) = dev.resolved_pipelines.get(&(digest, variant.clone())) else {
+        return false;
+    };
+    dev.pipeline_uses_heap_guest_address
+        .get(pipeline)
+        .copied()
+        .unwrap_or(false)
+}
+
 struct PipelineConstantsRef<'a> {
     digest: ContentDigest,
     variant: &'a DrawVariantKey,
+    resource_heap: Option<u64>,
     root_signature: Option<u64>,
     pso_layout: Option<&'a RootArgumentLayout>,
     constants: &'a [u32],
@@ -76,6 +118,7 @@ fn pipeline_constants_for_op(op: &RecordedCmdOp) -> Option<PipelineConstantsRef<
         | RecordedCmdOp::DispatchMesh { state, .. } => Some(PipelineConstantsRef {
             digest: state.pipeline_digest,
             variant: &state.variant,
+            resource_heap: state.bound_resource_heap,
             root_signature: state.root_signature,
             pso_layout: state.pso_descriptor.root_argument_layout.as_ref(),
             constants: &state.root_constants,
@@ -84,6 +127,7 @@ fn pipeline_constants_for_op(op: &RecordedCmdOp) -> Option<PipelineConstantsRef<
         RecordedCmdOp::Dispatch(state) => Some(PipelineConstantsRef {
             digest: state.pipeline_digest,
             variant: &state.variant,
+            resource_heap: state.bound_resource_heap,
             root_signature: state.root_signature,
             pso_layout: state.pso_root_layout.as_ref(),
             constants: &state.root_constants,
@@ -93,6 +137,7 @@ fn pipeline_constants_for_op(op: &RecordedCmdOp) -> Option<PipelineConstantsRef<
             RecordedIndirectTarget::Graphics(state) => Some(PipelineConstantsRef {
                 digest: state.pipeline_digest,
                 variant: &state.variant,
+                resource_heap: state.bound_resource_heap,
                 root_signature: state.root_signature,
                 pso_layout: state.pso_descriptor.root_argument_layout.as_ref(),
                 constants: &state.root_constants,
@@ -101,6 +146,7 @@ fn pipeline_constants_for_op(op: &RecordedCmdOp) -> Option<PipelineConstantsRef<
             RecordedIndirectTarget::Compute(state) => Some(PipelineConstantsRef {
                 digest: state.pipeline_digest,
                 variant: &state.variant,
+                resource_heap: state.bound_resource_heap,
                 root_signature: state.root_signature,
                 pso_layout: state.pso_root_layout.as_ref(),
                 constants: &state.root_constants,
@@ -122,6 +168,24 @@ pub(crate) fn recorded_ops_use_global_va_table(
             pipeline_uses_global_va_table(tables, dev_handle, info.digest, info.variant)
         })
     })
+}
+
+#[must_use]
+pub(crate) fn heaps_of_heap_guest_address_pipelines(
+    tables: &ObjectTables,
+    dev_handle: u64,
+    recorded_ops: &[RecordedCmdOp],
+) -> BTreeSet<u64> {
+    recorded_ops
+        .iter()
+        .filter_map(pipeline_constants_for_op)
+        .filter(|info| {
+            info.resource_heap.is_some()
+                && pipeline_uses_global_va_table(tables, dev_handle, info.digest, info.variant)
+                && pipeline_uses_heap_guest_address(tables, dev_handle, info.digest, info.variant)
+        })
+        .filter_map(|info| info.resource_heap)
+        .collect()
 }
 
 fn resolve_constants_for_scan<'a>(
@@ -192,130 +256,14 @@ pub(crate) fn collect_raw_uma_global_va_candidates(
     let mut raw_vas = BTreeSet::new();
     for va in collect_global_va_root_constant_vas(tables, dev_handle, recorded_ops) {
         let aligned = va & !3u64;
-        if aligned >= MIN_RAW_GLOBAL_VA && dev.va_map.resolve(va).is_none() {
+        if aligned >= MIN_RAW_GLOBAL_VA
+            && dev.va_map.resolve(va).is_none()
+            && dev.raw_uma_heap_buffers.resolve_span(aligned, 4).is_none()
+        {
             raw_vas.extend([aligned]);
         }
     }
     raw_vas
-}
-
-fn push_staging_span(
-    spans: &mut Vec<GlobalVaSpan>,
-    staging_bda: u64,
-    guest_va: u64,
-    staging_offset: u64,
-    byte_len: u64,
-    tier: u8,
-) {
-    if guest_va == 0 || byte_len < MIN_GLOBAL_VA_SPAN_BYTES {
-        return;
-    }
-    let (Some(guest_end), Some(host_addr)) = (
-        guest_va.checked_add(byte_len),
-        staging_bda.checked_add(staging_offset),
-    ) else {
-        return;
-    };
-    let host_delta = host_addr.wrapping_sub(guest_va);
-    if !host_delta.is_multiple_of(4) {
-        return;
-    }
-    spans.push(GlobalVaSpan {
-        guest_start: guest_va,
-        guest_end,
-        host_delta,
-        priority: GlobalVaSpanPriority::Staging(tier),
-    });
-}
-
-fn resolve_buffer_bda(
-    cache: &mut HashMap<BufferHandle, u64>,
-    gpu_dev: &dyn GraphicsDevice,
-    buf: BufferHandle,
-) -> Option<u64> {
-    match cache.entry(buf) {
-        Entry::Occupied(entry) => Some(*entry.get()),
-        Entry::Vacant(slot) => {
-            let bda = gpu_dev.buffer_device_address(buf).ok()?;
-            Some(*slot.insert(bda))
-        }
-    }
-}
-
-fn ensure_cached_base_entries(dev: &mut DeviceState, gpu_dev: &dyn GraphicsDevice) -> u64 {
-    let va_gen = dev.va_map.generation();
-    if dev.global_va_table.cached_base_entries(va_gen).is_some() {
-        return va_gen;
-    }
-    let mut spans = Vec::new();
-    for (entry, is_committed) in dev.va_map.all_entries() {
-        let Some(buf) = entry.buffer else {
-            continue;
-        };
-        if entry.base_va == 0 || entry.size < MIN_GLOBAL_VA_SPAN_BYTES {
-            continue;
-        }
-        let Some(guest_end) = entry.base_va.checked_add(entry.size) else {
-            continue;
-        };
-        let Some(host_bda) = resolve_buffer_bda(&mut dev.buffer_bda_cache, gpu_dev, buf) else {
-            continue;
-        };
-        let host_delta = host_bda.wrapping_sub(entry.base_va);
-        if !host_delta.is_multiple_of(4) {
-            continue;
-        }
-        spans.push(GlobalVaSpan {
-            guest_start: entry.base_va,
-            guest_end,
-            host_delta,
-            priority: GlobalVaSpanPriority::VaMap {
-                is_committed,
-                base_va: entry.base_va,
-                resource_handle: entry.resource_handle,
-            },
-        });
-    }
-    let base_entries = normalize_global_va_spans(&spans);
-    dev.global_va_table
-        .set_cached_base_entries(va_gen, base_entries);
-    va_gen
-}
-
-fn collect_staging_global_va_spans(
-    dev: &mut DeviceState,
-    gpu_dev: &dyn GraphicsDevice,
-    active_staging: Option<BufferHandle>,
-    uma_prep: Option<&UmaStagingPrep>,
-    pooled_raw_uma: &PooledRawUmaBindings,
-) -> Vec<GlobalVaSpan> {
-    let mut spans = Vec::new();
-    for (tier, (span, guest_va, size)) in pooled_raw_uma
-        .buffer_slices()
-        .map(|slice| (1, slice))
-        .chain(pooled_raw_uma.root_view_slices().map(|slice| (2, slice)))
-    {
-        if let Some(span_bda) = resolve_buffer_bda(&mut dev.buffer_bda_cache, gpu_dev, span.buffer)
-        {
-            let offset = guest_va - span.base_va;
-            push_staging_span(&mut spans, span_bda, guest_va, offset, size, tier);
-        }
-    }
-    if let (Some(staging_buf), Some(prep)) = (active_staging, uma_prep)
-        && let Some(staging_bda) =
-            resolve_buffer_bda(&mut dev.buffer_bda_cache, gpu_dev, staging_buf)
-    {
-        for (&(guest_va, size), &staging_off) in &prep.packed.offsets {
-            push_staging_span(&mut spans, staging_bda, guest_va, staging_off, size, 1);
-        }
-        for (&guest_va, &(staging_off, len)) in &prep.packed.root_view_offsets {
-            push_staging_span(&mut spans, staging_bda, guest_va, staging_off, len, 2);
-        }
-        for (&guest_va, &(staging_off, len)) in &prep.packed.global_va_raw_offsets {
-            push_staging_span(&mut spans, staging_bda, guest_va, staging_off, len, 3);
-        }
-    }
-    spans
 }
 
 fn wrap_retired_buffers(
@@ -323,6 +271,137 @@ fn wrap_retired_buffers(
     buffers: Vec<BufferHandle>,
 ) -> Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)> {
     (!buffers.is_empty()).then_some((gpu_dev, buffers))
+}
+
+fn reserve_and_pack_table(
+    dev: &mut DeviceState,
+    gpu_dev: &Arc<dyn GraphicsDevice>,
+    va_gen: u64,
+    override_entries: Option<Vec<GlobalVaTableEntry>>,
+    entry_count: usize,
+    retired: &mut Vec<BufferHandle>,
+    flushes: &mut Vec<PersistentFlushJob>,
+) -> Result<GlobalVaTableReservation, D3D12XError> {
+    let required_bytes = global_va_table_byte_size(entry_count)?;
+    let (reservation, replaced_buf) = dev.global_va_table.reserve_slot(
+        gpu_dev.as_ref(),
+        va_gen,
+        override_entries,
+        required_bytes,
+    )?;
+    if let Some(old_buf) = replaced_buf {
+        retired.push(old_buf);
+    }
+    if let Some(ref uploaded) = reservation.uploaded_entries {
+        let packed = match pack_global_va_table(uploaded) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                dev.global_va_table
+                    .release_reservation(reservation.release_token());
+                return Err(err);
+            }
+        };
+        flushes.push((
+            Arc::clone(gpu_dev),
+            reservation.buffer,
+            0,
+            packed,
+            FlushAttribution::Source(UmaUploadSource::LookupTables),
+        ));
+    }
+    Ok(reservation)
+}
+
+fn abort_reservations(
+    dev: &mut DeviceState,
+    gpu_dev: &dyn GraphicsDevice,
+    reservations: Vec<GlobalVaTableReservation>,
+    retired: &[BufferHandle],
+) {
+    for reservation in reservations {
+        dev.global_va_table
+            .release_reservation(reservation.release_token());
+    }
+    destroy_global_va_table_buffers(gpu_dev, retired);
+}
+
+struct GlobalVaTablePlan {
+    va_gen: u64,
+    base_len: usize,
+    merged_spans: Option<Vec<GlobalVaTableEntry>>,
+    heap_slot_tables: Vec<(u64, Arc<[GlobalVaTableEntry]>)>,
+}
+
+fn reserve_global_va_tables(
+    dev: &mut DeviceState,
+    gpu_dev: &Arc<dyn GraphicsDevice>,
+    plan: GlobalVaTablePlan,
+    retired: &mut Vec<BufferHandle>,
+    flushes: &mut Vec<PersistentFlushJob>,
+) -> Result<(Vec<GlobalVaTableReservation>, GlobalVaTableBindings), D3D12XError> {
+    let mut reservations = Vec::with_capacity(plan.heap_slot_tables.len().max(1));
+    let mut bindings = GlobalVaTableBindings::default();
+    let flushes_start = flushes.len();
+
+    if plan.heap_slot_tables.is_empty() {
+        let entry_count = plan.merged_spans.as_ref().map_or(plan.base_len, Vec::len);
+        match reserve_and_pack_table(
+            dev,
+            gpu_dev,
+            plan.va_gen,
+            plan.merged_spans,
+            entry_count,
+            retired,
+            flushes,
+        ) {
+            Ok(reservation) => {
+                bindings.default = Some(reservation.binding());
+                reservations.push(reservation);
+            }
+            Err(err) => {
+                flushes.truncate(flushes_start);
+                abort_reservations(dev, gpu_dev.as_ref(), reservations, retired);
+                return Err(err);
+            }
+        }
+        return Ok((reservations, bindings));
+    }
+
+    let span_entries: Vec<GlobalVaTableEntry> = plan.merged_spans.unwrap_or_else(|| {
+        dev.global_va_table
+            .cached_base_entries(plan.va_gen)
+            .map_or_else(Vec::new, <[GlobalVaTableEntry]>::to_vec)
+    });
+    for (heap_handle, slot_entries) in plan.heap_slot_tables {
+        let mut combined = Vec::with_capacity(span_entries.len() + slot_entries.len());
+        combined.extend_from_slice(&span_entries);
+        combined.extend_from_slice(&slot_entries);
+        let entry_count = combined.len();
+        match reserve_and_pack_table(
+            dev,
+            gpu_dev,
+            plan.va_gen,
+            Some(combined),
+            entry_count,
+            retired,
+            flushes,
+        ) {
+            Ok(reservation) => {
+                let binding = reservation.binding();
+                if bindings.default.is_none() {
+                    bindings.default = Some(binding);
+                }
+                bindings.by_heap.extend([(heap_handle, binding)]);
+                reservations.push(reservation);
+            }
+            Err(err) => {
+                flushes.truncate(flushes_start);
+                abort_reservations(dev, gpu_dev.as_ref(), reservations, retired);
+                return Err(err);
+            }
+        }
+    }
+    Ok((reservations, bindings))
 }
 
 pub(crate) fn sync_global_va_table(
@@ -336,7 +415,8 @@ pub(crate) fn sync_global_va_table(
 ) -> Result<GlobalVaTableSync, D3D12XError> {
     let Some(gpu_dev) = tables.gpu_device_for(dev_handle) else {
         return Ok(GlobalVaTableSync {
-            reservation: None,
+            reservations: Vec::new(),
+            bindings: GlobalVaTableBindings::default(),
             retired_buffers: None,
         });
     };
@@ -354,15 +434,23 @@ pub(crate) fn sync_global_va_table(
             .contains(GpuFeatureFlags::BUFFER_DEVICE_ADDRESS)
     {
         return Ok(GlobalVaTableSync {
-            reservation: None,
+            reservations: Vec::new(),
+            bindings: GlobalVaTableBindings::default(),
             retired_buffers: wrap_retired_buffers(gpu_dev, retired),
         });
     }
 
+    let heap_handles = heaps_of_heap_guest_address_pipelines(tables, dev_handle, recorded_ops);
+    let heap_slot_tables: Vec<(u64, Arc<[GlobalVaTableEntry]>)> = heap_handles
+        .into_iter()
+        .map(|heap_handle| (heap_handle, cached_heap_slot_entries(tables, heap_handle)))
+        .collect();
+
     let Some(dev) = tables.devices.get_mut(&dev_handle) else {
         destroy_global_va_table_buffers(gpu_dev.as_ref(), &retired);
         return Ok(GlobalVaTableSync {
-            reservation: None,
+            reservations: Vec::new(),
+            bindings: GlobalVaTableBindings::default(),
             retired_buffers: None,
         });
     };
@@ -378,52 +466,25 @@ pub(crate) fn sync_global_va_table(
         destroy_global_va_table_buffers(gpu_dev.as_ref(), &retired);
         return Err(D3D12XError::RuntimeFault);
     };
-    let override_entries = overlay_staging_spans_onto_base(base_entries, &staging_spans);
-    let entry_count = override_entries
-        .as_ref()
-        .map_or(base_entries.len(), Vec::len);
-    let required_bytes = match global_va_table_byte_size(entry_count) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            destroy_global_va_table_buffers(gpu_dev.as_ref(), &retired);
-            return Err(err);
-        }
-    };
-    let (reservation, replaced_buf) = match dev.global_va_table.reserve_slot(
-        gpu_dev.as_ref(),
-        va_gen,
-        override_entries,
-        required_bytes,
-    ) {
-        Ok(res) => res,
-        Err(err) => {
-            destroy_global_va_table_buffers(gpu_dev.as_ref(), &retired);
-            return Err(err);
-        }
-    };
-    if let Some(old_buf) = replaced_buf {
-        retired.push(old_buf);
-    }
-    if let Some(ref uploaded) = reservation.uploaded_entries {
-        let packed = match pack_global_va_table(uploaded) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                dev.global_va_table
-                    .release_reservation(reservation.release_token());
-                destroy_global_va_table_buffers(gpu_dev.as_ref(), &retired);
-                return Err(err);
-            }
-        };
-        flushes.push((
-            Arc::clone(&gpu_dev),
-            reservation.buffer,
-            0,
-            packed,
-            FlushAttribution::Source(UmaUploadSource::LookupTables),
-        ));
-    }
+    let merged_spans = overlay_staging_spans_onto_base(base_entries, &staging_spans);
+    let base_len = base_entries.len();
+
+    let (reservations, bindings) = reserve_global_va_tables(
+        dev,
+        &gpu_dev,
+        GlobalVaTablePlan {
+            va_gen,
+            base_len,
+            merged_spans,
+            heap_slot_tables,
+        },
+        &mut retired,
+        flushes,
+    )?;
+
     Ok(GlobalVaTableSync {
-        reservation: Some(reservation),
+        reservations,
+        bindings,
         retired_buffers: wrap_retired_buffers(gpu_dev, retired),
     })
 }

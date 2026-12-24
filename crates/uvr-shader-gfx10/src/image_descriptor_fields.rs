@@ -5,11 +5,12 @@ use uvr_shader_core::ImageDim;
 const RESOURCE_DESCRIPTOR_SLOT_DWORDS: u8 = 8;
 const BUFFER_DESCRIPTOR_DWORDS: u8 = 4;
 
+pub(crate) const BUFFER_ADDRESS_HIGH_MASK: u32 = 0xFFFF;
 pub(crate) const BUFFER_STRIDE_SHIFT: u32 = 16;
 pub(crate) const BUFFER_STRIDE_BITS_MASK: u32 = 0x3FFF;
 pub(crate) const BUFFER_STRIDE_MASK: u32 = BUFFER_STRIDE_BITS_MASK << BUFFER_STRIDE_SHIFT;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DescriptorFetchShape {
     BufferOnly,
     Resource8,
@@ -33,6 +34,7 @@ pub(crate) const fn descriptor_fetch_shape(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DescriptorWord {
+    Zero,
     One,
     Two,
     Three,
@@ -41,11 +43,26 @@ pub(crate) enum DescriptorWord {
 }
 
 impl DescriptorWord {
-    pub(crate) const ALL: [Self; 5] = [Self::One, Self::Two, Self::Three, Self::Four, Self::Five];
-    pub(crate) const BUFFER_WORDS: [Self; 2] = [Self::One, Self::Two];
+    const ALL: [Self; 6] = [
+        Self::Zero,
+        Self::One,
+        Self::Two,
+        Self::Three,
+        Self::Four,
+        Self::Five,
+    ];
+    const BUFFER_WORDS: [Self; 3] = [Self::Zero, Self::One, Self::Two];
+
+    pub(crate) const fn fetched_by(shape: DescriptorFetchShape) -> &'static [Self] {
+        match shape {
+            DescriptorFetchShape::Resource8 => &Self::ALL,
+            DescriptorFetchShape::BufferOnly => &Self::BUFFER_WORDS,
+        }
+    }
 
     pub(crate) const fn sgpr_offset(self) -> u8 {
         match self {
+            Self::Zero => 0,
             Self::One => 1,
             Self::Two => 2,
             Self::Three => 3,
@@ -56,6 +73,7 @@ impl DescriptorWord {
 
     const fn fields(self) -> &'static [DescriptorField] {
         match self {
+            Self::Zero => &[],
             Self::One => &[DescriptorField::WidthLow],
             Self::Two => &[DescriptorField::WidthHigh, DescriptorField::Height],
             Self::Three => &[DescriptorField::LastLevel, DescriptorField::ResourceType],

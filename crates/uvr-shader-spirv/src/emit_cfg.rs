@@ -18,7 +18,7 @@ use crate::cfg_order::{
 use crate::dual_analysis::compute_dual_values;
 use crate::emit_buffer_format::emit_buffer_format_fns;
 use crate::emit_buffer_format_resolve::TypedDescriptorCache;
-use crate::emit_buffer_stride_table::emit_table_lookup_helpers;
+use crate::emit_buffer_guest_address::emit_guest_address_lookups;
 use crate::emit_global::collect_u64_add_const;
 use crate::emit_ops::Emitter;
 use crate::policy::plan_lowering_with_profile;
@@ -279,8 +279,8 @@ pub fn emit_module_with_profile(
 
     let mut types = TypeCache::new(stage, plan.native_f16(), plan.native_i16(), glsl_ext);
     let resources = declare_resources(&mut builder, &mut types, module, &plan)?;
-    let resolve_global_va_fn =
-        emit_table_lookup_helpers(&mut builder, &mut types, stage, &resources)?;
+    let guest_addresses =
+        emit_guest_address_lookups(&mut builder, &mut types, stage, module, &resources)?;
     let buffer_format_fns = emit_buffer_format_fns(
         &mut builder,
         &mut types,
@@ -335,7 +335,7 @@ pub fn emit_module_with_profile(
         current_label: 0,
         pending_phis: Vec::new(),
         padded_active_mask: None,
-        resolve_global_va_fn,
+        guest_addresses,
         block_resolved_va: BTreeMap::new(),
         typed_descriptors: TypedDescriptorCache::default(),
         buffer_format_fns,

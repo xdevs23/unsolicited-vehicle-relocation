@@ -1,85 +1,24 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use uvr_gfx_core::{
-    BufferElement, BufferHandle, BufferStrideTableEntry, DescriptorBindingWrite,
-    DescriptorResourceRef, GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET,
-    InlineSamplerBinding, RootArgumentLayout, SAMPLED_IMAGE_SET, STORAGE_IMAGE_SET, SamplerDesc,
+    BufferHandle, BufferStrideTableEntry, DescriptorBindingWrite, DescriptorResourceRef,
+    GLOBAL_VA_TABLE_BINDING, GLOBAL_VA_TABLE_DESCRIPTOR_SET, InlineSamplerBinding,
+    RootArgumentLayout, SAMPLED_IMAGE_SET, STORAGE_IMAGE_SET, SamplerDesc,
 };
 
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, descriptor_increment_size};
 use crate::descriptor_mem::{SamplerSlotState, read_heap_slot_sampler};
 use crate::descriptor_table_cache::DescriptorTableCache;
+use crate::descriptor_write_collector::{BoundBufferView, StrideCollection, WriteCollector};
+use crate::guest_address::descriptor_guest_address;
 use crate::image_binding_resolve::resolve_bound_image_with_overlay as resolve_image;
 use crate::queue_ops_draw::DrawTranslateCtx;
 use crate::state::{
     BoundRootView, CbvSrvUavDescriptor, DescriptorHeapState, FixedImageBindings,
     ImageDescriptorAccess, RootViewSource, resource_table_scan_limit, table_scan_limit,
 };
-
-pub(crate) struct WriteCollector {
-    pub(crate) writes: Vec<DescriptorBindingWrite>,
-    pub(crate) strides: Vec<BufferStrideTableEntry>,
-    collect_strides: bool,
-    low_bits: [u64; 4],
-    high_keys: HashSet<(u32, u32)>,
-}
-
-impl WriteCollector {
-    pub(crate) fn with_capacity(cap: usize, collect_strides: bool) -> Self {
-        Self {
-            writes: Vec::with_capacity(cap),
-            strides: Vec::new(),
-            collect_strides,
-            low_bits: [0; 4],
-            high_keys: HashSet::new(),
-        }
-    }
-
-    fn bit_slot(set: u32, binding: u32) -> Option<(usize, u64)> {
-        let set_idx = usize::try_from(set).ok()?;
-        (set_idx < 4 && binding < 64).then(|| (set_idx, 1u64 << binding))
-    }
-
-    pub(crate) fn contains(&self, set: u32, binding: u32) -> bool {
-        Self::bit_slot(set, binding).map_or_else(
-            || self.high_keys.contains(&(set, binding)),
-            |(idx, bit)| (self.low_bits[idx] & bit) != 0,
-        )
-    }
-
-    pub(crate) fn push(&mut self, set: u32, binding: u32, resource: DescriptorResourceRef) {
-        self.push_with_element(set, binding, resource, BufferElement::UNSPECIFIED);
-    }
-
-    pub(crate) fn push_with_element(
-        &mut self,
-        set: u32,
-        binding: u32,
-        resource: DescriptorResourceRef,
-        element: BufferElement,
-    ) {
-        let fresh = if let Some((idx, bit)) = Self::bit_slot(set, binding) {
-            let is_new = (self.low_bits[idx] & bit) == 0;
-            self.low_bits[idx] |= bit;
-            is_new
-        } else {
-            self.high_keys.insert((set, binding))
-        };
-        if fresh {
-            self.writes.push(DescriptorBindingWrite {
-                set,
-                binding,
-                resource,
-            });
-            if self.collect_strides && set == 0 && element != BufferElement::UNSPECIFIED {
-                self.strides
-                    .push(BufferStrideTableEntry::new(binding, element));
-            }
-        }
-    }
-}
 
 struct SamplerScanConfig<'a> {
     heap: &'a DescriptorHeapState,
@@ -235,7 +174,7 @@ const fn buf_ref(buffer: BufferHandle, offset: u64, range: u64) -> DescriptorRes
 fn resolve_descriptor_resource(
     ctx: DrawTranslateCtx<'_>,
     desc: CbvSrvUavDescriptor,
-) -> Option<(u32, DescriptorResourceRef, BufferElement)> {
+) -> Option<(u32, DescriptorResourceRef, BoundBufferView)> {
     match desc {
         CbvSrvUavDescriptor::Buffer {
             resource_handle,
@@ -252,7 +191,14 @@ fn resolve_descriptor_resource(
             } else {
                 size.min(remaining).max(1)
             };
-            Some((0, buf_ref(buffer, offset, range), element))
+            Some((
+                0,
+                buf_ref(buffer, offset, range),
+                BoundBufferView {
+                    element,
+                    guest_address: descriptor_guest_address(ctx.tables, desc),
+                },
+            ))
         }
         CbvSrvUavDescriptor::RawUmaBuffer {
             gpu_va,
@@ -261,7 +207,14 @@ fn resolve_descriptor_resource(
             ..
         } => {
             let (buffer, offset) = ctx.resolve_raw_descriptor(gpu_va, size)?;
-            Some((0, buf_ref(buffer, offset, size.max(1)), element))
+            Some((
+                0,
+                buf_ref(buffer, offset, size.max(1)),
+                BoundBufferView {
+                    element,
+                    guest_address: Some(gpu_va),
+                },
+            ))
         }
         CbvSrvUavDescriptor::Image {
             resource_handle,
@@ -279,7 +232,7 @@ fn resolve_descriptor_resource(
             Some((
                 set,
                 DescriptorResourceRef::Image { image, view },
-                BufferElement::UNSPECIFIED,
+                BoundBufferView::default(),
             ))
         }
     }
@@ -360,8 +313,8 @@ fn append_resource_table_entries(
             continue;
         };
         for routed in desc.route_at_binding(Some(binding), image_bindings) {
-            if let Some((set, resource, element)) = resolve_descriptor_resource(ctx, routed) {
-                out.push_with_element(set, binding, resource, element);
+            if let Some((set, resource, view)) = resolve_descriptor_resource(ctx, routed) {
+                out.push_buffer_view(set, binding, resource, view);
             }
         }
     }
@@ -443,7 +396,10 @@ pub(crate) fn build_descriptor_writes(
         .resolve_root_argument_layout(inputs.root_signature, inputs.pso_root_layout);
     let mut out = WriteCollector::with_capacity(
         inputs.inline_samplers.len() + inputs.root_views.len() + inputs.root_tables.len(),
-        inputs.uses_buffer_stride_table,
+        StrideCollection::for_pipeline(
+            inputs.uses_buffer_stride_table,
+            inputs.global_va_table.is_some(),
+        ),
     );
     for entry in inputs.inline_samplers {
         out.push(

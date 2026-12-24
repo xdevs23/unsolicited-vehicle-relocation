@@ -183,6 +183,7 @@ fn sample_resource_heap_stage() -> CompiledStageEntry {
         vs_outputs: Vec::new(),
         ps_flat_inputs: Vec::new(),
         workgroup_size: [64, 1, 1],
+        uses_heap_guest_address: false,
     }
 }
 

@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use uvr_gfx_core::{BufferHandle, GraphicsDevice};
 
+use crate::buffer_dirty_track::overlaps_sorted;
 use crate::buffer_page_sync::{
     BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun, BufferRunData, FlushSourceKind,
     coalesce_page_ranges, subtract_page_ranges,
 };
+use crate::buffer_sync_state::{BufferSyncState, intersect_diverged_with_ranges};
 use crate::error::D3D12XError;
 use crate::state::ObjectTables;
 
@@ -60,6 +62,47 @@ fn resolve_run_data(
     }
 }
 
+fn unbaselined_diverged_pages(
+    upload_pages: &[(u64, u64)],
+    sync: &BufferSyncState,
+) -> Vec<(u64, u64)> {
+    if upload_pages.is_empty() || sync.gpu_diverged_pages.is_empty() {
+        return Vec::new();
+    }
+    let diverged = intersect_diverged_with_ranges(upload_pages, &sync.gpu_diverged_pages);
+    if diverged.is_empty() || sync.page_digests.is_empty() {
+        return diverged;
+    }
+    let total_pages: u64 = diverged.iter().fold(0u64, |acc, &(start, end)| {
+        acc.saturating_add(end.saturating_sub(start))
+    });
+    let digest_count = u64::try_from(sync.page_digests.len()).unwrap_or(u64::MAX);
+    if total_pages <= digest_count {
+        let mut out = Vec::new();
+        for &(start, end) in &diverged {
+            for page in start..end {
+                if !sync.page_digests.contains_key(&page) {
+                    match out.last_mut() {
+                        Some((_, last_end)) if *last_end == page => *last_end += 1,
+                        _ => out.push((page, page + 1)),
+                    }
+                }
+            }
+        }
+        out
+    } else {
+        let mut baselined: Vec<(u64, u64)> = sync
+            .page_digests
+            .keys()
+            .copied()
+            .filter(|&page| overlaps_sorted(&diverged, page, page.saturating_add(1)))
+            .map(|page| (page, page + 1))
+            .collect();
+        coalesce_page_ranges(&mut baselined);
+        subtract_page_ranges(&diverged, &baselined)
+    }
+}
+
 pub(super) fn build_flush_candidates(
     tables: &ObjectTables,
     dev_handle: u64,
@@ -79,6 +122,12 @@ pub(super) fn build_flush_candidates(
             if !holes.is_empty() {
                 item.upload_pages = subtract_page_ranges(&item.upload_pages, holes);
                 item.baseline_pages = subtract_page_ranges(&item.baseline_pages, holes);
+            }
+            let baseline_diverged = unbaselined_diverged_pages(&item.upload_pages, sync);
+            if !baseline_diverged.is_empty() {
+                item.upload_pages = subtract_page_ranges(&item.upload_pages, &baseline_diverged);
+                item.baseline_pages.extend(baseline_diverged);
+                coalesce_page_ranges(&mut item.baseline_pages);
             }
         }
         let baseline_only = subtract_page_ranges(&item.baseline_pages, &item.upload_pages);
@@ -111,6 +160,14 @@ pub(super) fn build_flush_candidates(
             });
         }
         if !runs.is_empty() {
+            let mut diverged_pages: Vec<(u64, u64)> = sync.map_or_else(Vec::new, |s| {
+                s.gpu_diverged_pages
+                    .iter()
+                    .filter(|r| r.definite)
+                    .map(|r| (r.start_page, r.end_page))
+                    .collect()
+            });
+            coalesce_page_ranges(&mut diverged_pages);
             candidates.push(BufferFlushCandidate {
                 gpu_device: item.target.gpu_device,
                 gpu_buffer: item.target.gpu_buffer,
@@ -124,6 +181,7 @@ pub(super) fn build_flush_candidates(
                 global_va_write_epoch,
                 prev_digests: sync.map(|s| Arc::clone(&s.page_digests)),
                 armed_runs: sync.map(|s| Arc::clone(&s.armed_runs)),
+                diverged_pages,
                 runs,
             });
         }

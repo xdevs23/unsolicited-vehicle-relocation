@@ -216,14 +216,22 @@ pub(crate) fn global_va_table_byte_size(entry_count: usize) -> Result<u64, D3D12
 }
 
 pub(crate) fn pack_global_va_table(entries: &[GlobalVaTableEntry]) -> Result<Vec<u8>, D3D12XError> {
-    let count = u32::try_from(entries.len()).map_err(|_| D3D12XError::OutOfMemory)?;
+    let heap_slots = entries
+        .iter()
+        .rev()
+        .take_while(|entry| entry.is_heap_slot())
+        .count();
+    let header = GlobalVaTableHeader::new(
+        u32::try_from(entries.len() - heap_slots).map_err(|_| D3D12XError::OutOfMemory)?,
+        u32::try_from(heap_slots).map_err(|_| D3D12XError::OutOfMemory)?,
+    );
     let byte_len = usize::try_from(global_va_table_byte_size(entries.len())?)
         .map_err(|_| D3D12XError::OutOfMemory)?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve(byte_len)
         .map_err(|_| D3D12XError::OutOfMemory)?;
-    bytes.extend_from_slice(&GlobalVaTableHeader::new(count).to_le_bytes());
+    bytes.extend_from_slice(&header.to_le_bytes());
     for entry in entries {
         bytes.extend_from_slice(&entry.to_le_bytes());
     }

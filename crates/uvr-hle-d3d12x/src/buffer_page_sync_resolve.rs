@@ -10,6 +10,7 @@ use super::{
     BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageDigestCommit, BufferSyncChunk,
     ChunkSource, FlushSourceKind, PersistentFlushJob,
 };
+use crate::buffer_dirty_track::overlaps_sorted;
 use crate::error::D3D12XError;
 use crate::uma_read::{LiveUmaBatchRead, LiveUmaSource, read_live_uma_batch, read_live_uma_page};
 use crate::uma_upload_metrics::{FlushAttribution, HeapSpanUploadBytes};
@@ -145,19 +146,21 @@ fn append_flush_span(
 }
 
 fn process_page_bytes(
-    cand: &BufferFlushCandidate,
-    upload: bool,
+    chunk: &BufferSyncChunk<'_>,
     page_idx: u64,
     page_start: u64,
     page_slice: &[u8],
     out: &mut ChunkOutputBuf,
 ) {
+    let cand = chunk.cand;
     let digest = *blake3::hash(page_slice).as_bytes();
     let previous = cand
         .prev_digests
         .as_ref()
         .and_then(|map| map.get(&page_idx));
-    if previous == Some(&digest) {
+    let force_reupload = chunk.confirmed_cpu_write
+        && overlaps_sorted(&cand.diverged_pages, page_idx, page_idx.saturating_add(1));
+    if !force_reupload && previous == Some(&digest) {
         return;
     }
     out.commits.push(BufferPageDigestCommit {
@@ -167,9 +170,9 @@ fn process_page_bytes(
         global_va_write_epoch: cand.global_va_write_epoch,
         page_idx,
         digest,
-        uploaded: upload,
+        uploaded: chunk.upload,
     });
-    if upload {
+    if chunk.upload {
         append_flush_span(
             &mut out.flushes,
             cand,
@@ -210,14 +213,7 @@ fn process_buffered_pages(
         if page_slice.is_empty() {
             break;
         }
-        process_page_bytes(
-            chunk.cand,
-            chunk.upload,
-            page_idx,
-            page_start,
-            page_slice,
-            out,
-        );
+        process_page_bytes(chunk, page_idx, page_start, page_slice, out);
         last_read_end = page_idx + 1;
     }
     out.push_read_range(start_page, last_read_end);
@@ -260,14 +256,7 @@ fn resolve_live_uma_pages_fallback(
             .checked_add(page_start)
             .ok_or(D3D12XError::InvalidArgument)?;
         if read_live_uma_page(reader.source, src_addr, page_slice, reader.page_store)? {
-            process_page_bytes(
-                chunk.cand,
-                chunk.upload,
-                page_idx,
-                page_start,
-                page_slice,
-                out,
-            );
+            process_page_bytes(chunk, page_idx, page_start, page_slice, out);
             out.push_read_range(page_idx, page_idx + 1);
         }
     }

@@ -24,6 +24,7 @@ const CLEAN_EPOCH_REFRESH_LAG: u64 = 64;
 
 pub(crate) struct PlannedSubRun {
     pub dirty_pages: Vec<(u64, u64)>,
+    pub confirmed_cpu_write: bool,
     pub armed_commit: Option<BufferArmedCommit>,
 }
 
@@ -251,6 +252,7 @@ fn walk_sub_run_epochs(
                 } => {
                     sub_plans.push(PlannedSubRun {
                         dirty_pages: vec![(start_page, end_page)],
+                        confirmed_cpu_write: false,
                         armed_commit: flag.armed_ok.then_some(BufferArmedCommit {
                             buffer: run.buffer,
                             dirty_generation: run.dirty_generation,
@@ -268,6 +270,7 @@ fn walk_sub_run_epochs(
                     if flag.needs_arm {
                         sub_plans.push(PlannedSubRun {
                             dirty_pages: vec![(start_page, end_page)],
+                            confirmed_cpu_write: false,
                             armed_commit: flag.armed_ok.then_some(BufferArmedCommit {
                                 buffer: run.buffer,
                                 dirty_generation: run.dirty_generation,
@@ -279,15 +282,18 @@ fn walk_sub_run_epochs(
                     } else if let Some(va_bounds) =
                         sub_run_va_bounds(run.base_addr, run.byte_size, start_page, end_page)
                     {
-                        let dirty_pages = match aliased_ranges {
-                            None => vec![(start_page, end_page)],
-                            Some(aliased) => collect_dirty_pages_for_sub_run(
-                                log,
-                                synced_epoch,
-                                run.base_addr,
-                                va_bounds,
-                                (start_page, end_page),
-                                aliased,
+                        let (dirty_pages, confirmed_cpu_write) = match aliased_ranges {
+                            None => (vec![(start_page, end_page)], false),
+                            Some(aliased) => (
+                                collect_dirty_pages_for_sub_run(
+                                    log,
+                                    synced_epoch,
+                                    run.base_addr,
+                                    va_bounds,
+                                    (start_page, end_page),
+                                    aliased,
+                                ),
+                                true,
                             ),
                         };
                         let should_commit = snap_epoch != synced_epoch
@@ -308,6 +314,7 @@ fn walk_sub_run_epochs(
                         });
                         sub_plans.push(PlannedSubRun {
                             dirty_pages,
+                            confirmed_cpu_write,
                             armed_commit,
                         });
                     }

@@ -7,6 +7,7 @@ use uvr_gfx_core::{
 
 use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
+use crate::global_va_table::GlobalVaTableBindings;
 use crate::pso_resolve::PendingAsyncPipelines;
 use crate::queue_ops::{
     ActiveRenderPass, WrittenResources, close_active_pass, collect_draw_written_resources,
@@ -31,7 +32,7 @@ pub(super) struct IndirectTranslateTarget<'a> {
     pub op_index: usize,
     pub uma_staging: Option<UmaStagingView<'a>>,
     pub pooled_raw_uma: &'a PooledRawUmaBindings,
-    pub global_va_table: Option<(BufferHandle, u64)>,
+    pub global_va_table: Option<&'a GlobalVaTableBindings>,
     pub live_guest_mem: bool,
     pub pending_async: &'a PendingAsyncPipelines,
 }

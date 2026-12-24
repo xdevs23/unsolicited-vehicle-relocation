@@ -12,9 +12,9 @@ use uvr_shader_core::{
 use crate::buffer_dword_offsets::{StridedLoadOffsets, TableStrideKey};
 use crate::emit_buffer_format::BufferFormatFn;
 use crate::emit_buffer_format_resolve::TypedDescriptorCache;
+use crate::emit_buffer_guest_address::GuestAddressLookups;
 use crate::emit_buffer_load::ScaledBufferIndex;
 use crate::emit_buffer_stride_table::HoistedBufferStride;
-use crate::emit_global_va_table::ResolveGlobalVaFn;
 use crate::emit_image::{ImageGatherArgs, ImageSampleArgs};
 use crate::policy::LoweringPlan;
 use crate::resources::Resources;
@@ -53,7 +53,7 @@ pub struct Emitter<'a> {
     pub current_label: Word,
     pub pending_phis: Vec<PendingPhi>,
     pub padded_active_mask: Option<EmittedValue>,
-    pub resolve_global_va_fn: Option<ResolveGlobalVaFn>,
+    pub guest_addresses: GuestAddressLookups,
     pub block_resolved_va: BTreeMap<(ValueId, bool), (u64, Word, Word)>,
     pub typed_descriptors: TypedDescriptorCache,
     pub buffer_format_fns: BTreeMap<BufferFormatFn, Word>,
@@ -382,6 +382,9 @@ impl Emitter<'_> {
             }
             IrOp::Subgroup { op: sub_op, args } => {
                 self.emit_subgroup(result_id, *sub_op, args, result_type)
+            }
+            IrOp::BufferGuestAddress { buffer } => {
+                self.emit_buffer_guest_address(*buffer, result_type)
             }
             _ => self.emit_resource_value_op(op, result_type),
         }

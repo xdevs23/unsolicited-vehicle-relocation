@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use uvr_registry_core::LayerStore;
 use uvr_shader_core::{
-    AtomicOp, DecodedContainer, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod, IrModule,
-    IrOp, IrType, IsaLifterSlot, RegisterContract, ResourceKind, ScalarType, ShaderError,
+    AtomicOp, DecodedContainer, ImageConstOffset, ImageDim, ImageOffset, ImageSampleLod,
+    IrErrorKind, IrModule, IrOp, IrType, IsaLifterSlot, RegisterContract, ScalarType, ShaderError,
     ShaderStage, ValueId, WaveSize,
 };
 
@@ -398,31 +398,24 @@ fn lifts_mimg_atomic_and_cmpswap_with_exact_dim_and_msaa_sample() {
 }
 
 #[test]
-fn lifts_mimg_bvh_intersect_ray_opcodes_as_storage_buffer_reads() {
+fn bvh_intersect_ray_rejects_untracked_descriptors_instead_of_reading_a_binding() {
     for op in [
         MIMG_OP_IMAGE_BVH_INTERSECT_RAY,
         MIMG_OP_IMAGE_BVH64_INTERSECT_RAY,
     ] {
-        let mut words = Vec::new();
-        words.extend_from_slice(&mimg(op, 0xF, 0, 4, 0, 0, 0));
+        let mut words = mimg(op, 0xF, 0, 4, 0, 4, 0).to_vec();
         words.extend_from_slice(&mubuf_store_dword(4, 0));
         words.push(sopp(SOPP_OP_ENDPGM, 0));
-        let Ok(module) = try_lift_words(ShaderStage::Compute, &words) else {
-            panic!("BVH intersect ray opcode 0x{op:02X} must lift cleanly");
-        };
-        assert!(
-            module
-                .bindings
-                .iter()
-                .all(|b| b.kind == ResourceKind::StorageBuffer)
-        );
-        assert!(
-            module
-                .blocks
-                .iter()
-                .flat_map(|b| &b.instructions)
-                .any(|i| matches!(i.op, IrOp::BufferLoad { .. }))
-        );
+        assert!(matches!(
+            try_lift_words(ShaderStage::Compute, &words),
+            Err(ShaderError::InvalidIr {
+                reason: IrErrorKind::UnresolvedBvhDescriptor {
+                    pc: 0,
+                    base_sgpr: 4
+                },
+                ..
+            })
+        ));
     }
     let mut unsupported = Vec::new();
     unsupported.extend_from_slice(&mimg(0xFE, 0xF, 0, 4, 0, 0, 0));

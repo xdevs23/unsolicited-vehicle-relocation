@@ -2,6 +2,8 @@
 
 #[path = "buffer_page_sync_collect.rs"]
 mod collect;
+#[path = "buffer_page_sync_commit.rs"]
+mod commit;
 #[path = "buffer_page_sync_resolve.rs"]
 mod resolve;
 
@@ -12,14 +14,19 @@ use uvr_gfx_core::{BufferHandle, GraphicsDevice};
 use uvr_runtime_core::{SubmitStage, UmaUploadSource};
 
 use self::collect::{ArmedCandidateTrack, CollectedSyncWork, collect_sync_chunks};
-use self::resolve::{ResolvedChunk, adjacent_flush_slot, resolve_chunk};
-use crate::buffer_dirty_track::{
-    ArmedPageSpan, BufferArmedCommit, BufferSyncCommits, UmaDirtyTracker, update_armed_spans,
+pub(crate) use self::commit::{
+    bump_buffer_dirty_generation, commit_uma_buffer_sync_with_store,
+    record_gpu_written_buffer_pages_with_store,
 };
+#[cfg(test)]
+pub(crate) use self::commit::{
+    commit_uma_buffer_digests, commit_uma_buffer_sync, record_gpu_written_buffer_pages,
+};
+use self::resolve::{ResolvedChunk, adjacent_flush_slot, resolve_chunk};
+use crate::buffer_dirty_track::{ArmedPageSpan, BufferArmedCommit, UmaDirtyTracker};
 use crate::buffer_sync_state::BufferUnreadableCommit;
 use crate::error::D3D12XError;
 use crate::parallel_work::{run_indexed_parallel, worker_count};
-use crate::state::ObjectTables;
 use crate::uma_read::LiveUmaSource;
 use crate::uma_readability::LiveUmaReadabilityMap;
 use crate::uma_upload_metrics::FlushAttribution;
@@ -84,6 +91,7 @@ pub(crate) struct BufferFlushCandidate {
     pub global_va_write_epoch: u64,
     pub prev_digests: Option<Arc<HashMap<u64, [u8; 32]>>>,
     pub armed_runs: Option<Arc<Vec<ArmedPageSpan>>>,
+    pub diverged_pages: Vec<(u64, u64)>,
     pub runs: Vec<BufferPageRun>,
 }
 
@@ -114,6 +122,7 @@ enum ChunkSource<'a> {
 struct BufferSyncChunk<'a> {
     cand: &'a BufferFlushCandidate,
     upload: bool,
+    confirmed_cpu_write: bool,
     start_page: u64,
     end_page: u64,
     arm_slot: Option<usize>,
@@ -326,145 +335,6 @@ fn resolve_chunks(
         chunks.iter().map(resolve_one).collect()
     } else {
         run_indexed_parallel(chunks, resolve_one)
-    }
-}
-
-fn push_page(ranges: &mut Vec<(u64, u64)>, page_idx: u64) {
-    match ranges.last_mut() {
-        Some((_, end)) if *end == page_idx => *end += 1,
-        _ => ranges.push((page_idx, page_idx + 1)),
-    }
-}
-
-pub(crate) fn commit_uma_buffer_digests(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    commits: &[BufferPageDigestCommit],
-) {
-    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
-        return;
-    };
-    for buffer_commits in commits.chunk_by(|prev, next| prev.buffer == next.buffer) {
-        let buffer = buffer_commits[0].buffer;
-        if !dev.buffer_refcounts.contains_key(&buffer) {
-            continue;
-        }
-        let sync = dev.buffer_sync.entry(buffer).or_default();
-        let mut uploaded = Vec::new();
-        let mut uploaded_epoch = u64::MAX;
-        let mut baseline = Vec::new();
-        for commit in buffer_commits {
-            sync.commit_digest(commit);
-            if commit.uploaded {
-                uploaded_epoch = uploaded_epoch.min(commit.global_va_write_epoch);
-                push_page(&mut uploaded, commit.page_idx);
-            } else {
-                push_page(&mut baseline, commit.page_idx);
-            }
-        }
-        let was_diverged = !sync.gpu_diverged_pages.is_empty();
-        coalesce_page_ranges(&mut uploaded);
-        if !uploaded.is_empty() {
-            sync.mark_uploaded(&uploaded, uploaded_epoch);
-        }
-        sync.mark_diverged(&baseline);
-        if was_diverged && sync.gpu_diverged_pages.is_empty() {
-            dev.raw_uma_heap_buffers.note_eviction_state_changed();
-        }
-    }
-}
-
-fn commit_uma_buffer_unreadable(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    commits: &[BufferUnreadableCommit],
-) {
-    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
-        return;
-    };
-    for same in commits
-        .chunk_by(|prev, next| (prev.buffer, prev.map_version) == (next.buffer, next.map_version))
-    {
-        let BufferUnreadableCommit {
-            buffer,
-            map_version,
-            ..
-        } = same[0];
-        if dev.buffer_refcounts.contains_key(&buffer) {
-            let sync = dev.buffer_sync.entry(buffer).or_default();
-            let pages = same.iter().map(|hole| (hole.start_page, hole.end_page));
-            sync.unreadable.confirm(map_version, pages);
-        }
-    }
-}
-
-pub(crate) fn commit_uma_buffer_sync(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    commits: &BufferSyncCommits,
-) {
-    if !commits.digests.is_empty() {
-        commit_uma_buffer_digests(tables, dev_handle, &commits.digests);
-    }
-    if !commits.unreadable.is_empty() {
-        commit_uma_buffer_unreadable(tables, dev_handle, &commits.unreadable);
-    }
-    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
-        return;
-    };
-    if commits.used_global_va_table {
-        dev.global_va_write_epoch = dev.global_va_write_epoch.saturating_add(1);
-    }
-    for (buffer, page_ranges) in &commits.possibly_gpu_written {
-        if dev.buffer_refcounts.contains_key(buffer) {
-            let sync = dev.buffer_sync.entry(*buffer).or_default();
-            sync.mark_diverged(page_ranges);
-        }
-    }
-    for commit in &commits.armed {
-        if !dev.buffer_refcounts.contains_key(&commit.buffer) {
-            continue;
-        }
-        let sync = dev.buffer_sync.entry(commit.buffer).or_default();
-        if sync.dirty_generation == commit.dirty_generation {
-            update_armed_spans(
-                Arc::make_mut(&mut sync.armed_runs),
-                commit.start_page,
-                commit.end_page,
-                commit.synced_epoch,
-            );
-        }
-    }
-}
-
-pub(crate) fn record_gpu_written_buffer_pages(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    buf: BufferHandle,
-    page_ranges: &[(u64, u64)],
-) {
-    if page_ranges.is_empty() {
-        return;
-    }
-    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
-        return;
-    };
-    dev.buffer_sync
-        .entry(buf)
-        .or_default()
-        .record_gpu_written_pages(page_ranges);
-}
-
-pub(crate) fn bump_buffer_dirty_generation(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    buf: BufferHandle,
-) {
-    if let Some(dev) = tables.devices.get_mut(&dev_handle) {
-        let sync = dev.buffer_sync.entry(buf).or_default();
-        sync.dirty_generation = sync.dirty_generation.wrapping_add(1);
-        sync.remapped_runs.clear();
-        Arc::make_mut(&mut sync.armed_runs).clear();
     }
 }
 

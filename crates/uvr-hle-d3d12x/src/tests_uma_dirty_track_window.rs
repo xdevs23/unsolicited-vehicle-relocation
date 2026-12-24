@@ -56,6 +56,7 @@ fn build_candidates(
                 global_va_write_epoch: 0,
                 prev_digests: None,
                 armed_runs: Some(Arc::new(armed)),
+                diverged_pages: Vec::new(),
                 runs: vec![BufferPageRun {
                     start_page: 0,
                     end_page,

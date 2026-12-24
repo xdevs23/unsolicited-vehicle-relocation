@@ -128,6 +128,7 @@ impl SlotScanCtx<'_> {
                 remove_resource_reverse_ref(self.reverse, prev_res, self.heap_handle, slot_idx);
             }
         }
+        self.heap.note_decoded_guest_slots_changed();
         clear_slot_secondary_indices(self.heap, slot_idx);
         *self.heap_topology_epoch = self.heap_topology_epoch.wrapping_add(1);
         if let CbvSrvUavDescriptor::Buffer { is_uav: true, .. }
@@ -180,6 +181,7 @@ impl SlotScanCtx<'_> {
     fn clear_decoded_slot(&mut self, slot_idx: u32, explicit_null: bool, unresolved: bool) {
         let removed_desc = self.heap.decoded_guest_slots.remove(&slot_idx);
         if let Some(prev) = removed_desc {
+            self.heap.note_decoded_guest_slots_changed();
             if let Some(res_h) = descriptor_resource_handle(prev) {
                 remove_resource_reverse_ref(self.reverse, res_h, self.heap_handle, slot_idx);
             }

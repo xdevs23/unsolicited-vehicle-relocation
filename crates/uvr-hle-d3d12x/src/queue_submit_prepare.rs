@@ -19,7 +19,7 @@ use crate::buffer_stride_table::{BufferStrideBatch, sync_buffer_stride_table};
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::fence_cascade::dedup_tickets_by_role;
-use crate::global_va_table::{GlobalVaTableReservation, sync_global_va_table};
+use crate::global_va_table::{GlobalVaTableBindings, sync_global_va_table};
 use crate::image_binding_resolve::{ImageWriteOverlay, collect_submit_packed_float_overlay};
 use crate::queue_alias_sync::{AliasSyncPlan, insert_alias_exports};
 use crate::queue_com::resolve_pending_fence_waits;
@@ -53,7 +53,7 @@ fn translate_ops_and_stride_table(
     tables: &mut ObjectTables,
     ctx: &ExecutionContext<'_>,
     raw_uma: RawUmaViews<'_>,
-    global_va_binding: Option<(BufferHandle, u64)>,
+    global_va_bindings: Option<&GlobalVaTableBindings>,
     uploaded_images: &[ImageHandle],
     desc_cache: &mut DescriptorTableCache,
     flushes: &mut Vec<PersistentFlushJob>,
@@ -82,7 +82,7 @@ fn translate_ops_and_stride_table(
             uma_staging: raw_uma.staging,
             pooled_raw_uma: raw_uma.pooled,
             query_staging: raw_uma.query,
-            global_va_table: global_va_binding,
+            global_va_table: global_va_bindings,
             uploaded_images,
             live_guest_mem: ctx.live_guest_mem,
             pending_async: ctx.pending_async,
@@ -300,10 +300,10 @@ fn translate_prepared_execution(
         desc_cache,
         &mut flushes,
     )?;
-    let global_va_binding = global_va_sync
-        .reservation
-        .as_ref()
-        .map(GlobalVaTableReservation::binding);
+    let global_va_bindings = global_va_sync
+        .bindings
+        .is_active()
+        .then_some(&global_va_sync.bindings);
     let (mut translated, stride_sync, stencil_init_clear_count, claimed_stencil_clears) =
         match translate_ops_and_stride_table(
             tables,
@@ -313,7 +313,7 @@ fn translate_prepared_execution(
                 staging: uma_view,
                 query: query_view,
             },
-            global_va_binding,
+            global_va_bindings,
             &uploaded_images,
             desc_cache,
             &mut flushes,

@@ -23,7 +23,8 @@ use crate::object_com::{com_err, com_ok};
 use crate::pso_resolve::collect_submitted_pipeline_jobs;
 use crate::queue_batch::CommandBatch;
 use crate::queue_flush::{
-    PersistentFlushJob, commit_uma_buffer_sync, record_gpu_written_buffer_pages,
+    PersistentFlushJob, commit_uma_buffer_sync_with_store,
+    record_gpu_written_buffer_pages_with_store,
 };
 use crate::queue_op::{QueueOp, submit_queue_op};
 use crate::queue_submit_diag::map_submit_ops_error;
@@ -98,11 +99,23 @@ pub(crate) fn commit_submitted_state_on_tables(
     if !input.unreadable_image_commits.is_empty() {
         commit_uma_unreadable_images(tables, input.dev_handle, &input.unreadable_image_commits);
     }
+    let page_store = input.page_store.as_deref();
     if !input.buffer_sync_commits.is_empty() {
-        commit_uma_buffer_sync(tables, input.dev_handle, &input.buffer_sync_commits);
+        commit_uma_buffer_sync_with_store(
+            tables,
+            input.dev_handle,
+            &input.buffer_sync_commits,
+            page_store,
+        );
     }
     for (buf, page_ranges) in &input.gpu_written_buffer_pages {
-        record_gpu_written_buffer_pages(tables, input.dev_handle, *buf, page_ranges);
+        record_gpu_written_buffer_pages_with_store(
+            tables,
+            input.dev_handle,
+            *buf,
+            page_ranges,
+            page_store,
+        );
     }
     if !input.gpu_written_images.is_empty()
         || !input.alias_written_images.is_empty()
@@ -123,11 +136,13 @@ pub(crate) fn commit_submitted_state_on_tables(
         dev.background_images
             .note_submit(input.background_images, max_bytes);
     }
-    if let Some(reservation) = &input.global_va_table_reservation
+    if !input.global_va_table_reservations.is_empty()
         && let Some(dev) = tables.devices.get_mut(&input.dev_handle)
     {
-        dev.global_va_table
-            .commit_reservation(reservation, input.ticket);
+        for reservation in &input.global_va_table_reservations {
+            dev.global_va_table
+                .commit_reservation(reservation, input.ticket);
+        }
     }
     if let Some(reservation) = &input.buffer_stride_table_reservation
         && let Some(dev) = tables.devices.get_mut(&input.dev_handle)
@@ -158,9 +173,10 @@ fn commit_submitted_state(
         alias_written_images: std::mem::take(&mut prepared.alias_written_images),
         alias_refreshed_images: std::mem::take(&mut prepared.alias_refreshed_images),
         gpu_written_buffer_pages: std::mem::take(&mut prepared.gpu_written_buffer_pages),
-        global_va_table_reservation: prepared.global_va_table_reservation.take(),
+        global_va_table_reservations: std::mem::take(&mut prepared.global_va_table_reservations),
         buffer_stride_table_reservation: prepared.buffer_stride_table_reservation.take(),
         background_images: prepared.background_images,
+        page_store: inner.physical_page_store(),
     })
 }
 
@@ -235,9 +251,10 @@ fn execute_prepared_submission(
         inner,
         dev_handle,
         prepared
-            .global_va_table_reservation
-            .as_ref()
-            .map(GlobalVaTableReservation::release_token),
+            .global_va_table_reservations
+            .iter()
+            .map(GlobalVaTableReservation::release_token)
+            .collect(),
     );
     let mut stride_table_guard = BufferStrideTableReservationGuard::new(
         inner,

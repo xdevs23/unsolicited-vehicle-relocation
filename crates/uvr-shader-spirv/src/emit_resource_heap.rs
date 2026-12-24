@@ -11,7 +11,7 @@ use crate::types::EmittedValue;
 
 const RESOURCE_HEAP_META_DWORDS_SHIFT: u32 = (RESOURCE_HEAP_META_STRIDE_BYTES / 4).trailing_zeros();
 const RESOURCE_HEAP_META_ELEMENT_FIELD: u32 = 0;
-const RESOURCE_HEAP_META_OFFSET_SHIFT_FIELD: u32 = 1;
+pub(crate) const RESOURCE_HEAP_META_OFFSET_SHIFT_FIELD: u32 = 1;
 
 #[derive(Clone, Copy)]
 pub(crate) struct HeapIndexRef {
@@ -154,6 +154,7 @@ impl Emitter<'_> {
         &mut self,
         index: ValueId,
         uniformity: IndexUniformity,
+        off_ty: IrType,
         off_val: EmittedValue,
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
@@ -163,6 +164,19 @@ impl Emitter<'_> {
             }));
         };
         let (idx_ty, idx_v) = self.lookup(index)?;
+        if matches!(off_ty, IrType::Scalar(ScalarType::U64 | ScalarType::I64)) {
+            if result_type != IrType::Scalar(ScalarType::U32) {
+                return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+            }
+            return self.emit_lane_2(idx_v, off_val, |this, idx_w, off| {
+                let lane = HeapIndexLane {
+                    idx_ty,
+                    raw_idx: idx_w,
+                    uniformity,
+                };
+                this.load_resource_heap_buffer_u32_u64_offset(heap_var, lane, off_ty, off)
+            });
+        }
         self.emit_lane_2(idx_v, off_val, |this, idx_w, off| {
             let shifted = this.add_resource_heap_offset_shift(idx_ty, idx_w, off)?;
             this.load_typed_from_u32_fn(shifted, result_type, |inner, addr| {
@@ -253,7 +267,7 @@ impl Emitter<'_> {
         ))
     }
 
-    fn load_resource_heap_meta_word(
+    pub(crate) fn load_resource_heap_meta_word(
         &mut self,
         idx_ty: IrType,
         raw_idx: Word,
@@ -346,62 +360,5 @@ impl Emitter<'_> {
         raw_idx: Word,
     ) -> Result<Word, ShaderError> {
         self.load_resource_heap_meta_word(idx_ty, raw_idx, RESOURCE_HEAP_META_ELEMENT_FIELD)
-    }
-
-    pub(crate) fn emit_resource_heap_buffer_byte_length(
-        &mut self,
-        index: ValueId,
-        uniformity: IndexUniformity,
-    ) -> Result<EmittedValue, ShaderError> {
-        let (Some(heap_var), Some(struct_ty)) = (
-            self.resources.resource_heap_buffers,
-            self.resources.resource_heap_buffer_struct_ty,
-        ) else {
-            return Err(self.err(EmissionErrorKind::InvalidBindingIndex {
-                binding_index: RESOURCE_HEAP_BINDING,
-            }));
-        };
-        let (idx_ty, idx_v) = self.lookup(index)?;
-        self.emit_lane_1(idx_v, |this, raw_idx| {
-            let u32_ty = this.types.scalar_ty(&mut this.builder, ScalarType::U32);
-            let bool_ty = this.types.scalar_ty(&mut this.builder, ScalarType::Bool);
-            let c0 = this.types.const_u32(&mut this.builder, 0);
-            let c2 = this.types.const_u32(&mut this.builder, 2);
-            let (idx_word, non_uniform) = this.prepare_heap_index(idx_ty, raw_idx, uniformity)?;
-            let ptr_ty =
-                this.types
-                    .pointer_ty(&mut this.builder, StorageClass::StorageBuffer, struct_ty);
-            let ptr = this
-                .builder
-                .access_chain(ptr_ty, None, heap_var, [idx_word])
-                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-            if non_uniform {
-                this.builder.decorate(ptr, Decoration::NonUniform, []);
-            }
-            let word_len = this
-                .builder
-                .array_length(u32_ty, None, ptr, 0)
-                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-            let raw_bytes = this
-                .builder
-                .shift_left_logical(u32_ty, None, word_len, c2)
-                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-            let shift = this.load_resource_heap_meta_word(
-                idx_ty,
-                raw_idx,
-                RESOURCE_HEAP_META_OFFSET_SHIFT_FIELD,
-            )?;
-            let in_range = this
-                .builder
-                .u_greater_than_equal(bool_ty, None, raw_bytes, shift)
-                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-            let adjusted = this
-                .builder
-                .i_sub(u32_ty, None, raw_bytes, shift)
-                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
-            this.builder
-                .select(u32_ty, None, in_range, adjusted, c0)
-                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))
-        })
     }
 }

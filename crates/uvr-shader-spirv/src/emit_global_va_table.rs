@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: MIT
 
 use rspirv::dr::Builder;
-use spirv::{FunctionControl, LoopControl, SelectionControl, StorageClass, Word};
+use spirv::{FunctionControl, LoopControl, SelectionControl, Word};
 use uvr_shader_core::{
-    EmissionErrorKind, GLOBAL_VA_TABLE_ENTRY_DWORDS, GLOBAL_VA_TABLE_ENTRY_GUEST_END_DWORD,
+    GLOBAL_VA_TABLE_ENTRY_DWORDS, GLOBAL_VA_TABLE_ENTRY_GUEST_END_DWORD,
     GLOBAL_VA_TABLE_ENTRY_GUEST_START_DWORD, GLOBAL_VA_TABLE_ENTRY_HOST_DELTA_DWORD,
-    GLOBAL_VA_TABLE_HEADER_DWORDS, GLOBAL_VA_TABLE_HEADER_ENTRY_COUNT_DWORD, ScalarType,
-    ShaderError, ShaderStage,
+    GLOBAL_VA_TABLE_HEADER_DWORDS, GLOBAL_VA_TABLE_HEADER_ENTRY_COUNT_DWORD,
+    GLOBAL_VA_TABLE_HEADER_HEAP_SLOT_COUNT_DWORD, ScalarType, ShaderError, ShaderStage,
 };
 
 use crate::types::TypeCache;
+use crate::va_table_words::{VaSearchBuilder, VaTableSection};
 
 pub struct ResolveGlobalVaFn {
     pub fn_id: Word,
     pub result_ty: Word,
+}
+
+struct VaSearchRange {
+    addr: Word,
+    first: Word,
+    end: Word,
 }
 
 struct VaSearchLabels {
@@ -42,90 +49,13 @@ impl VaSearchLabels {
     }
 }
 
-struct VaSearchBuilder<'a> {
-    builder: &'a mut Builder,
-    types: &'a mut TypeCache,
-    stage: ShaderStage,
-    table_var: Word,
-}
-
 impl VaSearchBuilder<'_> {
-    const fn err(&self) -> ShaderError {
-        ShaderError::EmissionFailed {
-            stage: self.stage,
-            reason: EmissionErrorKind::BuilderFailed,
-        }
-    }
-
-    fn begin_block(&mut self, label: Word) -> Result<(), ShaderError> {
-        let entered = self
-            .builder
-            .begin_block(Some(label))
-            .map_err(|_| self.err())?;
-        debug_assert_eq!(entered, label);
-        Ok(())
-    }
-
-    fn offset_u32(&mut self, base: Word, offset: u32) -> Result<Word, ShaderError> {
-        if offset == 0 {
-            return Ok(base);
-        }
-        let u32_ty = self.types.scalar_ty(self.builder, ScalarType::U32);
-        let c_off = self.types.const_u32(self.builder, offset);
-        self.builder
-            .i_add(u32_ty, None, base, c_off)
-            .map_err(|_| self.err())
-    }
-
-    fn load_u32(&mut self, word_idx: Word) -> Result<Word, ShaderError> {
-        let u32_ty = self.types.scalar_ty(self.builder, ScalarType::U32);
-        let c0 = self.types.const_u32(self.builder, 0);
-        let ptr_ty = self
-            .types
-            .pointer_ty(self.builder, StorageClass::StorageBuffer, u32_ty);
-        let ptr = self
-            .builder
-            .access_chain(ptr_ty, None, self.table_var, [c0, word_idx])
-            .map_err(|_| self.err())?;
-        self.builder
-            .load(u32_ty, None, ptr, None, [])
-            .map_err(|_| self.err())
-    }
-
-    fn load_u64(&mut self, word_idx: Word) -> Result<Word, ShaderError> {
-        let u32_ty = self.types.scalar_ty(self.builder, ScalarType::U32);
-        let u64_ty = self.types.scalar_ty(self.builder, ScalarType::U64);
-        let c1 = self.types.const_u32(self.builder, 1);
-        let c32 = self.types.const_u64(self.builder, 32);
-        let lo = self.load_u32(word_idx)?;
-        let hi_idx = self
-            .builder
-            .i_add(u32_ty, None, word_idx, c1)
-            .map_err(|_| self.err())?;
-        let hi = self.load_u32(hi_idx)?;
-        let lo64 = self
-            .builder
-            .u_convert(u64_ty, None, lo)
-            .map_err(|_| self.err())?;
-        let hi64 = self
-            .builder
-            .u_convert(u64_ty, None, hi)
-            .map_err(|_| self.err())?;
-        let hi_shifted = self
-            .builder
-            .shift_left_logical(u64_ty, None, hi64, c32)
-            .map_err(|_| self.err())?;
-        self.builder
-            .bitwise_or(u64_ty, None, lo64, hi_shifted)
-            .map_err(|_| self.err())
-    }
-
-    fn emit_entry_and_clamped_count(
+    fn emit_entry_and_search_range(
         &mut self,
         raw_addr: Word,
         entry_lbl: Word,
         lbl: &VaSearchLabels,
-    ) -> Result<(Word, Word), ShaderError> {
+    ) -> Result<VaSearchRange, ShaderError> {
         let u32_ty = self.types.scalar_ty(self.builder, ScalarType::U32);
         let u64_ty = self.types.scalar_ty(self.builder, ScalarType::U64);
         let bool_ty = self.types.scalar_ty(self.builder, ScalarType::Bool);
@@ -136,9 +66,6 @@ impl VaSearchBuilder<'_> {
         let c_stride = self
             .types
             .const_u32(self.builder, GLOBAL_VA_TABLE_ENTRY_DWORDS);
-        let c_count_idx = self
-            .types
-            .const_u32(self.builder, GLOBAL_VA_TABLE_HEADER_ENTRY_COUNT_DWORD);
 
         self.begin_block(entry_lbl)?;
         let addr = self
@@ -169,17 +96,26 @@ impl VaSearchBuilder<'_> {
             .builder
             .u_div(u32_ty, None, body_words, c_stride)
             .map_err(|_| self.err())?;
-        let raw_count = self.load_u32(c_count_idx)?;
-        let use_raw = self
-            .builder
-            .u_less_than(bool_ty, None, raw_count, max_entries)
-            .map_err(|_| self.err())?;
-        let count = self
-            .builder
-            .select(u32_ty, None, use_raw, raw_count, max_entries)
-            .map_err(|_| self.err())?;
+        let span_count =
+            self.load_clamped_count(GLOBAL_VA_TABLE_HEADER_ENTRY_COUNT_DWORD, max_entries)?;
+        let (first, end) = match self.section {
+            VaTableSection::GuestSpans => (self.types.const_u32(self.builder, 0), span_count),
+            VaTableSection::HeapSlots => {
+                let remaining = self
+                    .builder
+                    .i_sub(u32_ty, None, max_entries, span_count)
+                    .map_err(|_| self.err())?;
+                let slot_count = self
+                    .load_clamped_count(GLOBAL_VA_TABLE_HEADER_HEAP_SLOT_COUNT_DWORD, remaining)?;
+                let end = self
+                    .builder
+                    .i_add(u32_ty, None, span_count, slot_count)
+                    .map_err(|_| self.err())?;
+                (span_count, end)
+            }
+        };
         self.builder.branch(lbl.loop_head).map_err(|_| self.err())?;
-        Ok((addr, count))
+        Ok(VaSearchRange { addr, first, end })
     }
 
     fn emit_branchless_loop_body(
@@ -399,6 +335,7 @@ pub fn maybe_emit_resolve_global_va_fn(
     types: &mut TypeCache,
     stage: ShaderStage,
     table_var: Option<Word>,
+    section: VaTableSection,
 ) -> Result<Option<ResolveGlobalVaFn>, ShaderError> {
     let Some(table_var) = table_var else {
         return Ok(None);
@@ -408,11 +345,11 @@ pub fn maybe_emit_resolve_global_va_fn(
         types,
         stage,
         table_var,
+        section,
     };
     let u32_ty = sb.types.scalar_ty(sb.builder, ScalarType::U32);
     let u64_ty = sb.types.scalar_ty(sb.builder, ScalarType::U64);
     let bool_ty = sb.types.scalar_ty(sb.builder, ScalarType::Bool);
-    let c0_u32 = sb.types.const_u32(sb.builder, 0);
     let result_ty = sb.builder.type_struct([u64_ty, u64_ty]);
 
     let fn_ty = sb.builder.type_function(result_ty, [u64_ty]);
@@ -429,7 +366,8 @@ pub fn maybe_emit_resolve_global_va_fn(
     let next_lo_id = sb.builder.id();
     let next_hi_id = sb.builder.id();
 
-    let (addr, count) = sb.emit_entry_and_clamped_count(raw_addr, entry_lbl, &lbl)?;
+    let VaSearchRange { addr, first, end } =
+        sb.emit_entry_and_search_range(raw_addr, entry_lbl, &lbl)?;
 
     sb.begin_block(lbl.loop_head)?;
     let lo = sb
@@ -437,7 +375,7 @@ pub fn maybe_emit_resolve_global_va_fn(
         .phi(
             u32_ty,
             None,
-            [(c0_u32, lbl.read_hdr), (next_lo_id, lbl.loop_cont)],
+            [(first, lbl.read_hdr), (next_lo_id, lbl.loop_cont)],
         )
         .map_err(|_| sb.err())?;
     let hi = sb
@@ -445,7 +383,7 @@ pub fn maybe_emit_resolve_global_va_fn(
         .phi(
             u32_ty,
             None,
-            [(count, lbl.read_hdr), (next_hi_id, lbl.loop_cont)],
+            [(end, lbl.read_hdr), (next_hi_id, lbl.loop_cont)],
         )
         .map_err(|_| sb.err())?;
     let has_more = sb
@@ -467,7 +405,7 @@ pub fn maybe_emit_resolve_global_va_fn(
     sb.begin_block(lbl.loop_merge)?;
     let in_bounds = sb
         .builder
-        .u_less_than(bool_ty, None, lo, count)
+        .u_less_than(bool_ty, None, lo, end)
         .map_err(|_| sb.err())?;
     sb.builder
         .selection_merge(lbl.cand_merge, SelectionControl::NONE)

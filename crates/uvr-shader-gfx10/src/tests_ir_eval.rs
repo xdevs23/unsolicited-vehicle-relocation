@@ -326,8 +326,11 @@ impl LaneEval {
                 predicate,
             } => self.exec_global_cmpxchg(inst, addr, expected, desired, predicate),
             IrOp::BufferLoad { byte_offset, .. } => {
-                let off = self.aligned_shared_offset(byte_offset, "BufferLoad");
-                let word = self.buffer.get(&off).copied().unwrap_or(0);
+                let off = self.aligned_global_addr(byte_offset, "BufferLoad");
+                let word = u32::try_from(off)
+                    .ok()
+                    .and_then(|o| self.buffer.get(&o).copied())
+                    .unwrap_or(0);
                 self.record_scalar(inst, u64::from(word));
                 StepOutcome::Continued
             }

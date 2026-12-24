@@ -39,6 +39,7 @@ fn disjoint_dirty_ranges(base_addr: u64) -> SourceFlushSnapshot {
             global_va_write_epoch: 0,
             prev_digests: None,
             armed_runs: None,
+            diverged_pages: Vec::new(),
             runs: every_other_page()
                 .map(|page| BufferPageRun {
                     start_page: page,

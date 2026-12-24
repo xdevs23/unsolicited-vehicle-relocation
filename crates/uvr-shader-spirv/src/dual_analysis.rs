@@ -156,9 +156,9 @@ fn op_produces_dual(
             byte_offset,
             ..
         } => resource_is_dual(*buffer, dual) || dual.contains(byte_offset),
-        IrOp::BufferStride { buffer, .. } | IrOp::BufferByteLength { buffer } => {
-            resource_is_dual(*buffer, dual)
-        }
+        IrOp::BufferStride { buffer, .. }
+        | IrOp::BufferByteLength { buffer }
+        | IrOp::BufferGuestAddress { buffer } => resource_is_dual(*buffer, dual),
         IrOp::SharedLoad { byte_offset } | IrOp::GlobalLoad { addr: byte_offset } => {
             has_padded_tail || dual.contains(byte_offset)
         }

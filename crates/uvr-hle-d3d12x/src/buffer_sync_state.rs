@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "buffer_diverged_pages.rs"]
+mod diverged;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use uvr_gfx_core::BufferHandle;
 
+pub(crate) use self::diverged::{
+    DivergedPageRange, intersect_diverged_with_ranges, merge_diverged_ranges,
+    snapshot_missing_guest_digests, subtract_diverged_ranges,
+};
 use crate::buffer_dirty_track::{
-    ArmedPageSpan, RemappedPageSpan, intersect_sorted_ranges, is_page_remapped_since,
-    overlaps_sorted, punch_out_armed_spans, update_remapped_spans,
+    ArmedPageSpan, RemappedPageSpan, is_page_remapped_since, overlaps_sorted,
+    punch_out_armed_spans, update_remapped_spans,
 };
 use crate::buffer_page_sync::{BufferPageDigestCommit, coalesce_page_ranges, subtract_page_ranges};
 use crate::state::evict_map_key;
@@ -58,7 +65,7 @@ pub struct BufferSyncState {
     pub remapped_runs: Vec<RemappedPageSpan>,
     pub page_digests: Arc<PageDigests>,
     pub armed_runs: Arc<Vec<ArmedPageSpan>>,
-    pub gpu_diverged_pages: Vec<(u64, u64)>,
+    pub gpu_diverged_pages: Vec<DivergedPageRange>,
     pub global_va_clean_epoch: u64,
     pub global_va_clean_pages: Vec<(u64, u64)>,
     pub unreadable: UnreadablePages,
@@ -124,7 +131,7 @@ impl BufferSyncState {
             return;
         }
         coalesce_page_ranges(&mut remapped);
-        let diverged = intersect_sorted_ranges(&remapped, &self.gpu_diverged_pages);
+        let diverged = intersect_diverged_with_ranges(&remapped, &self.gpu_diverged_pages);
         let global_va_diverged = if global_va_write_epoch == 0 {
             Vec::new()
         } else if self.global_va_clean_epoch < global_va_write_epoch
@@ -137,7 +144,7 @@ impl BufferSyncState {
         evict_page_digests(&mut self.page_digests, unmapped);
         evict_page_digests(&mut self.page_digests, &diverged);
         evict_page_digests(&mut self.page_digests, &global_va_diverged);
-        forget_pages(&mut self.gpu_diverged_pages, &diverged);
+        subtract_diverged_ranges(&mut self.gpu_diverged_pages, &diverged);
         forget_pages(&mut self.global_va_clean_pages, unmapped);
         forget_pages(&mut self.unreadable.pages, &remapped);
         if !dirty_tracker_active
@@ -151,15 +158,16 @@ impl BufferSyncState {
         self.advance_remap_seq(&remapped);
     }
 
-    pub(crate) fn record_gpu_written_pages(&mut self, page_ranges: &[(u64, u64)]) {
-        let armed: Vec<(u64, u64)> = self
-            .armed_runs
-            .iter()
-            .map(|span| (span.start_page, span.end_page))
-            .collect();
-        let written_armed = intersect_sorted_ranges(page_ranges, &armed);
-        evict_page_digests(&mut self.page_digests, &written_armed);
-        self.mark_diverged(page_ranges);
+    pub(crate) fn record_gpu_written_pages(
+        &mut self,
+        page_ranges: &[(u64, u64)],
+        write_seq: u64,
+        missing_digests: &[(u64, [u8; 32])],
+    ) {
+        if !missing_digests.is_empty() {
+            Arc::make_mut(&mut self.page_digests).extend(missing_digests.iter().copied());
+        }
+        self.mark_diverged_at(page_ranges, write_seq, true);
         self.advance_remap_seq(page_ranges);
     }
 
@@ -179,7 +187,7 @@ impl BufferSyncState {
         page_ranges: &[(u64, u64)],
         snapshot_global_va_epoch: u64,
     ) {
-        forget_pages(&mut self.gpu_diverged_pages, page_ranges);
+        subtract_diverged_ranges(&mut self.gpu_diverged_pages, page_ranges);
         if snapshot_global_va_epoch == 0 || page_ranges.is_empty() {
             return;
         }
@@ -193,8 +201,22 @@ impl BufferSyncState {
     }
 
     pub(crate) fn mark_diverged(&mut self, page_ranges: &[(u64, u64)]) {
-        self.gpu_diverged_pages.extend_from_slice(page_ranges);
-        coalesce_page_ranges(&mut self.gpu_diverged_pages);
+        merge_diverged_ranges(&mut self.gpu_diverged_pages, page_ranges, 0, false);
+        forget_pages(&mut self.global_va_clean_pages, page_ranges);
+    }
+
+    pub(crate) fn mark_diverged_at(
+        &mut self,
+        page_ranges: &[(u64, u64)],
+        write_seq: u64,
+        definite: bool,
+    ) {
+        merge_diverged_ranges(
+            &mut self.gpu_diverged_pages,
+            page_ranges,
+            write_seq,
+            definite,
+        );
         forget_pages(&mut self.global_va_clean_pages, page_ranges);
     }
 }

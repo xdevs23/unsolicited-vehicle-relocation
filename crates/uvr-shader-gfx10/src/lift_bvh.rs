@@ -1,32 +1,31 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ResourceRef, ScalarType, ShaderError,
-    SubgroupOp, ValueId, WaveSize,
+    BinaryOp, BlockId, ComparePredicate, IrOp, IrType, ScalarType, ShaderError, SubgroupOp,
+    ValueId, WaveSize,
 };
 
 use crate::lift::LiftContext;
-use crate::lift_bindings::ResourceChoices;
 use crate::lift_bvh_intersect::{BvhEmit, INVALID_NODE_ID, RayInputs, Vec3};
+use crate::lift_bvh_node::{
+    BoxHitOrder, BvhBase, BvhNode, NODE_TYPE_MASK, read_fetched_bvh_order,
+    read_inline_bvh_descriptor, unresolved_bvh_descriptor,
+};
 use crate::lift_dispatch::{dispatch_resource, ensure_loop_header_pre_split};
 use crate::lift_image::MimgArgs;
 use crate::lift_mimg_operands::read_vaddr_scalar;
-use crate::lift_vop_ext::{emit_cmp, emit_sel};
+use crate::lift_vop_ext::emit_cmp;
 use crate::opcodes::MIMG_OP_IMAGE_BVH64_INTERSECT_RAY;
 
-const NODE_TYPE_MASK: u64 = 0x7;
-const NODE_OFFSET_MASK: u64 = (u32::MAX as u64) & !NODE_TYPE_MASK;
-const NODE_OFFSET_SHIFT: u64 = 3;
+const BVH_DESCRIPTOR_DWORDS: u8 = 4;
 const NODE_TYPE_BOX16: u64 = 4;
 const NODE_TYPE_BOX32: u64 = 5;
 
 fn read_ray_inputs(ctx: &mut LiftContext<'_>, block: BlockId, args: &MimgArgs<'_>) -> RayInputs {
-    let base = if args.op == MIMG_OP_IMAGE_BVH64_INTERSECT_RAY {
-        2u8
-    } else {
-        1u8
-    };
     let node_ptr_lo = read_vaddr_scalar(ctx, block, args.vaddrs, 0, ScalarType::U32);
+    let node_ptr_hi = (args.op == MIMG_OP_IMAGE_BVH64_INTERSECT_RAY)
+        .then(|| read_vaddr_scalar(ctx, block, args.vaddrs, 1, ScalarType::U32));
+    let base = if node_ptr_hi.is_some() { 2u8 } else { 1u8 };
     let extent = read_vaddr_scalar(ctx, block, args.vaddrs, base, ScalarType::F32);
     let read_vec3 = |ctx: &mut LiftContext<'_>, start: u8| -> Vec3 {
         [
@@ -50,6 +49,7 @@ fn read_ray_inputs(ctx: &mut LiftContext<'_>, block: BlockId, args: &MimgArgs<'_
     };
     RayInputs {
         node_ptr_lo,
+        node_ptr_hi,
         extent,
         origin,
         dir,
@@ -113,9 +113,9 @@ fn emit_wave64_guarded_stage(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
     lane_cond: ValueId,
-    node_offset: ValueId,
+    node: BvhNode,
     acc: [ValueId; 4],
-    eval_stage: impl FnOnce(&mut BvhEmit<'_, '_>, ValueId) -> [ValueId; 4],
+    eval_stage: impl FnOnce(&mut BvhEmit<'_, '_>, BvhNode) -> [ValueId; 4],
 ) -> Result<[ValueId; 4], ShaderError> {
     let ballot = ctx.ssa.emit(
         *cur_block,
@@ -132,39 +132,36 @@ fn emit_wave64_guarded_stage(
         cur_block,
         any_lane,
         |ctx, blk| {
-            let zero32 = ctx.ssa.emit_const(ScalarType::U32, 0);
-            let safe_off = emit_sel(ctx, *blk, ScalarType::U32, lane_cond, node_offset, zero32);
             let mut emit = BvhEmit { ctx, block: *blk };
-            let vals = eval_stage(&mut emit, safe_off);
+            let lane_node = emit.node_in_active_lanes(node, lane_cond);
+            let vals = eval_stage(&mut emit, lane_node);
             Ok(emit.sel_u32x4(lane_cond, vals, acc))
         },
         |_, _| Ok(acc),
     )
 }
 
-fn emit_bvh_for_buffer(
+fn emit_bvh_node_test(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
-    buffer: ResourceRef,
+    base: BvhBase,
+    order: BoxHitOrder,
     ray: &RayInputs,
 ) -> Result<[ValueId; 4], ShaderError> {
     ensure_loop_header_pre_split(ctx, cur_block)?;
-    let (node_type, node_offset, is_tri, is_box16, is_box32) = {
+    let (node_type, node, is_tri, is_box16, is_box32) = {
         let mut emit = BvhEmit {
             ctx,
             block: *cur_block,
         };
         let type_mask = emit.const_u32(NODE_TYPE_MASK);
-        let off_mask = emit.const_u32(NODE_OFFSET_MASK);
-        let off_shift = emit.const_u32(NODE_OFFSET_SHIFT);
         let node_type = emit.ubin(BinaryOp::BitAnd, ray.node_ptr_lo, type_mask);
-        let masked_ptr = emit.ubin(BinaryOp::BitAnd, ray.node_ptr_lo, off_mask);
-        let node_offset = emit.ubin(BinaryOp::Shl, masked_ptr, off_shift);
+        let node = emit.locate_node(base, ray);
         let box16_ty = emit.const_u32(NODE_TYPE_BOX16);
         let box32_ty = emit.const_u32(NODE_TYPE_BOX32);
         (
             node_type,
-            node_offset,
+            node,
             emit.cmp(ComparePredicate::Lt, node_type, box16_ty),
             emit.cmp(ComparePredicate::Eq, node_type, box16_ty),
             emit.cmp(ComparePredicate::Eq, node_type, box32_ty),
@@ -174,15 +171,14 @@ fn emit_bvh_for_buffer(
     if ctx.ssa.wave_size() == WaveSize::Wave64 {
         let invalid = ctx.ssa.emit_const(ScalarType::U32, INVALID_NODE_ID);
         let acc = [invalid; 4];
-        let acc = emit_wave64_guarded_stage(ctx, cur_block, is_tri, node_offset, acc, |e, off| {
-            e.intersect_triangle(buffer, off, node_type, ray)
+        let acc = emit_wave64_guarded_stage(ctx, cur_block, is_tri, node, acc, |e, node| {
+            e.intersect_triangle(node, node_type, ray)
         })?;
-        let acc =
-            emit_wave64_guarded_stage(ctx, cur_block, is_box16, node_offset, acc, |e, off| {
-                e.intersect_box16(buffer, off, ray)
-            })?;
-        return emit_wave64_guarded_stage(ctx, cur_block, is_box32, node_offset, acc, |e, off| {
-            e.intersect_box32(buffer, off, ray)
+        let acc = emit_wave64_guarded_stage(ctx, cur_block, is_box16, node, acc, |e, node| {
+            e.intersect_box16(node, order, ray)
+        })?;
+        return emit_wave64_guarded_stage(ctx, cur_block, is_box32, node, acc, |e, node| {
+            e.intersect_box32(node, order, ray)
         });
     }
 
@@ -192,7 +188,7 @@ fn emit_bvh_for_buffer(
         is_tri,
         |ctx, blk| {
             let mut emit = BvhEmit { ctx, block: *blk };
-            Ok(emit.intersect_triangle(buffer, node_offset, node_type, ray))
+            Ok(emit.intersect_triangle(node, node_type, ray))
         },
         |ctx, blk| {
             branch_u32x4(
@@ -201,7 +197,7 @@ fn emit_bvh_for_buffer(
                 is_box16,
                 |ctx, b16| {
                     let mut emit = BvhEmit { ctx, block: *b16 };
-                    Ok(emit.intersect_box16(buffer, node_offset, ray))
+                    Ok(emit.intersect_box16(node, order, ray))
                 },
                 |ctx, after| {
                     branch_u32x4(
@@ -210,7 +206,7 @@ fn emit_bvh_for_buffer(
                         is_box32,
                         |ctx, b32| {
                             let mut emit = BvhEmit { ctx, block: *b32 };
-                            Ok(emit.intersect_box32(buffer, node_offset, ray))
+                            Ok(emit.intersect_box32(node, order, ray))
                         },
                         |ctx, _| Ok([ctx.ssa.emit_const(ScalarType::U32, INVALID_NODE_ID); 4]),
                     )
@@ -220,27 +216,48 @@ fn emit_bvh_for_buffer(
     )
 }
 
+fn write_bvh_results(
+    ctx: &mut LiftContext<'_>,
+    block: BlockId,
+    args: &MimgArgs<'_>,
+    results: [ValueId; 4],
+) {
+    let mut dst_idx = 0u8;
+    for (comp, &val) in results.iter().enumerate() {
+        if ((args.dmask >> comp) & 1) != 0 {
+            ctx.write_vgpr(block, args.vdata.wrapping_add(dst_idx), val);
+            dst_idx = dst_idx.wrapping_add(1);
+        }
+    }
+}
+
 pub fn lift_mimg_bvh_intersect_ray(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
     args: &MimgArgs<'_>,
-    buffer_choices: &ResourceChoices,
+    pc: usize,
 ) -> Result<(), ShaderError> {
+    if let Some(inline) = read_inline_bvh_descriptor(ctx, *cur_block, args, pc)? {
+        let ray = read_ray_inputs(ctx, *cur_block, args);
+        let results = emit_bvh_node_test(ctx, cur_block, inline.base, inline.order, &ray)?;
+        write_bvh_results(ctx, *cur_block, args, results);
+        return Ok(());
+    }
+    let Some(buffer_choices) =
+        ctx.resolve_resource_if_known(*cur_block, pc, args.srsrc, BVH_DESCRIPTOR_DWORDS)?
+    else {
+        return Err(unresolved_bvh_descriptor(*cur_block, pc, args.srsrc));
+    };
+    let order = read_fetched_bvh_order(ctx, *cur_block, args, pc)?;
     let ray = read_ray_inputs(ctx, *cur_block, args);
     dispatch_resource(
         ctx,
         cur_block,
         args.srsrc,
-        buffer_choices,
+        &buffer_choices,
         |ctx, blk, buffer| {
-            let results = emit_bvh_for_buffer(ctx, blk, buffer, &ray)?;
-            let mut dst_idx = 0u8;
-            for (comp, &val) in results.iter().enumerate() {
-                if ((args.dmask >> comp) & 1) != 0 {
-                    ctx.write_vgpr(*blk, args.vdata.wrapping_add(dst_idx), val);
-                    dst_idx = dst_idx.wrapping_add(1);
-                }
-            }
+            let results = emit_bvh_node_test(ctx, blk, BvhBase::Buffer(buffer), order, &ray)?;
+            write_bvh_results(ctx, *blk, args, results);
             Ok(())
         },
     )

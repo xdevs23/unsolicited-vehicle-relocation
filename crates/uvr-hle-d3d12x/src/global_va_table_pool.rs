@@ -318,36 +318,37 @@ impl GlobalVaTableState {
 pub(crate) struct GlobalVaTableReservationGuard<'a> {
     inner: &'a D3D12XInner,
     dev_handle: u64,
-    token: Option<GlobalVaTableReleaseToken>,
+    tokens: Vec<GlobalVaTableReleaseToken>,
 }
 
 impl<'a> GlobalVaTableReservationGuard<'a> {
     pub(crate) const fn new(
         inner: &'a D3D12XInner,
         dev_handle: u64,
-        token: Option<GlobalVaTableReleaseToken>,
+        tokens: Vec<GlobalVaTableReleaseToken>,
     ) -> Self {
         Self {
             inner,
             dev_handle,
-            token,
+            tokens,
         }
     }
 
     pub(crate) fn disarm(&mut self) {
-        self.token = None;
+        self.tokens.clear();
     }
 }
 
 impl Drop for GlobalVaTableReservationGuard<'_> {
     fn drop(&mut self) {
-        if let Some(token) = self.token.take()
+        let tokens = std::mem::take(&mut self.tokens);
+        if !tokens.is_empty()
             && let Err(err) = self
                 .inner
                 .tables
-                .release_global_va_table_reservation(self.dev_handle, token)
+                .release_global_va_table_reservations(self.dev_handle, tokens)
         {
-            eprintln!("uvr-hle-d3d12x: failed releasing global VA table reservation: {err}");
+            eprintln!("uvr-hle-d3d12x: failed releasing global VA table reservations: {err}");
         }
     }
 }

@@ -136,7 +136,7 @@ fn resource_heap_spans_excludes_bound_only_until_upgraded_and_lru_evicts_cold_bo
             soft_cap_bytes: 0,
             vram_share_bytes: u64::MAX,
         },
-        |_| true,
+        |_| false,
     );
     assert_eq!(evicted, vec![test_buf(3)]);
     assert_eq!(pool.bound_only_bytes(), 0x8000);
@@ -154,7 +154,7 @@ fn resource_heap_spans_excludes_bound_only_until_upgraded_and_lru_evicts_cold_bo
     heap_bufs.sort_unstable_by_key(|b| b.get());
     assert_eq!(heap_bufs, vec![test_buf(1), test_buf(2)]);
 
-    let pressure_evicted = pool.evict_lru_bound_only(BoundSpanCap::KeepCurrentSubmit, |_| true);
+    let pressure_evicted = pool.evict_lru_bound_only(BoundSpanCap::KeepCurrentSubmit, |_| false);
     assert_eq!(pressure_evicted, vec![test_buf(4)]);
     assert_eq!(pool.bound_only_bytes(), 0);
     assert!(pool.resolve(0x10_000, 0x1000).is_some());

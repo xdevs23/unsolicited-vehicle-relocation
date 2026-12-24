@@ -27,7 +27,7 @@ pub(crate) struct TranslatedOps {
 }
 
 #[derive(Default)]
-struct BufferPageSet(HashMap<BufferHandle, Vec<(u64, u64)>>);
+struct BufferPageSet(Vec<(BufferHandle, Vec<(u64, u64)>)>);
 
 impl BufferPageSet {
     fn push_bytes(&mut self, buf: BufferHandle, offset: u64, size: u64) {
@@ -36,17 +36,20 @@ impl BufferPageSet {
         }
         let start_page = offset / BUFFER_SYNC_PAGE_SIZE;
         let end_page = offset.saturating_add(size).div_ceil(BUFFER_SYNC_PAGE_SIZE);
-        self.0.entry(buf).or_default().push((start_page, end_page));
+        if let Some((last_buf, ranges)) = self.0.last_mut()
+            && *last_buf == buf
+        {
+            ranges.push((start_page, end_page));
+        } else {
+            self.0.push((buf, vec![(start_page, end_page)]));
+        }
     }
 
-    fn into_coalesced(self) -> Vec<(BufferHandle, Vec<(u64, u64)>)> {
+    fn into_coalesced(mut self) -> Vec<(BufferHandle, Vec<(u64, u64)>)> {
+        for (_, ranges) in &mut self.0 {
+            coalesce_page_ranges(ranges);
+        }
         self.0
-            .into_iter()
-            .map(|(buf, mut ranges)| {
-                coalesce_page_ranges(&mut ranges);
-                (buf, ranges)
-            })
-            .collect()
     }
 }
 

@@ -111,6 +111,7 @@ pub(crate) fn verify_buffer_or_shared_types(
 ) -> Result<(), IrVerifyError> {
     if let IrOp::BufferStride { buffer, .. }
     | IrOp::BufferByteLength { buffer }
+    | IrOp::BufferGuestAddress { buffer }
     | IrOp::BufferLoad { buffer, .. }
     | IrOp::BufferFormatLoad { buffer, .. }
     | IrOp::BufferFormatStore { buffer, .. }
@@ -122,8 +123,11 @@ pub(crate) fn verify_buffer_or_shared_types(
         require_resource_ref(defs, block, idx, *buffer)?;
     }
     match &inst.op {
-        IrOp::BufferByteLength { .. } => {
-            let expected = IrType::Scalar(ScalarType::U32);
+        IrOp::BufferByteLength { .. } | IrOp::BufferGuestAddress { .. } => {
+            let expected = IrType::Scalar(match inst.op {
+                IrOp::BufferGuestAddress { .. } => ScalarType::U64,
+                _ => ScalarType::U32,
+            });
             if inst.result_type != expected {
                 return Err(IrVerifyError::TypeMismatch {
                     block,

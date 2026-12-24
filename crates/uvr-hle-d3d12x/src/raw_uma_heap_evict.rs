@@ -192,6 +192,7 @@ impl RawUmaHeapBufferPool {
                     self.bound_only_bytes = self.bound_only_bytes.saturating_sub(bytes);
                 }
                 self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
+                crate::state::evict_map_key(&mut self.by_buffer, &pooled.span.buffer);
                 removed.push(pooled.span.buffer);
             }
         }
@@ -245,7 +246,7 @@ impl RawUmaHeapBufferPool {
     pub(crate) fn evict_lru_bound_only(
         &mut self,
         cap: BoundSpanCap,
-        mut can_evict: impl FnMut(BufferHandle) -> bool,
+        mut is_pinned: impl FnMut(BufferHandle) -> bool,
     ) -> Vec<BufferHandle> {
         let (submit_gen, frame) = (self.submit_gen, self.frame);
         let min_target = match cap {
@@ -258,25 +259,32 @@ impl RawUmaHeapBufferPool {
         if self.bound_only_bytes <= min_target {
             return Vec::new();
         }
-        let mut victims: Vec<(bool, u64, u64, u64, SpanLocator)> = self
-            .located_spans()
-            .filter(|(_, pooled)| {
-                !pooled.in_resource_heap
-                    && pooled.last_used_submit < submit_gen
-                    && can_evict(pooled.span.buffer)
-            })
-            .map(|(locator, pooled)| {
-                (
+        let mut pinned_bytes = 0u64;
+        let mut victims: Vec<(bool, u64, u64, u64, SpanLocator)> = Vec::new();
+        for (locator, pooled) in self.located_spans() {
+            if pooled.in_resource_heap {
+                continue;
+            }
+            if is_pinned(pooled.span.buffer) {
+                pinned_bytes = pinned_bytes.saturating_add(pooled.span.byte_size);
+                continue;
+            }
+            if pooled.last_used_submit < submit_gen {
+                victims.push((
                     pooled.is_recent(frame),
                     pooled.last_used_submit,
                     pooled.insert_order,
                     pooled.span.byte_size,
                     locator,
-                )
-            })
-            .collect();
+                ));
+            }
+        }
+        let unpinned_bytes = self.bound_only_bytes.saturating_sub(pinned_bytes);
+        if unpinned_bytes <= min_target {
+            return Vec::new();
+        }
         victims.sort_unstable_by_key(|&(recent, used, order, ..)| (recent, used, order));
-        let mut remaining = self.bound_only_bytes;
+        let mut remaining = unpinned_bytes;
         let mut evicted = Vec::new();
         for (recent, _, _, bytes, locator) in victims {
             let cap_for_span = match cap {

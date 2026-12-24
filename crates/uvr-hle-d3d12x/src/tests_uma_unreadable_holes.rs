@@ -29,6 +29,7 @@ fn make_live_uma_snapshot(buf_id: u64, base_addr: u64, page_count: u64) -> Sourc
             global_va_write_epoch: 0,
             prev_digests: None,
             armed_runs: Some(Arc::new(Vec::new())),
+            diverged_pages: Vec::new(),
             runs: vec![BufferPageRun {
                 start_page: 0,
                 end_page: page_count,

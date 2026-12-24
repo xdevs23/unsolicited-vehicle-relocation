@@ -233,6 +233,7 @@ fn pipeline_layout_desc_preserves_image_component_types_and_distinct_layout_keys
         vs_outputs: Vec::new(),
         ps_flat_inputs: Vec::new(),
         workgroup_size: [64, 1, 1],
+        uses_heap_guest_address: false,
     };
 
     let atomic_entry = make_stage(ImageComponentType::Uint, ImageViewKind::Dim2D);
@@ -311,6 +312,7 @@ fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_metadata() {
         vs_outputs: Vec::new(),
         ps_flat_inputs: Vec::new(),
         workgroup_size: [1, 1, 1],
+        uses_heap_guest_address: false,
     };
 
     let vs_float = make_stage(

@@ -39,6 +39,7 @@ fn accessed_descriptor(op: &IrOp) -> Option<(ResourceRef, DescriptorAccess)> {
         IrOp::BufferLoad { buffer, .. }
         | IrOp::BufferStride { buffer, .. }
         | IrOp::BufferByteLength { buffer }
+        | IrOp::BufferGuestAddress { buffer }
         | IrOp::BufferStore { buffer, .. }
         | IrOp::BufferMaskedStore { buffer, .. }
         | IrOp::BufferFormatLoad { buffer, .. }

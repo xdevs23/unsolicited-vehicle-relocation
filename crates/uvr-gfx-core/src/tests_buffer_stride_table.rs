@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 use super::{
-    BUFFER_STRIDE_TABLE_HEADER_BYTES, BUFFER_STRIDE_TABLE_HEADER_DWORDS,
-    BUFFER_STRIDE_TABLE_LANE_BASE_DWORD, BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD,
-    BUFFER_STRIDE_TABLE_LANE_DWORDS, BUFFER_STRIDE_TABLE_LANE_GROUP_LEN_DWORD,
-    BUFFER_STRIDE_TABLE_LANE_MIN_GROUP_DWORD, BufferStrideTableEntry,
-    DESCRIPTOR_BINDING_PARAM_STRIDE, pack_buffer_stride_table,
+    BUFFER_STRIDE_TABLE_GUEST_ADDRESS_BASE_DWORD, BUFFER_STRIDE_TABLE_HEADER_BYTES,
+    BUFFER_STRIDE_TABLE_HEADER_DWORDS, BUFFER_STRIDE_TABLE_LANE_BASE_DWORD,
+    BUFFER_STRIDE_TABLE_LANE_COUNT_DWORD, BUFFER_STRIDE_TABLE_LANE_DWORDS,
+    BUFFER_STRIDE_TABLE_LANE_GROUP_LEN_DWORD, BUFFER_STRIDE_TABLE_LANE_MIN_GROUP_DWORD,
+    BufferStrideTableEntry, DESCRIPTOR_BINDING_PARAM_STRIDE, pack_buffer_stride_table,
 };
 use crate::buffer_format::{BufferElement, BufferFormat, BufferFormatLayout, BufferNumericFormat};
 
@@ -63,7 +63,7 @@ fn pack_and_lookup_empty_table() {
     };
     assert_eq!(bytes.len(), BUFFER_STRIDE_TABLE_HEADER_BYTES);
     let words = words_from_bytes(&bytes);
-    assert_eq!(words, vec![0, 0]);
+    assert_eq!(words, vec![0, 0, 0]);
     for binding in [0, 1234] {
         assert_eq!(
             lookup_packed_buffer_element(&words, binding),
@@ -132,5 +132,37 @@ fn typed_entries_carry_format_beside_stride() {
     assert_eq!(
         lookup_packed_buffer_element(&words, 1154),
         Some(BufferElement::UNSPECIFIED)
+    );
+}
+
+#[test]
+fn guest_addresses_extend_the_table_without_moving_its_elements() {
+    let binding = 3 * DESCRIPTOR_BINDING_PARAM_STRIDE + 1;
+    let plain = [
+        BufferStrideTableEntry::new(1, element(8, BufferFormat::RAW)),
+        BufferStrideTableEntry::new(binding, element(16, BufferFormat::RAW)),
+    ];
+    let addressed = plain.map(|entry| entry.with_guest_address(0x12_3456_7800));
+    let [Some(plain), Some(addressed)] =
+        [&plain, &addressed].map(|entries| pack_buffer_stride_table(entries))
+    else {
+        panic!("tables must pack");
+    };
+    let (plain, addressed) = (words_from_bytes(&plain), words_from_bytes(&addressed));
+    let address_base = addressed[BUFFER_STRIDE_TABLE_GUEST_ADDRESS_BASE_DWORD as usize];
+    assert_eq!(
+        plain[BUFFER_STRIDE_TABLE_GUEST_ADDRESS_BASE_DWORD as usize],
+        0
+    );
+    assert_eq!(address_base as usize, plain.len());
+    for binding in [1, binding, binding + 1] {
+        assert_eq!(
+            lookup_packed_buffer_element(&addressed, binding),
+            lookup_packed_buffer_element(&plain, binding)
+        );
+    }
+    assert_eq!(
+        addressed[plain.len()..],
+        [0x3456_7800, 0x12, 0, 0, 0, 0, 0x3456_7800, 0x12]
     );
 }

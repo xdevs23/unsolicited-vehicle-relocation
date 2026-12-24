@@ -28,7 +28,7 @@ mod compiler_fingerprint {
 }
 
 const STAGE_ARTIFACT_MAGIC: [u8; 4] = *b"UVRS";
-const STAGE_ARTIFACT_VERSION: u32 = 6;
+const STAGE_ARTIFACT_VERSION: u32 = 7;
 
 #[must_use]
 pub const fn stage_compiler_fingerprint() -> ContentDigest {

@@ -45,7 +45,7 @@ pub(crate) struct PreparedExecution {
     pub alias_refreshed_images: Vec<ImageHandle>,
     pub gpu_written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
     pub query_value_writes: Vec<(usize, PendingValueWrite)>,
-    pub global_va_table_reservation: Option<GlobalVaTableReservation>,
+    pub global_va_table_reservations: Vec<GlobalVaTableReservation>,
     pub obsolete_global_va_buffers: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
     pub buffer_stride_table_reservation: Option<BufferStrideTableReservation>,
     pub obsolete_buffer_stride_buffer: Option<(Arc<dyn GraphicsDevice>, BufferHandle)>,
@@ -72,11 +72,13 @@ pub(super) fn abort_global_va_sync(
     dev_handle: u64,
     global_va_sync: GlobalVaTableSync,
 ) {
-    if let Some(reservation) = global_va_sync.reservation
+    if !global_va_sync.reservations.is_empty()
         && let Some(dev) = tables.devices.get_mut(&dev_handle)
     {
-        dev.global_va_table
-            .release_reservation(reservation.release_token());
+        for reservation in global_va_sync.reservations {
+            dev.global_va_table
+                .release_reservation(reservation.release_token());
+        }
     }
     if let Some((gdev, old_bufs)) = global_va_sync.retired_buffers {
         destroy_global_va_table_buffers(gdev.as_ref(), &old_bufs);
@@ -172,7 +174,7 @@ pub(super) fn assemble_prepared_execution(args: AssemblePreparedArgs) -> Prepare
         alias_refreshed_images: alias_plan.refreshed_images,
         gpu_written_buffer_pages: translated.written_buffer_pages,
         query_value_writes: translated.query_value_writes,
-        global_va_table_reservation: global_va_sync.reservation,
+        global_va_table_reservations: global_va_sync.reservations,
         obsolete_global_va_buffers: global_va_sync.retired_buffers,
         buffer_stride_table_reservation: stride_sync.reservation,
         obsolete_buffer_stride_buffer: stride_sync.retired_buffer,

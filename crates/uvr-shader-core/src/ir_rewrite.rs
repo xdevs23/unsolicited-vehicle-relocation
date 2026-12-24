@@ -191,7 +191,9 @@ fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
             remap_resource(buffer, map);
             *byte_offset = map(*byte_offset);
         }
-        IrOp::BufferStride { buffer, .. } | IrOp::BufferByteLength { buffer } => {
+        IrOp::BufferStride { buffer, .. }
+        | IrOp::BufferByteLength { buffer }
+        | IrOp::BufferGuestAddress { buffer } => {
             remap_resource(buffer, map);
         }
         IrOp::BufferStore {
@@ -339,17 +341,14 @@ pub(crate) fn remap_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> Valu
                 *elem = map(*elem);
             }
         }
-        IrOp::Phi { incoming } => {
-            for (_, val) in incoming {
-                *val = map(*val);
-            }
-        }
+        IrOp::Phi { incoming } => incoming.iter_mut().for_each(|(_, val)| *val = map(*val)),
         IrOp::BufferLoad { .. }
         | IrOp::BufferFormatLoad { .. }
         | IrOp::BufferFormatStore { .. }
         | IrOp::BufferMaskedStore { .. }
         | IrOp::BufferStride { .. }
         | IrOp::BufferByteLength { .. }
+        | IrOp::BufferGuestAddress { .. }
         | IrOp::StoreOutput { .. }
         | IrOp::StoreBuiltIn { .. }
         | IrOp::StoreMeshPosition { .. }

@@ -305,7 +305,8 @@ fn has_non_uniform_heap_ref(op: &IrOp) -> bool {
         IrOp::BufferLoad { buffer, .. }
         | IrOp::BufferFormatLoad { buffer, .. }
         | IrOp::BufferStride { buffer, .. }
-        | IrOp::BufferByteLength { buffer } => resource_is_non_uniform(*buffer),
+        | IrOp::BufferByteLength { buffer }
+        | IrOp::BufferGuestAddress { buffer } => resource_is_non_uniform(*buffer),
         IrOp::ImageSample {
             texture, sampler, ..
         }

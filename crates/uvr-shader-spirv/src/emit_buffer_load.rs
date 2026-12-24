@@ -211,6 +211,74 @@ impl Emitter<'_> {
         }
     }
 
+    pub(crate) fn load_buffer_u32_word_u64_offset(
+        &mut self,
+        bvar: BufferVar,
+        off_ty: IrType,
+        byte_offset_u64: Word,
+    ) -> Result<Word, ShaderError> {
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        let u64_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U64);
+        let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
+        let byte_offset_u64 =
+            self.emit_bitcast_word(off_ty, IrType::Scalar(ScalarType::U64), byte_offset_u64)?;
+        let c2 = self.types.const_u64(&mut self.builder, 2);
+        let word_idx_u64 = self
+            .builder
+            .shift_right_logical(u64_ty, None, byte_offset_u64, c2)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        let array_len_u64 = match bvar {
+            BufferVar::StorageBuffer(var) => {
+                let len_u32 = self
+                    .builder
+                    .array_length(u32_ty, None, var, 0)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+                self.builder
+                    .u_convert(u64_ty, None, len_u32)
+                    .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?
+            }
+            BufferVar::PushConstant(_) => self.types.const_u64(
+                &mut self.builder,
+                u64::from(self.resources.push_constant_dwords),
+            ),
+            BufferVar::UniformBuffer(_) => self.types.const_u64(
+                &mut self.builder,
+                u64::from(self.plan.uniform_vec4_count).saturating_mul(4),
+            ),
+        };
+        let in_bounds = self
+            .builder
+            .u_less_than(bool_ty, None, word_idx_u64, array_len_u64)
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
+        self.emit_predicated_value(Some(in_bounds), IrType::Scalar(ScalarType::U32), |this| {
+            let word_idx = this
+                .builder
+                .u_convert(u32_ty, None, word_idx_u64)
+                .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+            match bvar {
+                BufferVar::StorageBuffer(var) => {
+                    this.load_u32_element(StorageClass::StorageBuffer, var, &[word_idx])
+                }
+                BufferVar::PushConstant(var) => {
+                    this.load_u32_element(StorageClass::PushConstant, var, &[word_idx])
+                }
+                BufferVar::UniformBuffer(var) => {
+                    let c2_u32 = this.types.const_u32(&mut this.builder, 2);
+                    let c3_u32 = this.types.const_u32(&mut this.builder, 3);
+                    let vec_idx = this
+                        .builder
+                        .shift_right_logical(u32_ty, None, word_idx, c2_u32)
+                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+                    let comp_idx = this
+                        .builder
+                        .bitwise_and(u32_ty, None, word_idx, c3_u32)
+                        .map_err(|_| this.err(EmissionErrorKind::BuilderFailed))?;
+                    this.load_u32_element(StorageClass::Uniform, var, &[vec_idx, comp_idx])
+                }
+            }
+        })
+    }
+
     pub fn emit_buffer_load(
         &mut self,
         buffer: ResourceRef,
@@ -220,10 +288,11 @@ impl Emitter<'_> {
         let binding_index = match buffer {
             ResourceRef::Binding(binding_index) => binding_index,
             ResourceRef::Heap { index, uniformity } => {
-                let (_, off_val) = self.lookup(byte_offset)?;
+                let (off_ty, off_val) = self.lookup(byte_offset)?;
                 return self.emit_resource_heap_buffer_load(
                     index,
                     uniformity,
+                    off_ty,
                     off_val,
                     result_type,
                 );
@@ -243,7 +312,15 @@ impl Emitter<'_> {
                 this.emit_bitcast_word(IrType::Scalar(ScalarType::U32), result_type, raw)
             });
         }
-        let (_, off_val) = self.lookup(byte_offset)?;
+        let (off_ty, off_val) = self.lookup(byte_offset)?;
+        if matches!(off_ty, IrType::Scalar(ScalarType::U64 | ScalarType::I64)) {
+            if result_type != IrType::Scalar(ScalarType::U32) {
+                return Err(self.err(EmissionErrorKind::UnsupportedOperation));
+            }
+            return self.emit_lane_1(off_val, |this, off| {
+                this.load_buffer_u32_word_u64_offset(bvar, off_ty, off)
+            });
+        }
         self.emit_lane_1(off_val, |this, off| {
             this.load_typed_from_u32_fn(off, result_type, |inner, addr| {
                 inner.load_buffer_u32_word(bvar, addr)

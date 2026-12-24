@@ -256,6 +256,9 @@ pub(crate) fn build_pipeline_metadata(
     if layout_uses_resource_heap_stride_table(layout_desc) {
         layout_flags.insert(PipelineLayoutFlags::RESOURCE_HEAP_STRIDE_TABLE);
     }
+    if entries.iter().any(|entry| entry.uses_heap_guest_address) {
+        layout_flags.insert(PipelineLayoutFlags::HEAP_GUEST_ADDRESS);
+    }
     PipelineMetadata {
         descriptor_slot_count: slots.descriptor_slot_count,
         sampler_slot_count: slots.sampler_slot_count,

@@ -341,14 +341,17 @@ fn is_draw_uniform_value(
     true
 }
 
-fn visit_heap_index_operands_mut(op: &mut IrOp, mut f: impl FnMut(ValueId, &mut IndexUniformity)) {
-    let (res, samp) = match op {
+pub(crate) const fn resource_refs_mut(
+    op: &mut IrOp,
+) -> (Option<&mut ResourceRef>, Option<&mut SamplerRef>) {
+    match op {
         IrOp::BufferLoad { buffer, .. }
         | IrOp::BufferFormatLoad { buffer, .. }
         | IrOp::BufferFormatStore { buffer, .. }
         | IrOp::BufferMaskedStore { buffer, .. }
         | IrOp::BufferStride { buffer, .. }
         | IrOp::BufferByteLength { buffer }
+        | IrOp::BufferGuestAddress { buffer }
         | IrOp::BufferStore { buffer, .. }
         | IrOp::BufferAtomic { buffer, .. }
         | IrOp::BufferAtomicCompareExchange { buffer, .. } => (Some(buffer), None),
@@ -367,7 +370,11 @@ fn visit_heap_index_operands_mut(op: &mut IrOp, mut f: impl FnMut(ValueId, &mut 
         | IrOp::ImageAtomic { texture, .. }
         | IrOp::ImageAtomicCompareExchange { texture, .. } => (Some(texture), None),
         _ => (None, None),
-    };
+    }
+}
+
+fn visit_heap_index_operands_mut(op: &mut IrOp, mut f: impl FnMut(ValueId, &mut IndexUniformity)) {
+    let (res, samp) = resource_refs_mut(op);
     if let Some(ResourceRef::Heap {
         index, uniformity, ..
     }) = res
