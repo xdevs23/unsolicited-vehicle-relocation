@@ -21,7 +21,7 @@ use crate::fast_cmd_ops::{BoundDescriptorHeaps, PipelinedCmdOp, PipelinedDrawOp}
 use crate::fast_cmdlist_decode::{
     decode_local_clear_dsv, decode_local_clear_rtv, decode_local_copy_buffer,
     decode_local_copy_resource, decode_local_copy_texture, decode_local_render_targets,
-    decode_local_root_constants, decode_local_write_value,
+    decode_local_root_constants, decode_local_wait_memory, decode_local_write_value,
 };
 use crate::fast_views::{CommandListFastState, FastTableViews};
 use crate::object_com::{com_err, com_ok};
@@ -152,6 +152,7 @@ fn decode_local_action_cmd(
             Err(outcome) => LocalCmdAction::Immediate(outcome),
         },
         71 | 72 => decode_local_write_value(views, handle, args, slot == 72),
+        73 | 74 => decode_local_wait_memory(views, handle, args, slot == 74),
         _ => LocalCmdAction::Fallback,
     }
 }

@@ -407,7 +407,8 @@ impl FlushCollector<'_> {
             | RecordedCmdOp::ClearColor { .. }
             | RecordedCmdOp::ClearDepthStencil { .. }
             | RecordedCmdOp::MemoryBarrier { .. }
-            | RecordedCmdOp::WriteValue { .. } => {}
+            | RecordedCmdOp::WriteValue { .. }
+            | RecordedCmdOp::WaitMemory { .. } => {}
         }
         Ok(())
     }

@@ -3,7 +3,7 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, Weak};
 
-use uvr_gfx_core::{BufferHandle, GraphicsDevice, SurfaceHandleOwner, Swapchain};
+use uvr_gfx_core::{BufferHandle, GraphicsDevice, SubmissionTicket, SurfaceHandleOwner, Swapchain};
 use uvr_runtime_core::ComCallOutcome;
 
 use crate::buffer_stride_table::BufferStrideTableReleaseToken;
@@ -70,6 +70,16 @@ impl D3D12TablesHandle {
                 reply,
             }))
         })
+    }
+
+    pub(crate) fn add_queue_pending_waits(
+        &self,
+        handle: u64,
+        tickets: Vec<SubmissionTicket>,
+    ) -> Result<(), D3D12XError> {
+        self.tell(TablesMsg::Queue(Box::new(
+            QueueTablesMsg::AddPendingWaits { handle, tickets },
+        )))
     }
 
     pub(crate) fn record_frame_boundary(

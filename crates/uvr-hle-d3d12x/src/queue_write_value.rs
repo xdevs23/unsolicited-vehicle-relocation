@@ -2,9 +2,10 @@
 
 use uvr_guest_mem::try_write_bytes;
 
+use crate::in_flight_writes::WritePublicationId;
+use crate::memory_value::RecordedWriteValue;
 use crate::queue_ops_query::QueryType;
 use crate::state::{D3D12XInner, RecordedCmdOp};
-use crate::state_ops::RecordedWriteValue;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PendingGuestWriteKind {
@@ -20,13 +21,29 @@ pub(crate) struct PendingValueWrite {
     pub(crate) kind: PendingGuestWriteKind,
 }
 
+#[derive(Debug)]
+pub(crate) struct ValueWriteBatch {
+    pub(crate) publication: Option<WritePublicationId>,
+    pub(crate) writes: Vec<PendingValueWrite>,
+}
+
+impl ValueWriteBatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
+}
+
 pub(crate) fn collect_recorded_value_writes(
     recorded_ops: &[RecordedCmdOp],
     query_writes: Vec<(usize, PendingValueWrite)>,
     live_guest_mem: bool,
-) -> Vec<PendingValueWrite> {
+    publication: Option<WritePublicationId>,
+) -> ValueWriteBatch {
     if !live_guest_mem {
-        return Vec::new();
+        return ValueWriteBatch {
+            publication,
+            writes: Vec::new(),
+        };
     }
     let mut ordered: Vec<(usize, PendingValueWrite)> = recorded_ops
         .iter()
@@ -42,12 +59,14 @@ pub(crate) fn collect_recorded_value_writes(
             _ => None,
         })
         .collect();
-    if query_writes.is_empty() {
-        return ordered.into_iter().map(|(_, write)| write).collect();
+    if !query_writes.is_empty() {
+        ordered.extend(query_writes);
+        ordered.sort_by_key(|(op_index, _)| *op_index);
     }
-    ordered.extend(query_writes);
-    ordered.sort_by_key(|(op_index, _)| *op_index);
-    ordered.into_iter().map(|(_, write)| write).collect()
+    ValueWriteBatch {
+        publication,
+        writes: ordered.into_iter().map(|(_, write)| write).collect(),
+    }
 }
 
 pub(crate) fn apply_value_writes(inner: &D3D12XInner, writes: &[PendingValueWrite]) {

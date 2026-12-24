@@ -10,14 +10,15 @@ use uvr_runtime_core::ComCallOutcome;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_E_POINTER, HRESULT_S_OK};
 use crate::fence_cascade::{
     FenceAdvanceEffects, advance_fence_and_cascade, attach_deferred_signal,
-    collect_incomplete_wait_tickets, dedup_tickets_by_role, dispatch_fence_effects,
+    collect_incomplete_wait_tickets, dedup_tickets_by_role,
 };
 use crate::guids::COMMAND_QUEUE_IIDS;
 use crate::object_com::{
     ObjectSlotTarget, com_err, com_ok, handle_object_slot, log_trap_slot, write_sret,
 };
+use crate::queue_op::{FencePoint, QueueOp, submit_queue_op};
 use crate::queue_page_mappings::queue_copy_page_mappings_batch_x;
-use crate::queue_present::queue_present_x;
+use crate::queue_present::parse_present_x_args;
 use crate::queue_submit::queue_execute_command_lists;
 use crate::state::{D3D12XInner, DeferredFenceSignal, ObjectTables, PendingFenceSignal};
 use crate::state_services::D3D12XServices;
@@ -61,6 +62,7 @@ pub fn invoke_command_queue(
         }
     }
 
+    inner.queue_waits.recheck_external_waits();
     match slot {
         8 | 9 | 11..=13 | 23 | 24 => com_ok(HRESULT_S_OK),
         10 | 35 => queue_execute_command_lists(inner, handle, args, live_guest_mem),
@@ -70,7 +72,7 @@ pub fn invoke_command_queue(
         19 => queue_get_clock_calibration(inner, args),
         20 => queue_get_desc(inner, handle, args),
         31 => queue_copy_page_mappings_batch_x(inner, handle, args),
-        32 => queue_present_x(inner, handle, args),
+        32 => submit_queue_op(inner, handle, QueueOp::Present(parse_present_x_args(args))),
         _ => log_trap_slot(&inner.services, "ID3D12CommandQueue", slot, args),
     }
 }
@@ -253,14 +255,11 @@ fn queue_signal(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComCallO
         return com_ok(HRESULT_E_INVALIDARG);
     };
 
-    let effects = match inner.tables.queue_signal(handle, fence_handle, value) {
-        Ok(Ok(effects)) => effects,
-        Ok(Err(outcome)) => return outcome,
-        Err(err) => return com_err(&err),
+    let point = FencePoint {
+        fence: fence_handle,
+        value,
     };
-
-    dispatch_fence_effects(inner, effects);
-    com_ok(HRESULT_S_OK)
+    submit_queue_op(inner, handle, QueueOp::Signal(point))
 }
 
 pub(crate) fn queue_wait_on_tables(
@@ -285,7 +284,7 @@ pub(crate) fn queue_wait_on_tables(
     com_ok(HRESULT_S_OK)
 }
 
-fn queue_wait(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
+fn queue_wait(inner: &Arc<D3D12XInner>, handle: u64, args: &[u64]) -> ComCallOutcome {
     let fence_ptr = args.first().copied().unwrap_or(0);
     let value = args.get(1).copied().unwrap_or(0);
     // SAFETY: Caller passed `pFence` as an `ID3D12Fence *` COM proxy.
@@ -294,10 +293,11 @@ fn queue_wait(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome 
     else {
         return com_ok(HRESULT_E_INVALIDARG);
     };
-    inner
-        .tables
-        .queue_wait(handle, fence_handle, value)
-        .unwrap_or_else(|err| com_err(&err))
+    let point = FencePoint {
+        fence: fence_handle,
+        value,
+    };
+    submit_queue_op(inner, handle, QueueOp::Wait(point))
 }
 
 fn queue_get_timestamp_frequency(args: &[u64]) -> ComCallOutcome {

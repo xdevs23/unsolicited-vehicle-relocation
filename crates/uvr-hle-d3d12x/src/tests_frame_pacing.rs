@@ -202,8 +202,8 @@ fn command_queue_present_x_increments_count_and_slot_35_executes_command_lists()
             8,
             &[ptr_u64(&raw const queue_desc), 0, ptr_u64(&raw mut dt_out)],
         );
-        assert!(prepare_present_on_tables(&mut dt.tables, dt_queue.handle, None).is_ok());
-        assert!(prepare_present_on_tables(&mut dt.tables, dt_queue.handle, None).is_ok());
+        assert!(prepare_present_on_tables(&mut dt.tables, dt_queue.handle, None, 0).is_ok());
+        assert!(prepare_present_on_tables(&mut dt.tables, dt_queue.handle, None, 0).is_ok());
         let Some(dev_state) = dt.tables.devices.get(&dt_dev.handle) else {
             panic!("expected device in table");
         };

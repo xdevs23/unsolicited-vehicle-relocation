@@ -24,7 +24,7 @@ pub(crate) use self::clear_uav::float_to_u32_clamped;
 
 use crate::cmdlist_apply_ops::{
     apply_clear_state, apply_copy_buffer_region, apply_copy_resource, apply_memory_barriers,
-    apply_write_value,
+    apply_wait_memory, apply_write_value,
 };
 use crate::cmdlist_bind::{
     cmd_bind_root_view_va, cmd_clear_depth_stencil_view, cmd_om_set_depth_bounds,
@@ -34,7 +34,8 @@ use crate::cmdlist_bind::{
 use crate::cmdlist_bundle::cmd_execute_bundle;
 use crate::cmdlist_copy::{cmd_copy_memory, cmd_copy_texture_region, cmd_resolve_subresource};
 use crate::cmdlist_decode::{
-    decode_copy_buffer_region_args, decode_copy_resource_args, decode_write_value_args,
+    decode_copy_buffer_region_args, decode_copy_resource_args, decode_wait_memory_args,
+    decode_write_value_args,
 };
 use crate::cmdlist_draw::{
     DrawTouchMode, cmd_execute_indirect, cmd_ia_set_index_buffer, cmd_ia_set_primitive_topology,
@@ -105,7 +106,7 @@ pub(crate) const fn is_noop_command_list_slot(slot: u16) -> bool {
 }
 
 pub(crate) const fn is_pipeline_flush_barrier_slot(slot: u16) -> bool {
-    matches!(slot, 73 | 74 | 131 | 132 | 146)
+    matches!(slot, 131 | 132 | 146)
 }
 
 pub fn invoke_command_list(
@@ -207,8 +208,8 @@ pub fn invoke_command_list(
         61 => cmd_execute_indirect(services, tables, handle, args),
         62 => cmd_copy_memory(services, tables, handle, args),
         66 | 70 => cmd_om_set_depth_bounds(tables, handle, args),
-        71 => cmd_write_value(tables, handle, args, false),
-        72 => cmd_write_value(tables, handle, args, true),
+        71 | 72 => cmd_write_value(tables, handle, args, slot == 72),
+        73 | 74 => cmd_wait_memory(tables, handle, args, slot == 74),
         s if is_pipeline_flush_barrier_slot(s) => cmd_pipeline_flush_barrier(tables, handle),
         80 => cmd_dispatch_x(services, tables, handle, args),
         129 => cmd_record_draw_touch(services, tables, handle, DrawTouchMode::Mesh, args),
@@ -410,4 +411,16 @@ fn cmd_write_value(
         Err(outcome) => return outcome,
     };
     apply_write_value(tables, handle, address, kind)
+}
+
+fn cmd_wait_memory(
+    tables: &mut ObjectTables,
+    handle: u64,
+    args: &[u64],
+    is_64bit: bool,
+) -> ComCallOutcome {
+    match decode_wait_memory_args(args, is_64bit) {
+        Ok(wait) => apply_wait_memory(tables, handle, wait),
+        Err(outcome) => outcome,
+    }
 }

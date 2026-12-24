@@ -8,7 +8,7 @@ use crate::cmdlist_apply_ops::{
     apply_copy_resource, apply_depth_bounds, apply_descriptor_heaps, apply_memory_barriers,
     apply_pipeline_state, apply_primitive_topology, apply_render_targets,
     apply_root_descriptor_table, apply_root_signature, apply_scissor_rects, apply_stencil_ref,
-    apply_viewports, apply_write_value,
+    apply_viewports, apply_wait_memory, apply_write_value,
 };
 use crate::cmdlist_copy::apply_copy_texture_op;
 use crate::cmdlist_draw::{
@@ -193,6 +193,7 @@ pub(crate) fn apply_pipelined_cmd_op(
         PipelinedCmdOp::WriteValue { address, kind } => {
             apply_write_value(tables, handle, address, kind)
         }
+        PipelinedCmdOp::WaitMemory(wait) => apply_wait_memory(tables, handle, wait),
     }
 }
 

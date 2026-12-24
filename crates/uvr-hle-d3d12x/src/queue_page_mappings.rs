@@ -20,6 +20,7 @@ pub(crate) use self::invalidate::{
 use crate::buffer_dirty_track::UmaDirtyTracker;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::object_com::{com_err, com_ok};
+use crate::queue_op::{QueueOp, submit_queue_op};
 use crate::raw_uma_heap_buffers::destroy_raw_uma_heap_buffer;
 use crate::state::D3D12XInner;
 
@@ -183,7 +184,7 @@ fn read_batches(num_batches: u32, batches_ptr: u64) -> Result<Vec<ParsedBatch>, 
     Ok(parsed)
 }
 
-struct PreparedPageMappingCopy {
+pub(crate) struct PageMappingCopy {
     handle: u64,
     dev_handle: u64,
     dirty_tracker: Option<Arc<UmaDirtyTracker>>,
@@ -193,21 +194,45 @@ struct PreparedPageMappingCopy {
     parsed: Vec<ParsedBatch>,
     spans: RemappedVaSpans,
     store: Arc<dyn PhysicalPageStore>,
-    write_seq: u64,
-    write_wait: Option<ReplyReceiver<()>>,
 }
 
-impl PreparedPageMappingCopy {
-    fn finish(self, inner: &D3D12XInner) -> ComCallOutcome {
-        if let Some(notify) = self.write_wait
-            && let Err(err) = notify.recv()
+struct QueueWriteWait {
+    seq: u64,
+    landed: Option<ReplyReceiver<()>>,
+}
+
+impl QueueWriteWait {
+    fn register(inner: &D3D12XInner, queue: u64) -> Result<Self, D3D12XError> {
+        let seq = inner.tables.get_queue_write_seq(queue)?;
+        Ok(Self {
+            seq,
+            landed: inner.register_write_seq_wait(seq),
+        })
+    }
+
+    fn wait(self) {
+        if let Some(landed) = self.landed
+            && let Err(err) = landed.recv()
             && !matches!(err, AskError::ActorStopped)
         {
             eprintln!(
                 "uvr-hle-d3d12x: failed waiting for WriteValue seq {}: {err}",
-                self.write_seq
+                self.seq
             );
         }
+    }
+}
+
+impl PageMappingCopy {
+    pub(crate) fn run(self, inner: &D3D12XInner) -> ComCallOutcome {
+        match QueueWriteWait::register(inner, self.handle) {
+            Ok(writes) => self.finish(inner, writes),
+            Err(err) => com_err(&err),
+        }
+    }
+
+    fn finish(self, inner: &D3D12XInner, writes: QueueWriteWait) -> ComCallOutcome {
+        writes.wait();
         let mut typed_batches = Vec::new();
         if typed_batches.try_reserve_exact(self.parsed.len()).is_err() {
             return com_err(&D3D12XError::OutOfMemory);
@@ -275,11 +300,11 @@ impl PreparedPageMappingCopy {
     }
 }
 
-fn begin_copy_page_mappings_batch_x(
+fn parse_copy_page_mappings_batch_x(
     inner: &D3D12XInner,
     handle: u64,
     args: &[u64],
-) -> Result<PreparedPageMappingCopy, ComCallOutcome> {
+) -> Result<PageMappingCopy, ComCallOutcome> {
     let (dev_handle, dirty_tracker) = inner
         .tables
         .lookup_queue_device(handle)
@@ -317,12 +342,7 @@ fn begin_copy_page_mappings_batch_x(
         }
     }
     let spans = RemappedVaSpans { events };
-    let write_seq = inner
-        .tables
-        .get_queue_write_seq(handle)
-        .map_err(|err| com_err(&err))?;
-    let write_wait = inner.register_write_seq_wait(write_seq);
-    Ok(PreparedPageMappingCopy {
+    Ok(PageMappingCopy {
         handle,
         dev_handle,
         dirty_tracker,
@@ -332,18 +352,16 @@ fn begin_copy_page_mappings_batch_x(
         parsed,
         spans,
         store,
-        write_seq,
-        write_wait,
     })
 }
 
 pub(crate) fn queue_copy_page_mappings_batch_x(
-    inner: &D3D12XInner,
+    inner: &Arc<D3D12XInner>,
     handle: u64,
     args: &[u64],
 ) -> ComCallOutcome {
-    match begin_copy_page_mappings_batch_x(inner, handle, args) {
-        Ok(prepared) => prepared.finish(inner),
+    match parse_copy_page_mappings_batch_x(inner, handle, args) {
+        Ok(copy) => submit_queue_op(inner, handle, QueueOp::CopyPageMappings(Box::new(copy))),
         Err(outcome) => outcome,
     }
 }

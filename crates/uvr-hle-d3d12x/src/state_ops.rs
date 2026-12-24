@@ -10,6 +10,7 @@ use uvr_gfx_core::{
 
 use crate::error::D3D12XError;
 use crate::image_descriptor_access::ImageDescriptorAccess;
+use crate::memory_value::{MemoryWaitCompare, RecordedWriteValue};
 use crate::queue_ops_query::QueryType;
 use crate::state::{CommandListState, ObjectMeta};
 
@@ -272,14 +273,6 @@ pub struct RecordedBufferImageCopy {
     pub image_extent: [u32; 3],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecordedWriteValue {
-    Value32(u32),
-    Value64(u64),
-    GpuTimestamp,
-    SystemTimestamp,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordedIndirectTarget {
     Graphics(Box<RecordedDrawState>),
@@ -381,6 +374,12 @@ pub enum RecordedCmdOp {
     WriteValue {
         address: u64,
         kind: RecordedWriteValue,
+    },
+    WaitMemory {
+        address: u64,
+        compare: MemoryWaitCompare,
+        value: u64,
+        is_64bit: bool,
     },
     CopyMemoryVa {
         dst_va: u64,

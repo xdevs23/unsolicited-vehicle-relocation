@@ -23,8 +23,8 @@ use crate::cmdlist_render::{
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG};
 use crate::fast_cmd_ops::{CopyBufferRegionOp, DecodedVertexBuffers, PipelinedRenderTargets};
 use crate::fast_views::FastTableViews;
+use crate::memory_value::{MemoryWait, MemoryWaitCompare, RecordedWriteValue};
 use crate::object_com::{com_err, com_ok};
-use crate::state_ops::RecordedWriteValue;
 
 pub(crate) const D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT: u32 = 32;
 
@@ -231,6 +231,30 @@ pub(crate) fn decode_write_value_args(
         }
         Ok((address, RecordedWriteValue::Value32(arg_u32(value_raw))))
     }
+}
+
+pub(crate) fn decode_wait_memory_args(
+    args: &[u64],
+    is_64bit: bool,
+) -> Result<MemoryWait, ComCallOutcome> {
+    let [address, compare_raw, value_raw, ..] = *args else {
+        return Err(com_ok(HRESULT_E_INVALIDARG));
+    };
+    let (alignment, value) = if is_64bit {
+        (8, value_raw)
+    } else {
+        (4, u64::from(arg_u32(value_raw)))
+    };
+    if !address.is_multiple_of(alignment) {
+        return Err(com_ok(HRESULT_E_INVALIDARG));
+    }
+    let compare = MemoryWaitCompare::decode(arg_u32(compare_raw)).map_err(|err| com_err(&err))?;
+    Ok(MemoryWait {
+        address,
+        compare,
+        value,
+        is_64bit,
+    })
 }
 
 pub(crate) fn decode_render_targets_args(

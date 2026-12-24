@@ -240,7 +240,7 @@ pub(crate) struct PreparedPresent {
 pub(crate) struct CollectedCommandLists {
     pub(crate) dev_handle: u64,
     pub(crate) role: QueueRole,
-    pub(crate) recorded_ops: Arc<[RecordedCmdOp]>,
+    pub(crate) recorded_ops: Vec<RecordedCmdOp>,
     pub(crate) submitted_touches: Vec<Vec<RecordedTouch>>,
     pub(crate) pipeline_resolution: Option<(Arc<dyn PipelineResolver>, Vec<SubmittedPipelineJob>)>,
 }
@@ -304,6 +304,10 @@ pub(crate) enum QueueTablesMsg {
         fence_handle: u64,
         value: u64,
         reply: ReplySender<ComCallOutcome>,
+    },
+    AddPendingWaits {
+        handle: u64,
+        tickets: Vec<SubmissionTicket>,
     },
     RecordFrameBoundary {
         dev_handle: u64,

@@ -15,7 +15,8 @@ use uvr_runtime_core::{
 use crate::error::D3D12XError;
 use crate::fence_worker::GpuFenceCompletionWorker;
 use crate::pso_telemetry::PsoTelemetryHandle;
-use crate::queue_write_value::PendingValueWrite;
+use crate::queue_scheduler::QueueWaitScheduler;
+use crate::queue_write_value::{ValueWriteBatch, apply_value_writes};
 use crate::state_services::D3D12XServices;
 use crate::tables_handle::D3D12TablesHandle;
 
@@ -23,6 +24,7 @@ pub struct D3D12XInner {
     pub(crate) services: D3D12XServices,
     pub(crate) tables: D3D12TablesHandle,
     pub(crate) pso_telemetry: PsoTelemetryHandle,
+    pub(crate) queue_waits: QueueWaitScheduler,
     fence_worker: GpuFenceCompletionWorker,
 }
 
@@ -36,6 +38,7 @@ impl D3D12XInner {
             services,
             tables,
             pso_telemetry: PsoTelemetryHandle::new(),
+            queue_waits: QueueWaitScheduler::default(),
             fence_worker,
         }
     }
@@ -186,20 +189,31 @@ impl D3D12XInner {
         self: &Arc<Self>,
         gpu_dev: Option<Arc<dyn GraphicsDevice>>,
         tickets: Vec<SubmissionTicket>,
-        writes: Vec<PendingValueWrite>,
+        batch: ValueWriteBatch,
     ) -> Option<u64> {
         self.fence_worker
-            .enqueue_value_writes(self, gpu_dev, tickets, writes)
+            .enqueue_value_writes(self, gpu_dev, tickets, batch)
     }
 
-    pub(crate) fn shutdown_fence_worker(&self) {
+    pub(crate) fn land_value_writes(&self, batch: &ValueWriteBatch) {
+        self.queue_waits.begin_landing_writes(batch.publication);
+        apply_value_writes(self, &batch.writes);
+        self.queue_waits.retire_writes(batch.publication);
+        if batch.publication.is_none() {
+            self.queue_waits.recheck_external_waits();
+        }
+    }
+
+    pub(crate) fn shutdown_queue_execution(&self) {
+        let queue_workers = self.queue_waits.begin_shutdown();
         self.fence_worker.shutdown(|| self.notify_fences());
+        queue_workers.wait();
     }
 }
 
 impl Drop for D3D12XInner {
     fn drop(&mut self) {
-        self.shutdown_fence_worker();
+        self.shutdown_queue_execution();
         self.pso_telemetry.stop_and_wait();
         self.tables.stop_and_wait();
     }

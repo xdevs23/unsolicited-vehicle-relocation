@@ -785,6 +785,7 @@ name = "uvr-hle-d3d12x"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "rustix",
  "uvr-actor",
  "uvr-bridge-abi",
  "uvr-gfx-core",

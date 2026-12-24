@@ -164,6 +164,9 @@ impl ComDispatcher for D3D12XModule {
     }
 
     fn release_com_with_free(&self, iface_id: u32, handle: u64) -> Option<HostFreeRequest> {
+        if ComInterfaceId::from_u32(iface_id) == Some(ComInterfaceId::D3D12CommandQueue) {
+            self.inner.queue_waits.release_queue(handle);
+        }
         let outcome = match self.inner.tables.release_com(iface_id, handle) {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -186,6 +189,6 @@ impl ComDispatcher for D3D12XModule {
     }
 
     fn shutdown(&self) {
-        self.inner.shutdown_fence_worker();
+        self.inner.shutdown_queue_execution();
     }
 }

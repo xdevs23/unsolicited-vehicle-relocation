@@ -8,11 +8,12 @@ use uvr_actor::ConsistentCell;
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{GraphicsBackendConsumer, PresentSurfaceProviderConsumer};
 use uvr_runtime_core::{
-    ApiStatus, ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject,
+    ApiStatus, ComDispatcher, ComInvokeContext, ComInvokeOutcome, CreatedComObject, DxMetricKind,
     PageMappingBatch, PhysicalPageStore, PhysicalPageStoreConsumer, RuntimeError,
+    TelemetryConsumer, TelemetrySink,
 };
 
-use super::begin_copy_page_mappings_batch_x;
+use super::{QueueWriteWait, parse_copy_page_mappings_batch_x};
 use crate::D3D12XModule;
 use crate::abi::D3D12CommandQueueDesc;
 use crate::error::HRESULT_S_OK;
@@ -23,6 +24,7 @@ use crate::tests::mock_gfx::{
 };
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
+use crate::tests_async_graphics_defer::fixture::CountingTelemetrySink;
 use crate::tests_live_uma_fixture::remapped_by;
 
 struct OrderingPageStore {
@@ -167,6 +169,10 @@ impl DeferredOrderingFixture {
     }
 
     fn execute_write_u32(&mut self, queue: CreatedComObject, target_addr: u64, value: u64) {
+        self.execute_single(queue, 71, &[target_addr, value]);
+    }
+
+    fn execute_single(&mut self, queue: CreatedComObject, slot: u16, args: &[u64]) {
         let mut out = 0u64;
         let alloc_proxy = make_proxy(ComInterfaceId::D3D12CommandAllocator, self.alloc.handle);
         let cmd = create_com_obj(
@@ -182,7 +188,7 @@ impl DeferredOrderingFixture {
                 ptr_u64(&raw mut out),
             ],
         );
-        ok_slot(&self.module, cmd, 71, &[target_addr, value]);
+        ok_slot(&self.module, cmd, slot, args);
         ok_slot(&self.module, cmd, 9, &[]);
         execute_live(&self.module, queue, cmd);
         self.owned_cmds.push(cmd);
@@ -222,20 +228,20 @@ fn copy_page_mappings_waits_for_deferred_write_value_before_remapping() {
         ranges_ptr: ptr_u64(ranges.as_ptr()),
     }];
     let args = [1, ptr_u64(batches.as_ptr()), 0x0000_7000_0000_0000, 4];
-    let prepared =
-        match begin_copy_page_mappings_batch_x(&fx.module.inner, fx.queue_a.handle, &args) {
-            Ok(prepared) => prepared,
-            Err(outcome) => panic!(
-                "expected prepared remap, got hr=0x{:x}",
-                outcome.return_value
-            ),
-        };
-    assert!(prepared.write_wait.is_some());
+    let copy = match parse_copy_page_mappings_batch_x(&fx.module.inner, fx.queue_a.handle, &args) {
+        Ok(copy) => copy,
+        Err(outcome) => panic!("expected parsed remap, got hr=0x{:x}", outcome.return_value),
+    };
+    let writes = match QueueWriteWait::register(&fx.module.inner, fx.queue_a.handle) {
+        Ok(writes) => writes,
+        Err(err) => panic!("failed registering queue write wait: {err}"),
+    };
+    assert!(writes.landed.is_some());
     assert!(!fx.store.remap_invoked.load(Ordering::Acquire));
 
     thread::scope(|scope| {
         let inner_ref = &fx.module.inner;
-        let remapper = scope.spawn(move || prepared.finish(inner_ref));
+        let remapper = scope.spawn(move || copy.finish(inner_ref, writes));
 
         fx.mock.release_held_tickets(Some(1));
 
@@ -271,5 +277,26 @@ fn cross_queue_copy_page_mappings_does_not_stall_on_unrelated_queue_write_value(
     assert_eq!(fx.store.observed(), vec![0]);
 
     fx.mock.release_held_tickets(Some(1));
+    fx.release_all();
+}
+
+#[test]
+fn copy_page_mappings_behind_a_blocked_memory_wait_returns_and_remaps_after_the_wait() {
+    let mut fx = DeferredOrderingFixture::new();
+    let sink = CountingTelemetrySink::new();
+    fx.module
+        .attach_telemetry(Arc::clone(&sink) as Arc<dyn TelemetrySink>);
+    let gate = AtomicU32::new(0);
+    let gate_addr = ptr_u64(&raw const gate);
+    fx.execute_single(fx.queue_a, 73, &[gate_addr, 7, 1]);
+    invoke_single_page_remap(&fx.module, fx.queue_a, 0x0000_6000_0001_0000);
+    invoke_single_page_remap(&fx.module, fx.queue_b, 0x0000_6000_0002_0000);
+    assert_eq!(fx.store.observed().len(), 1);
+
+    fx.execute_write_u32(fx.queue_b, gate_addr, 1);
+    sink.wait_for_total(DxMetricKind::PageMappingBatch, 2);
+    assert_eq!(fx.store.observed().len(), 2);
+
+    fx.mock.release_held_tickets(Some(2));
     fx.release_all();
 }

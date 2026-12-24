@@ -8,8 +8,9 @@ use uvr_runtime_core::ComCallOutcome;
 use crate::cmdlist_copy::{build_copy_texture_op, decode_copy_texture_inputs};
 use crate::cmdlist_decode::{
     decode_clear_dsv_args, decode_clear_rtv_args, decode_copy_buffer_region_args,
-    decode_copy_resource_args, decode_render_targets_args, decode_write_value_args,
-    read_root_32bit_constants, resolve_render_targets, validate_root_constant_target,
+    decode_copy_resource_args, decode_render_targets_args, decode_wait_memory_args,
+    decode_write_value_args, read_root_32bit_constants, resolve_render_targets,
+    validate_root_constant_target,
 };
 use crate::cmdlist_render::D3D12_MAX_ROOT_SIGNATURE_DWORDS;
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
@@ -271,6 +272,22 @@ pub(crate) fn decode_local_write_value(
     };
     match require_fast_open(views, handle) {
         Ok(cmd) => LocalCmdAction::Enqueue(cmd, PipelinedCmdOp::WriteValue { address, kind }),
+        Err(outcome) => LocalCmdAction::Immediate(outcome),
+    }
+}
+
+pub(crate) fn decode_local_wait_memory(
+    views: &FastTableViews,
+    handle: u64,
+    args: &[u64],
+    is_64bit: bool,
+) -> LocalCmdAction {
+    let wait = match decode_wait_memory_args(args, is_64bit) {
+        Ok(wait) => wait,
+        Err(outcome) => return LocalCmdAction::Immediate(outcome),
+    };
+    match require_fast_open(views, handle) {
+        Ok(cmd) => LocalCmdAction::Enqueue(cmd, PipelinedCmdOp::WaitMemory(wait)),
         Err(outcome) => LocalCmdAction::Immediate(outcome),
     }
 }

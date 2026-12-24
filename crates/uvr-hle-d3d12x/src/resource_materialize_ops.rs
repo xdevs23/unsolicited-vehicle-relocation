@@ -290,7 +290,9 @@ fn collect_single_op_resources(
                 &mut out.handles,
             );
         }
-        RecordedCmdOp::MemoryBarrier { .. } | RecordedCmdOp::WriteValue { .. } => {}
+        RecordedCmdOp::MemoryBarrier { .. }
+        | RecordedCmdOp::WriteValue { .. }
+        | RecordedCmdOp::WaitMemory { .. } => {}
     }
 }
 

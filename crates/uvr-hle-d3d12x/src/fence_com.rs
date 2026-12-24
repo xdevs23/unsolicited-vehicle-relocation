@@ -125,6 +125,7 @@ pub fn invoke_fence(
         }
     }
 
+    inner.queue_waits.recheck_external_waits();
     match slot {
         8 => fence_get_completed_value(inner, handle),
         9 => fence_set_event_on_completion(inner, handle, args),
@@ -390,6 +391,7 @@ fn signal_fence_value(
     let effects = inner
         .tables
         .advance_fence_and_cascade(handle, value, true)?;
+    inner.queue_waits.recheck_external_waits();
     dispatch_fence_effects(inner, effects);
     Ok(())
 }

@@ -10,19 +10,13 @@ use uvr_actor::{
 use uvr_gfx_core::{GfxError, GraphicsDevice, SubmissionTicket};
 
 use crate::fence_com::apply_completed_gpu_signal;
-use crate::queue_write_value::{PendingValueWrite, apply_value_writes};
+use crate::queue_write_value::ValueWriteBatch;
 use crate::state::D3D12XInner;
 use crate::state_services::FenceSyncFlags;
 
 enum GpuCompletionAction {
-    SignalFence {
-        fence_handle: u64,
-        sig_val: u64,
-    },
-    WriteValues {
-        seq: u64,
-        writes: Vec<PendingValueWrite>,
-    },
+    SignalFence { fence_handle: u64, sig_val: u64 },
+    WriteValues { seq: u64, batch: ValueWriteBatch },
 }
 
 struct GpuCompletionJob {
@@ -179,14 +173,14 @@ impl GpuFenceCompletionWorker {
         inner: &Arc<D3D12XInner>,
         gpu_dev: Option<Arc<dyn GraphicsDevice>>,
         tickets: Vec<SubmissionTicket>,
-        writes: Vec<PendingValueWrite>,
+        batch: ValueWriteBatch,
     ) -> Option<u64> {
         match self.try_enqueue(
             inner,
             GpuCompletionJob {
                 gpu_dev,
                 tickets,
-                action: GpuCompletionAction::WriteValues { seq: 0, writes },
+                action: GpuCompletionAction::WriteValues { seq: 0, batch },
             },
         ) {
             EnqueueOutcome::Enqueued(seq) => seq,
@@ -346,10 +340,10 @@ fn log_ticket_wait_failure(action: &GpuCompletionAction, phase: &str, err: &GfxE
         GpuCompletionAction::SignalFence { fence_handle, .. } => {
             eprintln!("uvr-hle-d3d12x: fence 0x{fence_handle:x} GPU ticket {phase} failed: {err}");
         }
-        GpuCompletionAction::WriteValues { writes, .. } => {
+        GpuCompletionAction::WriteValues { batch, .. } => {
             eprintln!(
                 "uvr-hle-d3d12x: WriteValue ({} pending) GPU ticket {phase} failed: {err}",
-                writes.len()
+                batch.writes.len()
             );
         }
     }
@@ -393,9 +387,11 @@ fn apply_gpu_completion(inner: &Arc<D3D12XInner>, action: GpuCompletionAction, c
                 inner.notify_fences();
             }
         }
-        GpuCompletionAction::WriteValues { seq, writes } => {
+        GpuCompletionAction::WriteValues { seq, batch } => {
             if completed {
-                apply_value_writes(inner, &writes);
+                inner.land_value_writes(&batch);
+            } else {
+                inner.queue_waits.retire_writes(batch.publication);
             }
             if inner.mark_write_values_completed(seq) {
                 inner.notify_fences();

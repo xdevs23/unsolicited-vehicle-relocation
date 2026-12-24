@@ -6,7 +6,7 @@ use std::sync::Arc;
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{GfxError, GraphicsDevice, OwnedBufferUploadSlice, QueueRole, SubmissionTicket};
 use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_u64};
-use uvr_runtime_core::{ComCallOutcome, DxMetricKind, SubmitStage};
+use uvr_runtime_core::{ComCallOutcome, SubmitStage};
 
 use crate::abi::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY};
 use crate::buffer_stride_table::{
@@ -19,22 +19,18 @@ use crate::global_va_table::{
     GlobalVaTableReservation, GlobalVaTableReservationGuard, destroy_global_va_table_buffers,
 };
 use crate::object_com::{com_err, com_ok};
-use crate::pso_resolve::{
-    PendingAsyncPipelines, collect_submitted_pipeline_jobs, record_and_dispatch_touches,
-    resolve_submitted_pipelines,
-};
-use crate::queue_com::notify_graphics_frame_boundary;
+use crate::pso_resolve::collect_submitted_pipeline_jobs;
+use crate::queue_batch::CommandBatch;
 use crate::queue_flush::{
     PersistentFlushJob, commit_uma_buffer_sync, record_gpu_written_buffer_pages,
 };
+use crate::queue_op::{QueueOp, submit_queue_op};
 use crate::queue_submit_diag::map_submit_ops_error;
 use crate::queue_submit_prepare::PreparedExecution;
 use crate::queue_submit_stages::{
     GpuWorkInflightGuard, SubmitRequest, prepare_execution_submission,
 };
-use crate::queue_write_value::{
-    PendingValueWrite, apply_value_writes, collect_recorded_value_writes,
-};
+use crate::queue_write_value::{PendingValueWrite, ValueWriteBatch};
 use crate::state::{D3D12XInner, ObjectTables};
 use crate::submit_detail::submit_to_gpu;
 use crate::submit_profile::SubmitProfile;
@@ -211,9 +207,9 @@ pub(crate) fn flush_prepared_buffers(
     Ok(dedup_tickets_by_role(flush_tickets))
 }
 
-struct SubmittedGpuWork {
+pub(crate) struct SubmittedGpuWork {
     gpu_dev: Arc<dyn GraphicsDevice>,
-    ticket: SubmissionTicket,
+    pub(crate) ticket: SubmissionTicket,
 }
 
 fn execute_prepared_submission(
@@ -298,13 +294,13 @@ fn execute_prepared_submission(
     Ok(submitted)
 }
 
-struct ExecutedSubmission {
-    deferred_draws: u64,
-    query_value_writes: Vec<(usize, PendingValueWrite)>,
-    submitted: Option<SubmittedGpuWork>,
+pub(crate) struct ExecutedSubmission {
+    pub(crate) deferred_draws: u64,
+    pub(crate) query_value_writes: Vec<(usize, PendingValueWrite)>,
+    pub(crate) submitted: Option<SubmittedGpuWork>,
 }
 
-fn prepare_and_execute(
+pub(crate) fn prepare_and_execute(
     inner: &D3D12XInner,
     request: SubmitRequest,
     profile: &SubmitProfile,
@@ -323,17 +319,17 @@ fn prepare_and_execute(
     })
 }
 
-fn dispatch_recorded_value_writes(
+pub(crate) fn dispatch_recorded_value_writes(
     inner: &Arc<D3D12XInner>,
     queue_handle: u64,
     submitted: Option<SubmittedGpuWork>,
-    value_writes: Vec<PendingValueWrite>,
+    value_writes: ValueWriteBatch,
 ) -> Result<(), D3D12XError> {
     let queue_write_seq = inner.tables.get_queue_write_seq(queue_handle)?;
     let enqueued_seq = if let Some(work) = submitted {
         match work.gpu_dev.is_ticket_completed(work.ticket) {
             Ok(true) if !inner.has_pending_write_values(queue_write_seq) => {
-                apply_value_writes(inner, &value_writes);
+                inner.land_value_writes(&value_writes);
                 None
             }
             Ok(true | false) => {
@@ -344,7 +340,7 @@ fn dispatch_recorded_value_writes(
     } else if inner.has_pending_write_values(queue_write_seq) {
         inner.enqueue_gpu_value_writes(None, Vec::new(), value_writes)
     } else {
-        apply_value_writes(inner, &value_writes);
+        inner.land_value_writes(&value_writes);
         None
     };
     if let Some(seq) = enqueued_seq {
@@ -387,7 +383,7 @@ pub(crate) fn collect_execute_command_lists_on_tables(
     Ok(CollectedCommandLists {
         dev_handle,
         role,
-        recorded_ops: Arc::from(recorded_ops),
+        recorded_ops,
         submitted_touches: per_list_touches,
         pipeline_resolution,
     })
@@ -410,7 +406,6 @@ pub(crate) fn queue_execute_command_lists(
         Ok(handles) => handles,
         Err(err) => return com_err(&err),
     };
-
     let collected = match inner
         .tables
         .collect_execute_command_lists(handle, list_handles)
@@ -418,74 +413,8 @@ pub(crate) fn queue_execute_command_lists(
         Ok(collected) => collected,
         Err(err) => return com_err(&err),
     };
-    let dev_handle = collected.dev_handle;
-    let role = collected.role;
-    let recorded_ops = collected.recorded_ops;
-
-    let pending_async = match collected.pipeline_resolution {
-        Some((ref resolver, ref jobs)) => {
-            resolve_submitted_pipelines(inner, dev_handle, resolver.as_ref(), jobs)
-        }
-        None => PendingAsyncPipelines::new(),
-    };
-
-    let profile = SubmitProfile::default();
-    let executed = prepare_and_execute(
-        inner,
-        SubmitRequest {
-            queue_handle: handle,
-            dev_handle,
-            role,
-            recorded_ops: Arc::clone(&recorded_ops),
-            live_guest_mem,
-            pending_async,
-        },
-        &profile,
-    );
-    profile.record(inner);
-    let ExecutedSubmission {
-        deferred_draws,
-        query_value_writes,
-        submitted,
-    } = match executed {
-        Ok(executed) => executed,
-        Err(err) => return com_err(&err),
-    };
-    if deferred_draws > 0 {
-        inner.record_dx_metric(DxMetricKind::DeferredDraw, deferred_draws);
-        if let Some((ref resolver, _)) = collected.pipeline_resolution {
-            for _ in 0..deferred_draws {
-                resolver.record_deferred_draw();
-            }
-        }
-    }
-    let submitted_ticket = submitted.as_ref().map(|work| work.ticket);
-    let value_writes =
-        collect_recorded_value_writes(&recorded_ops, query_value_writes, live_guest_mem);
-    if !value_writes.is_empty()
-        && let Err(err) = dispatch_recorded_value_writes(inner, handle, submitted, value_writes)
-    {
-        return com_err(&err);
-    }
-
-    if let Err(err) = record_and_dispatch_touches(inner, collected.submitted_touches) {
-        return com_err(&err);
-    }
-    if let Some((resolver, _)) = collected.pipeline_resolution
-        && role == QueueRole::Graphics
-    {
-        notify_graphics_frame_boundary(inner, dev_handle, resolver.as_ref(), submitted_ticket);
-    }
-
-    inner.record_dx_metric(DxMetricKind::Submit, 1);
-    inner.record_dx_trace(
-        "ExecuteCommandLists",
-        handle,
-        u64::from(num_lists),
-        u64::try_from(recorded_ops.len()).unwrap_or(u64::MAX),
-        0,
-    );
-    com_ok(HRESULT_S_OK)
+    let batch = CommandBatch::new(collected, num_lists, live_guest_mem);
+    submit_queue_op(inner, handle, QueueOp::Execute(Box::new(batch)))
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ use crate::abi::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12PresentPlaneParameters};
 use crate::error::{D3D12XError, HRESULT_S_OK};
 use crate::fence_cascade::dedup_tickets_by_role;
 use crate::object_com::{com_err, com_ok};
-use crate::queue_com::notify_graphics_frame_boundary;
+use crate::queue_com::{notify_graphics_frame_boundary, resolve_pending_fence_waits};
 use crate::resource_materialize::ensure_resource_backing_gpu;
 use crate::state::{D3D12XInner, ObjectTables};
 use crate::tables_msg::PreparedPresent;
@@ -27,6 +27,19 @@ pub(crate) struct CreatedSwapchain {
     pub(crate) swapchain: Box<dyn Swapchain>,
     pub(crate) surface_owner: Weak<dyn SurfaceHandleOwner>,
     pub(crate) used_fallback_extent: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PresentRequest {
+    plane_count: u64,
+    present_res_handle: Option<u64>,
+}
+
+pub(crate) fn parse_present_x_args(args: &[u64]) -> PresentRequest {
+    PresentRequest {
+        plane_count: args.first().copied().unwrap_or(0),
+        present_res_handle: read_present_plane_resource(args),
+    }
 }
 
 fn read_present_plane_resource(args: &[u64]) -> Option<u64> {
@@ -207,7 +220,9 @@ pub(crate) fn prepare_present_on_tables(
     tables: &mut ObjectTables,
     handle: u64,
     present_res_handle: Option<u64>,
+    completed_write_seq: u64,
 ) -> Result<PreparedPresent, D3D12XError> {
+    resolve_pending_fence_waits(tables, handle, completed_write_seq);
     let Some((dev_handle, last_ticket, wait_tickets)) =
         tables.command_queues.get(&handle).map(|q| {
             let waits = dedup_tickets_by_role(
@@ -284,8 +299,12 @@ pub(crate) fn prepare_present_on_tables(
     })
 }
 
-pub(crate) fn queue_present_x(inner: &D3D12XInner, handle: u64, args: &[u64]) -> ComCallOutcome {
-    let present_res_handle = read_present_plane_resource(args);
+pub(crate) fn queue_present_x(
+    inner: &D3D12XInner,
+    handle: u64,
+    request: PresentRequest,
+) -> ComCallOutcome {
+    let present_res_handle = request.present_res_handle;
     if let Some(res_h) = present_res_handle
         && let Err(err) = ensure_resource_backing_gpu(inner, res_h)
     {
@@ -318,7 +337,7 @@ pub(crate) fn queue_present_x(inner: &D3D12XInner, handle: u64, args: &[u64]) ->
     inner.record_dx_trace(
         "PresentX",
         handle,
-        args.first().copied().unwrap_or(0),
+        request.plane_count,
         present_res_handle.unwrap_or(0),
         0,
     );

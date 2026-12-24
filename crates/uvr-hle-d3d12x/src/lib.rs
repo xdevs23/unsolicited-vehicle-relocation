@@ -71,6 +71,9 @@ mod heap_com;
 #[forbid(unsafe_code)]
 mod image_descriptor_access;
 #[forbid(unsafe_code)]
+mod in_flight_writes;
+mod memory_value;
+#[forbid(unsafe_code)]
 mod module_dispatch;
 mod object_com;
 #[forbid(unsafe_code)]
@@ -94,10 +97,14 @@ mod pso_telemetry;
 #[forbid(unsafe_code)]
 mod queue_alias_sync;
 #[forbid(unsafe_code)]
+mod queue_batch;
+#[forbid(unsafe_code)]
 mod queue_clock;
 mod queue_com;
 #[forbid(unsafe_code)]
 mod queue_flush;
+#[forbid(unsafe_code)]
+mod queue_op;
 #[forbid(unsafe_code)]
 mod queue_ops;
 #[forbid(unsafe_code)]
@@ -110,6 +117,14 @@ mod queue_ops_draw;
 mod queue_ops_query;
 mod queue_page_mappings;
 mod queue_present;
+#[forbid(unsafe_code)]
+mod queue_scheduler;
+#[forbid(unsafe_code)]
+mod queue_scheduler_actor;
+#[forbid(unsafe_code)]
+mod queue_scheduler_lane;
+#[forbid(unsafe_code)]
+mod queue_scheduler_wake;
 mod queue_submit;
 #[forbid(unsafe_code)]
 mod queue_submit_diag;
@@ -249,6 +264,24 @@ mod tests_inline_samplers;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_live_uma_fixture;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_memory_wait_fixture;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_memory_wait_ordering;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_memory_wait_reaudit;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_memory_wait_record;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_memory_wait_regressions;
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests_memory_wait_schedule;
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests_om_state;

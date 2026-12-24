@@ -211,6 +211,7 @@ fn collect_op_source_images<'a>(
         | RecordedCmdOp::FillBuffer { .. }
         | RecordedCmdOp::MemoryBarrier { .. }
         | RecordedCmdOp::WriteValue { .. }
+        | RecordedCmdOp::WaitMemory { .. }
         | RecordedCmdOp::CopyMemoryVa { .. }
         | RecordedCmdOp::ResolveQueryData { .. } => None,
     }

@@ -12,10 +12,10 @@ use crate::abi::{D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL};
 use crate::cmdlist_com::require_open_cmd;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::fast_cmd_ops::{ClearDepthStencilOp, CopyBufferRegionOp, PipelinedRenderTargets};
+use crate::memory_value::{MemoryWait, RecordedWriteValue};
 use crate::object_com::{com_err, com_ok};
 use crate::resource_materialize::mark_resource_attachment_usage;
 use crate::state::{BoundRootView, ObjectTables, RecordedCmdOp, RootViewKind, RootViewSource};
-use crate::state_ops::RecordedWriteValue;
 use crate::state_services::D3D12XServices;
 
 pub(crate) fn apply_clear_state(
@@ -110,6 +110,26 @@ pub(crate) fn apply_write_value(
     if address != 0 {
         cmd.recorded_ops
             .push(RecordedCmdOp::WriteValue { address, kind });
+    }
+    com_ok(HRESULT_S_OK)
+}
+
+pub(crate) fn apply_wait_memory(
+    tables: &mut ObjectTables,
+    handle: u64,
+    wait: MemoryWait,
+) -> ComCallOutcome {
+    let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
+        Ok(c) => c,
+        Err(outcome) => return outcome,
+    };
+    if wait.address != 0 {
+        cmd.recorded_ops.push(RecordedCmdOp::WaitMemory {
+            address: wait.address,
+            compare: wait.compare,
+            value: wait.value,
+            is_64bit: wait.is_64bit,
+        });
     }
     com_ok(HRESULT_S_OK)
 }

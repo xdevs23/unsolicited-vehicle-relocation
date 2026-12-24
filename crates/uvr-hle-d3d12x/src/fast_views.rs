@@ -113,6 +113,7 @@ impl CommandListFastState {
 
 pub struct FenceAtomicState {
     completed_value: AtomicU64,
+    registered_value: AtomicU64,
     has_pending_signals: AtomicBool,
     flags: u32,
 }
@@ -122,6 +123,7 @@ impl FenceAtomicState {
     pub fn new(initial_value: u64, flags: u32) -> Self {
         Self {
             completed_value: AtomicU64::new(initial_value),
+            registered_value: AtomicU64::new(initial_value),
             has_pending_signals: AtomicBool::new(false),
             flags,
         }
@@ -139,6 +141,18 @@ impl FenceAtomicState {
 
     pub fn set_completed_value(&self, value: u64) {
         self.completed_value.store(value, Ordering::Release);
+    }
+
+    pub fn register_signal(&self, value: u64) {
+        let registered = self.registered_value.load(Ordering::Acquire);
+        self.registered_value
+            .store(registered.max(value), Ordering::Release);
+        self.set_has_pending_signals(true);
+    }
+
+    #[must_use]
+    pub fn has_registered(&self, value: u64) -> bool {
+        self.registered_value.load(Ordering::Acquire) >= value || self.completed_value() >= value
     }
 
     #[must_use]

@@ -8,7 +8,10 @@ mod pass;
 #[forbid(unsafe_code)]
 mod written;
 
-use uvr_gfx_core::{BufferHandle, DrawIndexedOp, DrawMeshTasksOp, DrawOp, RecordedGpuOp};
+use uvr_gfx_core::{
+    BarrierStage, BufferHandle, DrawIndexedOp, DrawMeshTasksOp, DrawOp, MemoryBarrierOp,
+    RecordedGpuOp,
+};
 use uvr_runtime_core::PhysicalPageStore;
 
 use self::indirect::{IndirectEmitOut, IndirectTranslateTarget, translate_execute_indirect};
@@ -206,6 +209,12 @@ pub(crate) fn translate_recorded_ops(
                         &mut written,
                     );
                 }
+            }
+            RecordedCmdOp::WaitMemory { .. } => {
+                gpu_ops.push(RecordedGpuOp::MemoryBarrier(MemoryBarrierOp {
+                    src_stage: BarrierStage::All,
+                    dst_stage: BarrierStage::All,
+                }));
             }
             RecordedCmdOp::ClearColor { .. }
             | RecordedCmdOp::FillBuffer { .. }

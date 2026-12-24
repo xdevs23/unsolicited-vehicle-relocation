@@ -270,7 +270,8 @@ fn collect_raw_uma_slices(
             | RecordedCmdOp::FillBuffer { .. }
             | RecordedCmdOp::ClearDepthStencil { .. }
             | RecordedCmdOp::MemoryBarrier { .. }
-            | RecordedCmdOp::WriteValue { .. } => {}
+            | RecordedCmdOp::WriteValue { .. }
+            | RecordedCmdOp::WaitMemory { .. } => {}
         }
     }
     collected

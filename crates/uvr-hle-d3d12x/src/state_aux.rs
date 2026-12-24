@@ -76,8 +76,8 @@ impl FenceState {
     }
 
     pub fn push_pending_signal(&mut self, signal: PendingFenceSignal) {
+        self.atomic.register_signal(signal.value);
         self.pending_signals.push(signal);
-        self.atomic.set_has_pending_signals(true);
     }
 
     pub fn poll_pending_signals<F>(&mut self, mut is_done: F) -> Result<(u64, u64), D3D12XError>

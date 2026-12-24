@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 #[path = "tests_async_graphics_defer_fixture.rs"]
-mod fixture;
+pub(crate) mod fixture;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

@@ -8,8 +8,8 @@ use uvr_gfx_core::{
 };
 
 use crate::abi::{D3D12IndexBufferView, D3D12VertexBufferView};
+use crate::memory_value::{MemoryWait, RecordedWriteValue};
 use crate::state::{CbvSrvUavDescriptor, RecordedCmdOp};
-use crate::state_ops::RecordedWriteValue;
 
 const INLINE_ROOT_CONSTANTS: usize = 4;
 const INLINE_DESCRIPTOR_HEAPS: usize = 2;
@@ -220,6 +220,7 @@ pub(crate) enum PipelinedCmdOp {
         address: u64,
         kind: RecordedWriteValue,
     },
+    WaitMemory(MemoryWait),
 }
 
 #[derive(Clone, Copy)]

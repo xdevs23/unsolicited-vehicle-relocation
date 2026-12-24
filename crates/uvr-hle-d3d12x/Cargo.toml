@@ -11,6 +11,7 @@ layer = "hle"
 
 [dependencies]
 blake3.workspace = true
+rustix.workspace = true
 uvr-actor.workspace = true
 uvr-bridge-abi.workspace = true
 uvr-gfx-core.workspace = true

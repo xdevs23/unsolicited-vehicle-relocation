@@ -402,8 +402,8 @@ fn scarlett_depth_bounds_slot_70_and_wait_for_value_slots_73_74_work() {
     );
 
     let h = WriteValueHarness::new();
-    ok_slot(&h.module, h.cmd, 73, &[0x2000, 1, 0]);
-    ok_slot(&h.module, h.cmd, 74, &[0x2008, 2, 0]);
+    ok_slot(&h.module, h.cmd, 73, &[0x2000, 8, 0]);
+    ok_slot(&h.module, h.cmd, 74, &[0x2008, 8, 0]);
     ok_slot(&h.module, h.cmd, 9, &[]);
     h.execute(false);
 

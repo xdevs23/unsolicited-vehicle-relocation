@@ -7,7 +7,7 @@ use uvr_actor::reply_channel;
 
 use super::{D3D12TablesActor, FenceWaiter};
 use crate::error::D3D12XError;
-use crate::fence_cascade::advance_fence_and_cascade;
+use crate::fence_cascade::{advance_fence_and_cascade, dedup_tickets_by_role};
 use crate::fence_com::{
     fence_get_completed_value_on_tables, fence_get_completed_value_ptr_on_tables,
     fence_invoke_object_slot_on_tables, fence_set_event_on_tables,
@@ -121,6 +121,12 @@ impl D3D12TablesActor {
                 value,
                 completed_write_seq,
             )),
+            QueueTablesMsg::AddPendingWaits { handle, tickets } => {
+                if let Some(queue) = self.tables.command_queues.get_mut(&handle) {
+                    queue.pending_waits =
+                        dedup_tickets_by_role(queue.pending_waits.iter().copied().chain(tickets));
+                }
+            }
             QueueTablesMsg::RecordFrameBoundary { dev_handle, reply } => {
                 reply.send(self.record_frame_boundary_on_tables(dev_handle));
             }
@@ -154,6 +160,7 @@ impl D3D12TablesActor {
                 &mut self.tables,
                 handle,
                 present_res_handle,
+                completed_write_seq,
             )),
             QueueTablesMsg::RestorePresentSwapchain {
                 dev_handle,

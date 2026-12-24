@@ -31,7 +31,7 @@ fn draw_variant_digest(pipeline_digest: ContentDigest, variant: &DrawVariantKey)
     ContentDigest::from_bytes(*h.finalize().as_bytes())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct PendingAsyncPipelines {
     entries: BTreeMap<ContentDigest, ContentDigest>,
 }
