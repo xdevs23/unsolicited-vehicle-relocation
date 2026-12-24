@@ -9,41 +9,9 @@ use crate::queue_ops::{TranslateOpsCtx, WrittenResources};
 use crate::queue_ops_query::{CpuMirrorCopy, copy_cpu_mirror, translate_va_copy_or_query_op};
 use crate::resource_subresource::mip_dimensions;
 use crate::state::{ObjectTables, RecordedBufferImageCopy, RecordedCmdOp};
-use crate::storage_companion::{needs_storage_companion, storage_image_resource};
 use uvr_gfx_core::{
-    BufferCopyOp, BufferImageCopyOp, ClearColorOp, ClearColorSubresourceOp, ClearDepthStencilOp,
-    ClearDepthStencilSubresourceOp, FillBufferOp, ImageCopyOp, ImageHandle, MemoryBarrierOp,
-    RecordedGpuOp, ResolveImageOp,
+    BufferCopyOp, BufferImageCopyOp, ImageCopyOp, ImageHandle, RecordedGpuOp, ResolveImageOp,
 };
-
-fn fill_cpu_mirror(tables: &ObjectTables, resource: u64, offset: u64, size: u64, value: u32) {
-    let (Ok(off), Ok(len)) = (usize::try_from(offset), usize::try_from(size)) else {
-        return;
-    };
-    if len == 0 || !len.is_multiple_of(4) {
-        return;
-    }
-    let Some(buf) = tables
-        .resources
-        .get(&resource)
-        .and_then(|res| res.cpu_backing.as_ref())
-    else {
-        return;
-    };
-    let word = value.to_le_bytes();
-    let mut pattern = Vec::new();
-    if pattern.try_reserve_exact(len).is_err() {
-        return;
-    }
-    for _ in 0..(len / 4) {
-        pattern.extend_from_slice(&word);
-    }
-    if !buf.write_at(off, &pattern) {
-        eprintln!(
-            "uvr-hle-d3d12x: CPU mirror fill out of bounds dst=0x{resource:x} off={off} len={len}"
-        );
-    }
-}
 
 fn resource_array_layers(desc: &D3D12ResourceDesc) -> u32 {
     if desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -366,101 +334,6 @@ pub(crate) fn translate_copy_op(
             written,
         ),
         _ => translate_va_copy_or_query_op(tables, tctx, op_index, op, gpu_ops, written),
-    }
-}
-
-pub(crate) fn translate_clear_or_barrier_op(
-    tables: &ObjectTables,
-    op: &RecordedCmdOp,
-    gpu_ops: &mut Vec<RecordedGpuOp>,
-    written: &mut WrittenResources,
-) {
-    match op {
-        RecordedCmdOp::ClearColor {
-            resource,
-            view_format,
-            color,
-            rects,
-            subresource,
-        } => {
-            let target = storage_image_resource(tables, *resource);
-            if target == *resource && needs_storage_companion(tables, *resource) {
-                return;
-            }
-            if let Some(image) = tables.resources.get(&target).and_then(|r| r.gpu_image) {
-                written.push_definite_image(image);
-                let clear = ClearColorOp {
-                    image,
-                    view_format: *view_format,
-                    color: *color,
-                    rects: rects.clone(),
-                };
-                gpu_ops.push(match subresource {
-                    Some(sub) => RecordedGpuOp::ClearColorSubresource(ClearColorSubresourceOp {
-                        clear,
-                        subresource: *sub,
-                    }),
-                    None => RecordedGpuOp::ClearColorImage(clear),
-                });
-            }
-        }
-        RecordedCmdOp::FillBuffer {
-            resource,
-            offset,
-            size,
-            value,
-        } => {
-            fill_cpu_mirror(tables, *resource, *offset, *size, *value);
-            if let Some(buffer) = tables.resources.get(resource).and_then(|r| r.gpu_buffer) {
-                written.push_possible_buffer_range(buffer, *offset, *size);
-                gpu_ops.push(RecordedGpuOp::FillBuffer(FillBufferOp {
-                    buffer,
-                    offset: *offset,
-                    size: *size,
-                    value: *value,
-                }));
-            }
-        }
-        RecordedCmdOp::ClearDepthStencil {
-            resource,
-            depth,
-            stencil,
-            rects,
-            subresource,
-        } => {
-            if let Some(image) = tables.resources.get(resource).and_then(|r| r.gpu_image) {
-                if depth.is_some() {
-                    written.push_definite_image(image);
-                } else {
-                    written.push_image(image);
-                }
-                let clear = ClearDepthStencilOp {
-                    image,
-                    depth: *depth,
-                    stencil: *stencil,
-                    rects: rects.clone(),
-                };
-                gpu_ops.push(match subresource {
-                    Some(sub) => RecordedGpuOp::ClearDepthStencilSubresource(
-                        ClearDepthStencilSubresourceOp {
-                            clear,
-                            subresource: *sub,
-                        },
-                    ),
-                    None => RecordedGpuOp::ClearDepthStencilImage(clear),
-                });
-            }
-        }
-        RecordedCmdOp::MemoryBarrier {
-            src_stage,
-            dst_stage,
-        } => {
-            gpu_ops.push(RecordedGpuOp::MemoryBarrier(MemoryBarrierOp {
-                src_stage: *src_stage,
-                dst_stage: *dst_stage,
-            }));
-        }
-        _ => {}
     }
 }
 

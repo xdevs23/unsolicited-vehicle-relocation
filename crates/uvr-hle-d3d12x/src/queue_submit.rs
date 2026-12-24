@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{GfxError, GraphicsDevice, OwnedBufferUploadSlice, QueueRole, SubmissionTicket};
@@ -35,6 +36,7 @@ use crate::state::{D3D12XInner, ObjectTables};
 use crate::submit_detail::submit_to_gpu;
 use crate::submit_profile::SubmitProfile;
 use crate::tables_msg::{CollectedCommandLists, SubmitCommitInput};
+use crate::uma_image_chunks::uma_image_chunk_budget_bytes;
 use crate::uma_image_sync::{
     commit_gpu_written_images, commit_uma_image_digests, commit_uma_unreadable_images,
 };
@@ -114,6 +116,13 @@ pub(crate) fn commit_submitted_state_on_tables(
             &input.alias_refreshed_images,
         );
     }
+    if let Some(dev) = tables.devices.get_mut(&input.dev_handle)
+        && let Some(gpu_dev) = dev.gpu_device.as_ref()
+    {
+        let max_bytes = uma_image_chunk_budget_bytes(gpu_dev.capabilities());
+        dev.background_images
+            .note_submit(input.background_images, max_bytes);
+    }
     if let Some(reservation) = &input.global_va_table_reservation
         && let Some(dev) = tables.devices.get_mut(&input.dev_handle)
     {
@@ -151,6 +160,7 @@ fn commit_submitted_state(
         gpu_written_buffer_pages: std::mem::take(&mut prepared.gpu_written_buffer_pages),
         global_va_table_reservation: prepared.global_va_table_reservation.take(),
         buffer_stride_table_reservation: prepared.buffer_stride_table_reservation.take(),
+        background_images: prepared.background_images,
     })
 }
 
@@ -249,9 +259,29 @@ fn execute_prepared_submission(
     }
 
     let flushes = std::mem::take(&mut prepared.flushes);
+    let total_flush_bytes = flushes.iter().fold(0u64, |acc, (_, _, _, data, _)| {
+        acc.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX))
+    });
+    let bg_upload_started = (prepared.background_image_staged_bytes > 0).then(Instant::now);
     let flush_tickets = profile.time(SubmitStage::Upload, || {
         flush_prepared_buffers(inner, flushes)
     })?;
+    if let Some(started) = bg_upload_started
+        && total_flush_bytes > 0
+    {
+        let scaled = started.elapsed().as_nanos().saturating_mul(u128::from(
+            prepared
+                .background_image_staged_bytes
+                .min(total_flush_bytes),
+        )) / u128::from(total_flush_bytes);
+        prepared.background_images.elapsed =
+            prepared
+                .background_images
+                .elapsed
+                .saturating_add(Duration::from_nanos(
+                    u64::try_from(scaled).unwrap_or(u64::MAX),
+                ));
+    }
     let preupload_tickets = std::mem::take(&mut prepared.preupload_tickets);
 
     let mut submitted = None;

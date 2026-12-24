@@ -127,6 +127,10 @@ fn is_compatible_format(tsharp: PixelFormat, resource: PixelFormat) -> bool {
                     PixelFormat::R32FloatX8X24Typeless | PixelFormat::X32TypelessG8X24Uint,
                     PixelFormat::D32FloatS8X24Uint,
                 )
+                | (
+                    PixelFormat::R16UnormX8Typeless | PixelFormat::X16TypelessG8Uint,
+                    PixelFormat::D16UnormS8Uint,
+                )
         )
 }
 

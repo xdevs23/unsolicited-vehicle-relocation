@@ -274,6 +274,7 @@ fn uma_image_chunk_partitioning_splits_candidates_within_budget() {
             byte_size: u64::try_from(bytes).unwrap_or(0),
             cpu_image_dirty: false,
             from_resource_heap_only: true,
+            budget_admitted: None,
             dirty_generation: 0,
             last_digest: None,
             last_subresource_digests: None,

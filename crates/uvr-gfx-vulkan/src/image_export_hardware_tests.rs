@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "image_reinterpret_hardware_tests.rs"]
+mod reinterpret;
 #[path = "image_export_hardware_rig.rs"]
 mod rig;
 #[path = "image_export_hardware_shaders.rs"]
@@ -263,4 +265,101 @@ fn non_unorm16_depth_values_pass_equal_without_quantization_round_trip() {
             .count();
         assert_eq!(passed, index(SIDE * SIDE), "depth Equal failed for z={z}");
     }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn stencil_round_trips_bit_exact_between_d16s8_and_r8uint_while_preserving_depth() {
+    let mut rig = GatedDevice::open();
+    let (layers, mips) = (2u32, 3u32);
+    let depth = create_image(
+        &mut rig,
+        &image_desc(SIDE, layers, mips, PixelFormat::D16UnormS8Uint),
+    );
+    let stencil_src = create_image(
+        &mut rig,
+        &image_desc(SIDE, layers, mips, PixelFormat::R8Uint),
+    );
+    let stencil_dst = create_image(
+        &mut rig,
+        &image_desc(SIDE, layers, mips, PixelFormat::R8Uint),
+    );
+
+    run(&mut rig, &[clear_depth_stencil(depth, 0.375, 0x55)]);
+    run(&mut rig, &[export(depth, stencil_dst)]);
+    let cleared_buf = create_buffer(&mut rig, index(SIDE * SIDE), MemoryRole::Readback);
+    run(
+        &mut rig,
+        &[RecordedGpuOp::CopyImageToBuffer(copy_region(
+            stencil_dst,
+            cleared_buf,
+            SIDE,
+            0,
+            0,
+        ))],
+    );
+    let cleared_vals: Vec<u8> = read_words::<1>(&rig, cleared_buf, SIDE * SIDE)
+        .into_iter()
+        .map(|[v]| v)
+        .collect();
+    assert_eq!(cleared_vals, vec![0x55; index(SIDE * SIDE)]);
+
+    let mut expected_subs = Vec::new();
+    for mip in 0..mips {
+        let side = SIDE >> mip;
+        for layer in 0..layers {
+            let len = index(side * side);
+            let pattern: Vec<u8> = (0..len)
+                .map(|i| {
+                    u8::try_from((i + usize::try_from(mip * 37 + layer * 101).unwrap_or(0)) & 0xFF)
+                        .unwrap_or(0)
+                })
+                .collect();
+            let staging = create_buffer(&mut rig, len, MemoryRole::Upload);
+            write_bytes(&rig, staging, &pattern);
+            run(
+                &mut rig,
+                &[RecordedGpuOp::CopyBufferToImage(copy_region(
+                    stencil_src,
+                    staging,
+                    side,
+                    mip,
+                    layer,
+                ))],
+            );
+            expected_subs.push((mip, layer, side, pattern));
+        }
+    }
+
+    run(
+        &mut rig,
+        &[export(stencil_src, depth), export(depth, stencil_dst)],
+    );
+    for (mip, layer, side, expected) in expected_subs {
+        let readback = create_buffer(&mut rig, index(side * side), MemoryRole::Readback);
+        run(
+            &mut rig,
+            &[RecordedGpuOp::CopyImageToBuffer(copy_region(
+                stencil_dst,
+                readback,
+                side,
+                mip,
+                layer,
+            ))],
+        );
+        let actual: Vec<u8> = read_words::<1>(&rig, readback, side * side)
+            .into_iter()
+            .map(|[v]| v)
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "stencil mismatch at mip {mip} layer {layer}"
+        );
+    }
+    assert!(
+        depth_bits(&mut rig, depth, SIDE, 0, 0)
+            .into_iter()
+            .all(|bits| (f32::from_bits(bits) - 0.375).abs() < 1.0 / 65_535.0),
+        "stencil export must preserve D16S8 depth aspect"
+    );
 }

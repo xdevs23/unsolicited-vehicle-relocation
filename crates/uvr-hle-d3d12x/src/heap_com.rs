@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{HashMap, HashSet};
-
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
 use uvr_guest_mem::read_unaligned;
@@ -129,39 +127,14 @@ fn new_descriptor_heap_state(
     gpu_start: u64,
     host_alloc: Option<(u64, u64)>,
 ) -> DescriptorHeapState {
-    DescriptorHeapState {
-        meta: ObjectMeta::default(),
+    DescriptorHeapState::new(
         device_handle,
         desc,
         cpu_start,
         cpu_end,
         gpu_start,
         host_alloc,
-        gpu_device: None,
-        gpu_sampler_heap_set: None,
-        synced_samplers: Vec::new(),
-        gpu_resource_heap_set: None,
-        synced_resources: HashMap::new(),
-        buffer_to_synced_slots: HashMap::new(),
-        image_to_synced_slots: HashMap::new(),
-        raw_heap_shadow: Vec::new(),
-        decoded_guest_slots: HashMap::new(),
-        explicit_null_slots: HashSet::new(),
-        uav_image_slots: HashMap::new(),
-        pending_storage_companion_slots: HashSet::new(),
-        uav_buffer_slots: HashSet::new(),
-        buffer_slots: HashMap::new(),
-        uncovered_raw_uma_slots: HashSet::new(),
-        pending_uma_image_resources: HashSet::new(),
-        dirty_resource_slots: HashSet::new(),
-        pending_unmaterialized_slots: HashSet::new(),
-        unresolved_guest_slots: HashSet::new(),
-        imperfect_tsharp_slots: HashMap::new(),
-        synced_views_generation: None,
-        raw_heap_shadow_initialized: false,
-        raw_heap_wp_epoch: None,
-        last_unresolved_retry_va_gen: 0,
-    }
+    )
 }
 
 pub fn create_descriptor_heap(
@@ -253,6 +226,9 @@ pub fn create_descriptor_heap(
     );
     if let Err(err) = insert_unique(&mut tables.descriptor_heaps, handle, state) {
         return ComInvokeOutcome::Completed(com_err(&err));
+    }
+    if let Some(dev) = tables.devices.get_mut(&device_handle) {
+        dev.bump_heap_topology_epoch();
     }
     tables.fast_views.insert_descriptor_heap(
         handle,

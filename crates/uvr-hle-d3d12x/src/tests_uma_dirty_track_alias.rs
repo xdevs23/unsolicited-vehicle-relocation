@@ -320,6 +320,7 @@ mod linux_x86_64 {
                     true,
                 )],
                 evict_bound_cap: None,
+                heap_span_room: None,
             },
         );
         assert_eq!(redundant, Vec::new());

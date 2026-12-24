@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use crate::descriptor_table_cache::DescriptorTableCache;
+use crate::image_binding_resolve::is_redirected_to_r32_sibling;
 use crate::resource_heap_sync::collect_resource_heap_handles;
 use crate::state::{
     CbvSrvUavDescriptor, ImageDescriptorAccess, ObjectTables, RecordedCmdOp,
@@ -44,11 +45,12 @@ fn collect_pipeline_source_images(
         if let CbvSrvUavDescriptor::Image {
             resource_handle,
             access,
-            ..
+            view,
         } = desc
         {
             if access == ImageDescriptorAccess::Uav {
-                let target = storage_image_resource(tables, resource_handle);
+                let target =
+                    storage_image_resource(tables, resource_handle, view.map(|spec| spec.format));
                 uav_refs.push(target);
                 if is_cpu_dirty_handle(tables, dev_handle, resource_handle) {
                     out.push(resource_handle);
@@ -56,7 +58,9 @@ fn collect_pipeline_source_images(
                 if target != resource_handle && is_cpu_dirty_handle(tables, dev_handle, target) {
                     out.push(target);
                 }
-            } else {
+            } else if is_cpu_dirty_handle(tables, dev_handle, resource_handle)
+                || !is_redirected_to_r32_sibling(tables, resource_handle)
+            {
                 out.push(resource_handle);
             }
         }
@@ -194,10 +198,18 @@ fn collect_op_source_images<'a>(
             }
             None
         }
-        RecordedCmdOp::ClearColor { resource, .. } => {
+        RecordedCmdOp::ClearColor {
+            resource,
+            view_format,
+            ..
+        } => {
             if track_paired {
                 paired_refs.push(*resource);
-                paired_refs.push(storage_image_resource(tables, *resource));
+                paired_refs.push(storage_image_resource(
+                    tables,
+                    *resource,
+                    Some(*view_format),
+                ));
             }
             None
         }
@@ -215,6 +227,51 @@ fn collect_op_source_images<'a>(
         | RecordedCmdOp::CopyMemoryVa { .. }
         | RecordedCmdOp::ResolveQueryData { .. } => None,
     }
+}
+
+fn collect_storage_image_write_heaps(
+    tables: &ObjectTables,
+    dev_handle: u64,
+    recorded_ops: &[RecordedCmdOp],
+) -> HashSet<u64> {
+    let mut heaps = HashSet::new();
+    let Some(dev) = tables.devices.get(&dev_handle) else {
+        return heaps;
+    };
+    for op in recorded_ops {
+        let bindings = match op {
+            RecordedCmdOp::Draw { state, .. }
+            | RecordedCmdOp::DrawIndexed { state, .. }
+            | RecordedCmdOp::DispatchMesh { state, .. } => Some(state.root_bindings()),
+            RecordedCmdOp::Dispatch(state) => Some(state.root_bindings()),
+            RecordedCmdOp::ExecuteIndirect(indirect) => match &indirect.target {
+                RecordedIndirectTarget::Graphics(state) => Some(state.root_bindings()),
+                RecordedIndirectTarget::Compute(state) => Some(state.root_bindings()),
+            },
+            _ => None,
+        };
+        let Some(bindings) = bindings else {
+            continue;
+        };
+        let Some(heap_h) = bindings.bound_resource_heap else {
+            continue;
+        };
+        if !heaps.contains(&heap_h)
+            && dev.uses_resource_heap_pipeline(bindings.pipeline_digest, bindings.variant)
+            && dev
+                .resolved_pipelines
+                .get(&(bindings.pipeline_digest, bindings.variant.clone()))
+                .and_then(|pipe| {
+                    dev.pipeline_uses_resource_heap_storage_images
+                        .get(pipe)
+                        .copied()
+                })
+                .unwrap_or(false)
+        {
+            heaps.extend([heap_h]);
+        }
+    }
+    heaps
 }
 
 pub(super) fn collect_source_image_handles(
@@ -250,6 +307,7 @@ pub(super) fn collect_source_image_handles(
         }
     }
     let bound_heaps = collect_resource_heap_handles(tables, dev_handle, recorded_ops);
+    let storage_write_heaps = collect_storage_image_write_heaps(tables, dev_handle, recorded_ops);
     if track_paired {
         paired_refs.extend(explicit_handles.iter().copied());
         push_dirty_paired_siblings(
@@ -261,24 +319,30 @@ pub(super) fn collect_source_image_handles(
             &mut explicit_handles,
         );
     }
-    explicit_handles.sort_unstable();
-    explicit_handles.dedup();
 
     let mut heap_handles = Vec::new();
     for heap_h in bound_heaps {
         if let Some(heap) = tables.descriptor_heaps.get(&heap_h) {
+            let writes_storage = storage_write_heaps.contains(&heap_h);
             heap_handles.extend(heap.pending_uma_image_resources.iter().copied());
-            for &res_handle in heap.uav_image_slots.values() {
+            for (res_handle, view_format) in heap.uav_image_targets() {
+                let dest = if writes_storage {
+                    &mut explicit_handles
+                } else {
+                    &mut heap_handles
+                };
                 if is_cpu_dirty_handle(tables, dev_handle, res_handle) {
-                    heap_handles.push(res_handle);
+                    dest.push(res_handle);
                 }
-                let target = storage_image_resource(tables, res_handle);
+                let target = storage_image_resource(tables, res_handle, view_format);
                 if target != res_handle && is_cpu_dirty_handle(tables, dev_handle, target) {
-                    heap_handles.push(target);
+                    dest.push(target);
                 }
             }
         }
     }
+    explicit_handles.sort_unstable();
+    explicit_handles.dedup();
     heap_handles.sort_unstable();
     heap_handles.dedup();
     (explicit_handles, heap_handles)

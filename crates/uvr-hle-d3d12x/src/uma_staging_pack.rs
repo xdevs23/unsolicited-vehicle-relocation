@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use uvr_runtime_core::{PhysicalPageStore, SubmitStage, SurfaceLayoutCalculator};
+use uvr_runtime_core::SubmitStage;
 
 use super::{
     MAX_ROOT_VIEW_UMA_BYTES, MIN_UMA_SLICE_ALIGN, PackedUmaStaging, UmaStagingPrep,
@@ -14,6 +14,7 @@ use crate::rectlist::pack_rectlist_candidates;
 use crate::state_services::D3D12XServices;
 use crate::uma_image_layout::PreparedImageLayout;
 use crate::uma_image_pack::pack_uma_image_candidates_prepared;
+use crate::uma_image_source_read::ImagePackContext;
 use crate::uma_image_sync::{PackedUmaImages, UmaImageCandidate, pack_uma_image_candidates};
 use crate::uma_raw_pack::{pack_bounded_uma_vas, pack_raw_uma_slices};
 use crate::uma_readability::LiveUmaReadabilityMap;
@@ -22,15 +23,12 @@ use crate::uma_upload_metrics::SubmitStagingBytes;
 fn pack_snapshot_images(
     candidates: &[UmaImageCandidate],
     prepared_layouts: Option<&[PreparedImageLayout]>,
-    layout_calc: Option<&dyn SurfaceLayoutCalculator>,
-    page_store: Option<&dyn PhysicalPageStore>,
+    ctx: &ImagePackContext<'_>,
     bytes: &mut Vec<u8>,
 ) -> Result<PackedUmaImages, D3D12XError> {
     match prepared_layouts {
-        Some(layouts) => {
-            pack_uma_image_candidates_prepared(candidates, layouts, layout_calc, page_store, bytes)
-        }
-        None => pack_uma_image_candidates(candidates, layout_calc, page_store, bytes),
+        Some(layouts) => pack_uma_image_candidates_prepared(candidates, layouts, ctx, bytes),
+        None => pack_uma_image_candidates(candidates, ctx, bytes),
     }
 }
 
@@ -62,7 +60,6 @@ fn pack_remaining_staging(
 ) -> Result<Option<UmaStagingPrep>, D3D12XError> {
     let page_store = readability.page_store();
     let layout_calc_arc = services.surface_layout_calculator();
-    let layout_calc = layout_calc_arc.as_deref();
     let root_views_start = bytes.len();
     let packed_root_views = pack_bounded_uma_vas(
         &snapshot.root_view_vas,
@@ -102,8 +99,11 @@ fn pack_remaining_staging(
     let images = pack_snapshot_images(
         &snapshot.image_candidates,
         snapshot.prepared_image_layouts.as_deref(),
-        layout_calc,
-        page_store,
+        &ImagePackContext {
+            layout_calc: layout_calc_arc.as_deref(),
+            readability,
+            background: &snapshot.background_images,
+        },
         &mut bytes,
     )?;
     readability
@@ -144,6 +144,7 @@ fn pack_remaining_staging(
             image_uploads: images.uploads,
             image_digest_commits: images.digest_commits,
             image_unreadable_commits: images.unreadable_commits,
+            background_image_staged_bytes: images.background_staged_bytes,
         },
     }))
 }

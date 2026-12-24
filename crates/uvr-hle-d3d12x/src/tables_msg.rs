@@ -14,13 +14,13 @@ use uvr_runtime_core::{ComCallOutcome, ComInvokeContext, ComInvokeOutcome, Physi
 use crate::abi::{D3D12Box, D3D12Range};
 use crate::buffer_dirty_track::UmaDirtyTracker;
 use crate::buffer_stride_table::{BufferStrideTableReleaseToken, BufferStrideTableReservation};
-use crate::depth_color_alias::AliasGroupUndo;
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::fast_cmd_ops::{PipelinedCmdOp, PipelinedDeviceOp};
 use crate::fence_cascade::FenceAdvanceEffects;
 use crate::global_va_table::{GlobalVaTableReleaseToken, GlobalVaTableReservation};
 use crate::pso_resolve::{PendingAsyncPipelines, ResolvedPipelineEntry, SubmittedPipelineJob};
+use crate::queue_alias_sync::AliasPlanUndo;
 use crate::queue_flush::{BufferSyncCommits, ResolvedSourceFlushes, SourceFlushSnapshot};
 use crate::queue_page_mappings::{EvictedRawUmaBuffers, RemappedVaSpans};
 use crate::queue_present::PresentJob;
@@ -41,6 +41,7 @@ use crate::state::{
     VersionedDeserializerState,
 };
 use crate::submit_detail::SnapshotTiming;
+use crate::uma_image_stream::BackgroundImageReport;
 use crate::uma_image_sync::{ImageDigestCommit, ImageUnreadableCommit};
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingSnapshot};
 use crate::uma_staging_pool::UmaChunkStagingSlot;
@@ -284,6 +285,7 @@ pub(crate) struct SubmitCommitInput {
     pub(crate) gpu_written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
     pub(crate) global_va_table_reservation: Option<GlobalVaTableReservation>,
     pub(crate) buffer_stride_table_reservation: Option<BufferStrideTableReservation>,
+    pub(crate) background_images: BackgroundImageReport,
 }
 
 pub(crate) enum QueueTablesMsg {
@@ -381,7 +383,7 @@ pub(crate) enum SubmitTablesMsg {
     },
     UndoAliasPlan {
         dev_handle: u64,
-        undo: Vec<AliasGroupUndo>,
+        undo: AliasPlanUndo,
     },
     ReleaseReservedUmaStaging {
         dev_handle: u64,

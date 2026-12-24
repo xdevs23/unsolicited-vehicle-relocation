@@ -155,6 +155,7 @@ pub(super) fn assert_direct_indirect_diagnostics(prefix_args: &[D3D12IndirectArg
             uma_staging: None,
             query_staging: None,
             global_va_table: None,
+            uploaded_images: &[],
             live_guest_mem: false,
             pending_async: &pending_async,
         },

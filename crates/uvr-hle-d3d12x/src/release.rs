@@ -139,13 +139,14 @@ impl ReleaseOutcome {
 }
 
 pub(crate) fn remove_resource(tables: &mut ObjectTables, handle: u64) -> ReleaseOutcome {
-    let companion = tables
+    let companions = tables
         .resources
         .get(&handle)
         .and_then(|res| tables.devices.get_mut(&res.device_handle))
-        .and_then(|dev| dev.storage_companions.remove_owner(handle));
+        .map(|dev| dev.storage_companions.remove_owner(handle))
+        .unwrap_or_default();
     let (mut cleanups, host_free) = detach_resource(tables, handle);
-    if let Some(companion) = companion {
+    for companion in companions {
         cleanups.extend(detach_resource(tables, companion).0);
     }
     ReleaseOutcome {
@@ -220,7 +221,7 @@ fn detach_resource(
             destroy_image = None;
         }
     }
-    evict_destroyed_resource_from_heaps(tables, res.device_handle, handle);
+    evict_destroyed_resource_from_heaps(tables, handle, &res);
     let heap_clears =
         collect_gpu_handle_heap_clears(tables, res.device_handle, destroy_buffer, destroy_image);
     let cleanups = res

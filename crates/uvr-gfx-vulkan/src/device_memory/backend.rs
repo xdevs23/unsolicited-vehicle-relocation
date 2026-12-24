@@ -336,6 +336,7 @@ impl MemoryBackend for VulkanMemoryBackend {
                 sampler_heaps: &mut subsystem.sampler_heaps,
                 resource_heaps: &mut subsystem.resource_heaps,
                 mesh_shader,
+                stencil_export_scratch: subsystem.depth_copy_scratch.map(|(handle, _)| handle),
             };
             match subsystem.commands.submit_ops(
                 ctx,

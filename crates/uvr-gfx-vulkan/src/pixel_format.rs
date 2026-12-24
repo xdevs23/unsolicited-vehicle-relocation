@@ -17,7 +17,9 @@ pub const fn map_pixel_format(format: PixelFormat) -> vk::Format {
         | PixelFormat::R32FloatX8X24Typeless
         | PixelFormat::X32TypelessG8X24Uint
         | PixelFormat::R24UnormX8Typeless
-        | PixelFormat::X24TypelessG8Uint => vk::Format::UNDEFINED,
+        | PixelFormat::X24TypelessG8Uint
+        | PixelFormat::R16UnormX8Typeless
+        | PixelFormat::X16TypelessG8Uint => vk::Format::UNDEFINED,
         PixelFormat::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
         PixelFormat::Rgba32Uint => vk::Format::R32G32B32A32_UINT,
         PixelFormat::Rgba32Sint => vk::Format::R32G32B32A32_SINT,
@@ -264,6 +266,8 @@ mod tests {
             PixelFormat::X32TypelessG8X24Uint,
             PixelFormat::R24UnormX8Typeless,
             PixelFormat::X24TypelessG8Uint,
+            PixelFormat::R16UnormX8Typeless,
+            PixelFormat::X16TypelessG8Uint,
         ] {
             assert_eq!(map_pixel_format(srv_only), vk::Format::UNDEFINED);
         }

@@ -13,6 +13,7 @@ use crate::allocator::AllocatorContext;
 use crate::device::MemorySubsystem;
 use crate::error::VulkanError;
 use crate::image::ImageTable;
+use crate::image_export::required_stencil_export_bytes;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DepthBitClass {
@@ -223,16 +224,24 @@ pub(crate) fn stage_cross_format_depth_copies<'a>(
     subsystem: &mut MemorySubsystem,
     ops: &'a [RecordedGpuOp],
 ) -> Result<Cow<'a, [RecordedGpuOp]>, VulkanError> {
-    let mut max_bytes = 0u64;
+    let mut max_depth_bytes = 0u64;
+    let mut max_stencil_bytes = 0u64;
     for op in ops {
         if let Some((_, bytes)) = staged_copy_candidate(&subsystem.images, op) {
-            max_bytes = max_bytes.max(bytes);
+            max_depth_bytes = max_depth_bytes.max(bytes);
+        } else if let RecordedGpuOp::ExportImage(export) = *op
+            && let Some(bytes) = required_stencil_export_bytes(&subsystem.images, export)
+        {
+            max_stencil_bytes = max_stencil_bytes.max(bytes);
         }
     }
-    let Some(required_bytes) = NonZeroU64::new(max_bytes) else {
+    let Some(required_bytes) = NonZeroU64::new(max_depth_bytes.max(max_stencil_bytes)) else {
         return Ok(Cow::Borrowed(ops));
     };
     let scratch = ensure_depth_copy_scratch(ctx, subsystem, required_bytes)?;
+    if max_depth_bytes == 0 {
+        return Ok(Cow::Borrowed(ops));
+    }
     let expanded = expand_staged_depth_copies(ops, scratch, |op| {
         staged_copy_candidate(&subsystem.images, op).map(|(copy, _)| copy)
     });

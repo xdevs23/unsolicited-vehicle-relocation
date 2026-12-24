@@ -18,9 +18,9 @@ use uvr_gfx_core::{
 
 pub(super) const PRESSURE_NONE: u8 = 0;
 pub(super) const PRESSURE_ELEVATED: u8 = 2;
-pub(super) type RecordedSubmit = (QueueRole, Vec<RecordedGpuOp>);
+pub(crate) type RecordedSubmit = (QueueRole, Vec<RecordedGpuOp>);
 
-pub(super) struct CapsOverrideBackend {
+pub(crate) struct CapsOverrideBackend {
     inner: Arc<dyn GraphicsBackend>,
     budget_bytes: u32,
     pressure_code: Arc<AtomicU8>,
@@ -28,7 +28,7 @@ pub(super) struct CapsOverrideBackend {
 }
 
 impl CapsOverrideBackend {
-    pub(super) fn new(
+    pub(crate) fn new(
         inner: Arc<dyn GraphicsBackend>,
         budget_bytes: u32,
     ) -> (Self, Arc<AtomicU8>, DrainReceiver<RecordedSubmit>) {

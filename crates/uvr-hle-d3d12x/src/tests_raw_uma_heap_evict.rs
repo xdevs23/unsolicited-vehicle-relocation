@@ -57,7 +57,7 @@ impl SubmittingPool {
                 assert!(self.pool.try_insert_with_kind(span, false));
             }
         }
-        let evicted = self.pool.evict_lru_bound_only(cap);
+        let evicted = self.pool.evict_lru_bound_only(cap, |_| true);
         self.evicted.extend(evicted);
     }
 
@@ -158,6 +158,7 @@ impl UnmapFixture {
         let commit = RawUmaHeapSpanCommit {
             spans: vec![(span, false)],
             evict_bound_cap: None,
+            heap_span_room: None,
         };
         let redundant = commit_raw_uma_heap_spans_on_tables(&mut tables, Self::DEVICE, commit);
         assert_eq!(redundant, []);
@@ -285,7 +286,7 @@ fn map_then_unmap_in_one_batch_destroys_span_while_unmap_then_map_keeps_it() {
 }
 
 #[test]
-fn unmapping_keeps_resource_heap_spans_and_removes_overlapping_extra_bound_spans() {
+fn unmapping_removes_only_spans_without_a_mapped_page_whoever_references_them() {
     let mut pool = RawUmaHeapBufferPool::default();
     let heap_span = RawUmaHeapSpan {
         base_va: BIG_VA,
@@ -303,7 +304,7 @@ fn unmapping_keeps_resource_heap_spans_and_removes_overlapping_extra_bound_spans
     assert_eq!(pool.resident_bytes(), 8 * BUFFER_SYNC_PAGE_SIZE);
 
     let evicted = pool.note_remapped(&[PageMappingEvent::Unmapped(
-        BIG_VA,
+        BIG_VA + BUFFER_SYNC_PAGE_SIZE,
         BIG_VA + 6 * BUFFER_SYNC_PAGE_SIZE,
     )]);
     assert_eq!(evicted, [buffer(20)]);
@@ -320,4 +321,8 @@ fn unmapping_keeps_resource_heap_spans_and_removes_overlapping_extra_bound_spans
         )
         .is_none()
     );
+
+    let first_page = PageMappingEvent::Unmapped(BIG_VA, BIG_VA + BUFFER_SYNC_PAGE_SIZE);
+    assert_eq!(pool.note_remapped(&[first_page]), [buffer(10)]);
+    assert_eq!((pool.bound_only_bytes(), pool.resident_bytes()), (0, 0));
 }

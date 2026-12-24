@@ -9,9 +9,12 @@ use uvr_runtime_core::{
 };
 
 use crate::abi::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12ResourceDesc, DxgiSampleDesc};
+use crate::tests_live_uma_fixture::with_readability;
 use crate::tests_page_mappings::MockPageStore;
 use crate::uma_image_layout::prepare_image_layouts;
 use crate::uma_image_pack::pack_uma_image_candidates_prepared;
+use crate::uma_image_source_read::ImagePackContext;
+use crate::uma_image_stream::BackgroundImageBudget;
 use crate::uma_image_sync::{ImageSourceInput, UmaImageCandidate};
 
 struct CountingXorDetiler {
@@ -158,6 +161,7 @@ fn build_mixed_candidates(
             byte_size: must_u64(linear_src.len()),
             cpu_image_dirty: false,
             from_resource_heap_only: false,
+            budget_admitted: None,
             dirty_generation: 1,
             last_digest: None,
             last_subresource_digests: None,
@@ -172,6 +176,7 @@ fn build_mixed_candidates(
             byte_size: must_u64(unchanged_src.len()),
             cpu_image_dirty: false,
             from_resource_heap_only: true,
+            budget_admitted: None,
             dirty_generation: 2,
             last_digest: Some(unchanged_digest),
             last_subresource_digests: None,
@@ -186,6 +191,7 @@ fn build_mixed_candidates(
             byte_size: must_u64(tight_linear_src.len()),
             cpu_image_dirty: true,
             from_resource_heap_only: false,
+            budget_admitted: None,
             dirty_generation: 3,
             last_digest: None,
             last_subresource_digests: None,
@@ -200,6 +206,7 @@ fn build_mixed_candidates(
             byte_size: must_u64(tiled_len),
             cpu_image_dirty: true,
             from_resource_heap_only: false,
+            budget_admitted: None,
             dirty_generation: 4,
             last_digest: None,
             last_subresource_digests: None,
@@ -214,6 +221,7 @@ fn build_mixed_candidates(
             byte_size: 1024,
             cpu_image_dirty: false,
             from_resource_heap_only: true,
+            budget_admitted: None,
             dirty_generation: 5,
             last_digest: None,
             last_subresource_digests: None,
@@ -246,13 +254,19 @@ fn prepare_layouts_computes_once_and_inplace_pack_matches_linear_tight_tiled_and
     assert_eq!(calc.compute_layout_calls.load(Ordering::Acquire), 1);
 
     let mut staged = vec![0xEEu8; 13];
-    let Ok(packed) = pack_uma_image_candidates_prepared(
-        &candidates,
-        &layouts,
-        Some(&calc),
-        Some(store.as_ref()),
-        &mut staged,
-    ) else {
+    let budget = BackgroundImageBudget::new(u64::MAX);
+    let Ok(packed) = with_readability(Some(store.as_ref()), |readability| {
+        pack_uma_image_candidates_prepared(
+            &candidates,
+            &layouts,
+            &ImagePackContext {
+                layout_calc: Some(&calc),
+                readability,
+                background: &budget,
+            },
+            &mut staged,
+        )
+    }) else {
         panic!("pack_uma_image_candidates_prepared failed");
     };
     assert_eq!(calc.compute_layout_calls.load(Ordering::Acquire), 1);

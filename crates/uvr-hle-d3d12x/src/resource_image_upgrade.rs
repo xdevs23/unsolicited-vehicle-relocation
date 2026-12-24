@@ -2,15 +2,9 @@
 
 use std::sync::Arc;
 
-use uvr_gfx_core::{
-    GfxError, GraphicsDevice, ImageCopyOp, ImageHandle, ImageUsageFlags, QueueRole, RecordedGpuOp,
-    SubmissionTicket,
-};
+use uvr_gfx_core::{GraphicsDevice, ImageHandle, ImageUsageFlags};
 
-use crate::abi::{
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12ResourceDesc,
-    effective_mip_levels,
-};
+use crate::abi::{D3D12_RESOURCE_DIMENSION_BUFFER, D3D12ResourceDesc};
 use crate::error::D3D12XError;
 use crate::resource_heap_sync::{
     mark_resource_heap_slots_dirty, retire_gpu_handle_from_resource_heaps,
@@ -20,8 +14,9 @@ use crate::resource_image::{
     create_backing_gpu_image, destroy_backing_gpu, find_compatible_materialized_image,
     image_desc_from_d3d12, release_image_ref, retain_image_ref, sibling_image_usage_flags,
 };
-use crate::resource_image_adopt::{AdoptedImage, adopt_image_backing};
-use crate::resource_subresource::mip_dimensions;
+use crate::resource_image_adopt::{
+    AdoptedImage, adopt_image_backing, attach_image_to_resource, copy_upgraded_image_contents,
+};
 use crate::state::{D3D12XInner, ObjectTables, ResourceState};
 use crate::uma_image_sync::mark_cpu_dirty_image;
 
@@ -30,6 +25,7 @@ pub(crate) struct ImageUpgradePlan {
     pub gpu_device: Arc<dyn GraphicsDevice>,
     pub old_image: ImageHandle,
     pub old_content_version: u64,
+    pub old_stencil_version: u64,
     pub desc: D3D12ResourceDesc,
     pub hints: ImageUsageHints,
     pub required_usage: ImageUsageFlags,
@@ -75,69 +71,15 @@ pub(crate) fn image_upgrade_hints(
     ))
 }
 
-pub(crate) fn copy_upgraded_image_contents(
-    gpu_device: &Arc<dyn GraphicsDevice>,
-    old_image: ImageHandle,
-    new_image: ImageHandle,
-    desc: &D3D12ResourceDesc,
-) -> Result<SubmissionTicket, GfxError> {
-    let mips = effective_mip_levels(desc).max(1);
-    let layers = if desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        1
-    } else {
-        u32::from(desc.depth_or_array_size.max(1))
-    };
-    let mut ops = Vec::new();
-    for array_layer in 0..layers {
-        for mip in 0..mips {
-            let Some((w, h, d)) = mip_dimensions(desc, mip) else {
-                continue;
-            };
-            ops.push(RecordedGpuOp::CopyImage(ImageCopyOp {
-                src: old_image,
-                src_mip: mip,
-                src_layer: array_layer,
-                src_offset: [0, 0, 0],
-                dst: new_image,
-                dst_mip: mip,
-                dst_layer: array_layer,
-                dst_offset: [0, 0, 0],
-                extent: [w, h, d],
-            }));
-        }
-    }
-    if ops.is_empty() {
-        return Err(GfxError::ImageCopyOutOfBounds { handle: old_image });
-    }
-    gpu_device.submit_ops(QueueRole::Graphics, &ops, &[])
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct ImageUpgradeCommit {
     pub resource_handle: u64,
     pub device_handle: u64,
     pub old_image: ImageHandle,
     pub old_content_version: u64,
+    pub old_stencil_version: u64,
     pub required_usage: ImageUsageFlags,
     pub copied_gpu_contents: bool,
-}
-
-fn attach_resource_to_image(
-    tables: &mut ObjectTables,
-    device_handle: u64,
-    resource_handle: u64,
-    img: ImageHandle,
-    usage: ImageUsageFlags,
-) {
-    let mark_dirty = tables.resources.get_mut(&resource_handle).is_some_and(|r| {
-        r.gpu_image = Some(img);
-        r.gpu_image_usage = usage;
-        r.backing_flags.take_pending_cpu_image_dirty()
-    });
-    if mark_dirty {
-        mark_cpu_dirty_image(tables, device_handle, img);
-    }
-    mark_resource_heap_slots_dirty(tables, device_handle, resource_handle);
 }
 
 fn handle_missing_old_holders(
@@ -162,7 +104,7 @@ fn handle_missing_old_holders(
         return if other_usage.contains(commit.required_usage)
             && let Some(retained) = retain_image_ref(tables, commit.device_handle, other_img)
         {
-            attach_resource_to_image(
+            attach_image_to_resource(
                 tables,
                 commit.device_handle,
                 commit.resource_handle,
@@ -198,9 +140,12 @@ fn handle_missing_old_holders(
             .inherit_contents(commit.old_image, new_img);
         dev.depth_aliases
             .set_content_version(new_img, commit.old_content_version);
+        dev.image_tracking
+            .stencil_aliases
+            .set_dsv_version(new_img, commit.old_stencil_version);
         dev.image_sync.entry(new_img).or_default().gpu_written = true;
     }
-    attach_resource_to_image(
+    attach_image_to_resource(
         tables,
         commit.device_handle,
         commit.resource_handle,
@@ -208,6 +153,79 @@ fn handle_missing_old_holders(
         new_usage,
     );
     ImageCommitOutcome::Done { discard: None }
+}
+
+fn transfer_upgraded_image_state(
+    tables: &mut ObjectTables,
+    commit: &ImageUpgradeCommit,
+    old_holders: &[u64],
+    attach_self: bool,
+    new_img: ImageHandle,
+    preserved_gpu_contents: bool,
+) -> Option<ImageHandle> {
+    let old_holder_count = old_holders.len();
+    let new_refcount = old_holder_count + usize::from(attach_self);
+    let mut destroy_old = None;
+    let used_as_dsv = old_holders
+        .iter()
+        .chain([&commit.resource_handle])
+        .filter_map(|res_h| tables.resources.get(res_h))
+        .any(|res| res.backing_flags.used_as_dsv());
+    let old_stencil = tables.devices.get(&commit.device_handle).and_then(|dev| {
+        dev.image_tracking
+            .stencil_aliases
+            .dsv_state(commit.old_image)
+    });
+    adopt_image_backing(
+        tables,
+        AdoptedImage {
+            device_handle: commit.device_handle,
+            resource_handle: commit.resource_handle,
+            image: new_img,
+            refcount: new_refcount,
+            used_as_dsv,
+        },
+    );
+    if let Some(dev) = tables.devices.get_mut(&commit.device_handle) {
+        let old_seqs = dev
+            .image_sync
+            .get(&commit.old_image)
+            .map(|s| (s.last_write_seq, s.last_gpu_write_seq));
+        for &res_h in old_holders {
+            dev.image_tracking.detach_resource(commit.old_image, res_h);
+            dev.image_tracking.attach_resource(new_img, res_h);
+        }
+        if attach_self {
+            dev.image_tracking
+                .attach_resource(new_img, commit.resource_handle);
+        }
+        if preserved_gpu_contents {
+            dev.depth_aliases
+                .inherit_contents(commit.old_image, new_img);
+            dev.depth_aliases
+                .set_content_version(new_img, commit.old_content_version);
+        }
+        dev.image_tracking.stencil_aliases.inherit_dsv(
+            commit.old_image,
+            new_img,
+            old_stencil,
+            preserved_gpu_contents,
+        );
+        for _ in 0..old_holder_count {
+            if release_image_ref(dev, commit.old_image) {
+                destroy_old = Some(commit.old_image);
+            }
+        }
+        if preserved_gpu_contents {
+            let sync = dev.image_sync.entry(new_img).or_default();
+            sync.gpu_written = true;
+            if let Some((last_w, last_gpu_w)) = old_seqs {
+                sync.last_write_seq = sync.last_write_seq.max(last_w);
+                sync.last_gpu_write_seq = sync.last_gpu_write_seq.max(last_gpu_w);
+            }
+        }
+    }
+    destroy_old
 }
 
 fn apply_image_upgrade(
@@ -264,41 +282,15 @@ fn apply_image_upgrade(
         mark_resource_heap_slots_dirty(tables, commit.device_handle, commit.resource_handle);
     }
 
-    let old_holder_count = old_holders.len();
-    let new_refcount = old_holder_count + usize::from(attach_self);
     let preserved_gpu_contents = old_was_gpu_written || commit.copied_gpu_contents;
-    let mut destroy_old = None;
-    let used_as_dsv = old_holders
-        .iter()
-        .chain([&commit.resource_handle])
-        .filter_map(|res_h| tables.resources.get(res_h))
-        .any(|res| res.backing_flags.used_as_dsv());
-    adopt_image_backing(
+    let destroy_old = transfer_upgraded_image_state(
         tables,
-        AdoptedImage {
-            device_handle: commit.device_handle,
-            resource_handle: commit.resource_handle,
-            image: new_img,
-            refcount: new_refcount,
-            used_as_dsv,
-        },
+        &commit,
+        old_holders,
+        attach_self,
+        new_img,
+        preserved_gpu_contents,
     );
-    if let Some(dev) = tables.devices.get_mut(&commit.device_handle) {
-        if preserved_gpu_contents {
-            dev.depth_aliases
-                .inherit_contents(commit.old_image, new_img);
-            dev.depth_aliases
-                .set_content_version(new_img, commit.old_content_version);
-        }
-        for _ in 0..old_holder_count {
-            if release_image_ref(dev, commit.old_image) {
-                destroy_old = Some(commit.old_image);
-            }
-        }
-        if preserved_gpu_contents {
-            dev.image_sync.entry(new_img).or_default().gpu_written = true;
-        }
-    }
     if let Some(old_img) = destroy_old
         && let Some(gpu_dev) = tables.gpu_device_for(commit.device_handle)
     {
@@ -386,7 +378,7 @@ pub(crate) fn commit_image_upgrade(
         return if let Some(retained) =
             retain_image_ref(tables, commit.device_handle, commit.old_image)
         {
-            attach_resource_to_image(
+            attach_image_to_resource(
                 tables,
                 commit.device_handle,
                 commit.resource_handle,
@@ -440,6 +432,7 @@ pub(crate) fn execute_image_upgrade(
         device_handle: plan.device_handle,
         old_image: plan.old_image,
         old_content_version: plan.old_content_version,
+        old_stencil_version: plan.old_stencil_version,
         required_usage: plan.required_usage,
         copied_gpu_contents: copy_ticket.is_some(),
     };

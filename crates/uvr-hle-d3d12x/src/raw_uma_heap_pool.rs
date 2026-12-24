@@ -3,16 +3,16 @@
 #[path = "raw_uma_heap_evict.rs"]
 mod evict;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use uvr_gfx_core::{BufferHandle, GpuCapabilities};
 
-pub(crate) use self::evict::{BoundSpanCap, RawSpanActivity};
+pub(crate) use self::evict::{BoundSpanCap, EvictionCacheKey, RawSpanActivity};
 use crate::buffer_dirty_track::overlaps_sorted;
 use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_SIZE, coalesce_page_ranges};
 use crate::uma_image_chunks::uma_image_chunk_budget_bytes;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct RawUmaHeapSpan {
     pub base_va: u64,
     pub byte_size: u64,
@@ -55,6 +55,10 @@ pub(crate) struct RawUmaHeapBufferPool {
     bound_only_bytes: u64,
     resident_bytes: u64,
     activity: RawSpanActivity,
+    heap_bound_frames: HashMap<u64, u64>,
+    span_epoch: u64,
+    eviction_state_epoch: u64,
+    fruitless_eviction: Option<(EvictionCacheKey, Option<u64>)>,
 }
 
 impl RawUmaHeapBufferPool {
@@ -72,8 +76,29 @@ impl RawUmaHeapBufferPool {
         self.submit_gen = self.submit_gen.saturating_add(1);
     }
 
-    pub(crate) const fn advance_frame(&mut self) {
+    pub(crate) fn advance_frame(&mut self) {
         self.frame = self.frame.saturating_add(1);
+        self.fruitless_eviction = None;
+    }
+
+    pub(crate) fn note_eviction_state_changed(&mut self) {
+        self.eviction_state_epoch = self.eviction_state_epoch.wrapping_add(1);
+        self.fruitless_eviction = None;
+    }
+
+    #[must_use]
+    pub(crate) const fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    #[must_use]
+    pub(crate) const fn span_epoch(&self) -> u64 {
+        self.span_epoch
+    }
+
+    #[must_use]
+    pub(crate) const fn eviction_state_epoch(&self) -> u64 {
+        self.eviction_state_epoch
     }
 
     fn extra_spans_reaching(&self, start: u64, end: u64) -> impl Iterator<Item = &PooledSpan> {
@@ -163,6 +188,8 @@ impl RawUmaHeapBufferPool {
         };
         if was_bound_only {
             self.bound_only_bytes = self.bound_only_bytes.saturating_sub(span.byte_size);
+            self.span_epoch = self.span_epoch.wrapping_add(1);
+            self.fruitless_eviction = None;
         }
         Some((span.buffer, gpu_va - span.base_va))
     }
@@ -213,6 +240,8 @@ impl RawUmaHeapBufferPool {
         };
         self.resident_bytes = self.resident_bytes.saturating_add(span.byte_size);
         self.activity.created += 1;
+        self.span_epoch = self.span_epoch.wrapping_add(1);
+        self.fruitless_eviction = None;
         if !in_resource_heap {
             self.bound_only_bytes = self.bound_only_bytes.saturating_add(span.byte_size);
         }
@@ -286,6 +315,8 @@ impl RawUmaHeapBufferPool {
         self.bound_only_bytes = 0;
         self.resident_bytes = 0;
         self.max_extra_span_bytes = 0;
+        self.span_epoch = self.span_epoch.wrapping_add(1);
+        self.fruitless_eviction = None;
         std::mem::take(&mut self.spans)
             .into_values()
             .chain(std::mem::take(&mut self.extra_spans).into_values())

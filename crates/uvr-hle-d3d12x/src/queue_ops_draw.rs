@@ -11,6 +11,7 @@ use uvr_gfx_core::{
 
 use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
+use crate::image_binding_resolve::ImageWriteOverlay;
 use crate::queue_ops::{ActiveRenderPass, build_rendering_pass};
 use crate::queue_ops_descriptors::{DescriptorWriteInputs, build_descriptor_writes};
 use crate::raw_uma_bindings::PooledRawUmaBindings;
@@ -29,6 +30,7 @@ pub(crate) struct DrawTranslateCtx<'a> {
     pub pooled_raw_uma: &'a PooledRawUmaBindings,
     pub global_va_table: Option<(BufferHandle, u64)>,
     pub live_guest_mem: bool,
+    pub write_overlay: Option<&'a ImageWriteOverlay>,
 }
 
 fn push_constants_bytes(constants: &[u32], total_dwords: usize) -> Vec<u8> {

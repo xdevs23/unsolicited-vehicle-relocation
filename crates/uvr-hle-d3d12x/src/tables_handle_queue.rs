@@ -7,10 +7,10 @@ use uvr_gfx_core::{BufferHandle, GraphicsDevice, SubmissionTicket, SurfaceHandle
 use uvr_runtime_core::ComCallOutcome;
 
 use crate::buffer_stride_table::BufferStrideTableReleaseToken;
-use crate::depth_color_alias::AliasGroupUndo;
 use crate::error::D3D12XError;
 use crate::fence_cascade::FenceAdvanceEffects;
 use crate::global_va_table::GlobalVaTableReleaseToken;
+use crate::queue_alias_sync::AliasPlanUndo;
 use crate::queue_page_mappings::{EvictedRawUmaBuffers, RemappedVaSpans};
 use crate::queue_submit_prepare::PreparedExecution;
 use crate::raw_uma_heap_buffers::UncoveredHeapStaging;
@@ -268,7 +268,7 @@ impl D3D12TablesHandle {
         })
     }
 
-    pub(crate) fn undo_alias_plan(&self, dev_handle: u64, undo: Vec<AliasGroupUndo>) {
+    pub(crate) fn undo_alias_plan(&self, dev_handle: u64, undo: AliasPlanUndo) {
         if undo.is_empty() {
             return;
         }

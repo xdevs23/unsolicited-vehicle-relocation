@@ -13,7 +13,7 @@ use crate::command_descriptor_bind::make_buffer_descriptor_info;
 use crate::command_record::{BufferDescriptorLimits, NullDescriptorSupport};
 use crate::error::VulkanError;
 use crate::image::{ImageRecord, ImageTable};
-use crate::image_diagnostics::StorageViewLocation;
+use crate::image_diagnostics::{ImageViewAccess, ImageViewLocation};
 use crate::resource_heap_batch::{
     DescriptorWritePayload, HeapSetKind, PendingHeapWrite, coalesce_descriptor_write_runs,
     for_each_contiguous_meta_run,
@@ -144,7 +144,18 @@ fn resolve_heap_sampled_view(
         None,
         expected_view_kind,
     ))?;
-    Ok(sampled_view.map(|view| resolved_heap_image_view(record, image, view)))
+    if let Some(vk_view) = sampled_view {
+        return Ok(Some(resolved_heap_image_view(record, image, vk_view)));
+    }
+    ctx.images.note_dropped_image_view(
+        ImageViewAccess::Sampled,
+        ImageViewLocation::ResourceHeap,
+        image,
+        view,
+        None,
+        expected_view_kind,
+    );
+    Ok(None)
 }
 
 fn resolve_heap_storage_view(
@@ -156,7 +167,7 @@ fn resolve_heap_storage_view(
     let expected_view_kind = view.and_then(|v| v.view_kind);
     let storage_view = resolve_optional_heap_view(ctx.images.get_or_create_storage_view_logged(
         ctx.device,
-        StorageViewLocation::ResourceHeap,
+        ImageViewLocation::ResourceHeap,
         image,
         view,
         None,
@@ -169,8 +180,9 @@ fn resolve_heap_storage_view(
             vk_view,
         )))
     } else {
-        ctx.images.note_dropped_storage_view(
-            StorageViewLocation::ResourceHeap,
+        ctx.images.note_dropped_image_view(
+            ImageViewAccess::Storage,
+            ImageViewLocation::ResourceHeap,
             image,
             view,
             None,

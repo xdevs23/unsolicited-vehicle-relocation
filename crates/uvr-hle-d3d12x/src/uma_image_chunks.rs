@@ -109,6 +109,7 @@ pub(crate) fn preupload_overflow_uma_image_chunks(
     let all_candidates = std::mem::take(&mut snapshot.image_candidates);
     let chunks = partition_prepared_image_chunks(all_candidates, layouts, budget);
     let gpu_dev = Arc::clone(&snapshot.gpu_device);
+    let background = Arc::clone(&snapshot.background_images);
     run_pipelined_chunk_uploads(
         &ChunkUploadRequest {
             inner,
@@ -118,6 +119,7 @@ pub(crate) fn preupload_overflow_uma_image_chunks(
             budget,
             layout_calc,
             readability,
+            background: &background,
         },
         &chunks,
     )

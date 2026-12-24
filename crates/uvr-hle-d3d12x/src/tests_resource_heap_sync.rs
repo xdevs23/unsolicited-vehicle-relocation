@@ -11,19 +11,21 @@ use std::sync::Arc;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
-    BindDescriptorsOp, BufferFormatLayout, BufferNumericFormat, GraphicsBackendConsumer,
-    PipelineResolverFactoryConsumer, RecordedGpuOp, ResourceHeapSlot, ResourceHeapUpdate,
+    BindDescriptorsOp, BufferFormatLayout, BufferNumericFormat, GraphicsBackend,
+    GraphicsBackendConsumer, PipelineResolverFactoryConsumer, RecordedGpuOp, ResourceHeapSlot,
+    ResourceHeapUpdate,
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
 pub(crate) use self::fixture::{
     DualResourceHeapResolverFactory, HEAP_MARKER, HEAP_SAMPLED_MARKER, HEAP_STORAGE_MARKER,
     TABLE_DUAL_IMAGE_MARKER, TABLE_LOAD_ONLY_MARKER, TABLE_STORAGE_MARKER, bind_heap_on_cmd,
-    create_comp_pso, create_live_resource_heap, ok_live, submit_list_live, write_cbv_live,
+    create_comp_pso, create_live_resource_heap, new_guest_buf, ok_live, submit_list_live,
+    write_cbv_live, write_tex_srv_live, write_tex_uav_live,
 };
 use self::fixture::{
     PLAIN_MARKER, buf_resource_desc, create_cmd_sig, create_gfx_pso, create_mesh_pso,
-    encode_gfx10_vsharp, new_guest_buf, write_buf_srv_live, write_tex_srv_live, write_tex_uav_live,
+    encode_gfx10_vsharp, write_buf_srv_live,
 };
 use crate::D3D12XModule;
 use crate::abi::{
@@ -39,12 +41,18 @@ use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 use crate::tests_buffer_element::{raw_element, typed_element};
 
 pub(crate) fn setup_module() -> (D3D12XModule, MockGpuHandle, CreatedComObject) {
+    setup_module_with_backend(|backend| backend)
+}
+
+pub(crate) fn setup_module_with_backend(
+    wrap: impl FnOnce(Arc<dyn GraphicsBackend>) -> Arc<dyn GraphicsBackend>,
+) -> (D3D12XModule, MockGpuHandle, CreatedComObject) {
     clear_com_vtables();
     let mock = MockGpuHandle::new();
     let module = D3D12XModule::new();
-    module.attach_graphics_backend(Arc::new(MockGraphicsBackend {
+    module.attach_graphics_backend(wrap(Arc::new(MockGraphicsBackend {
         state: mock.clone(),
-    }));
+    })));
     module.attach_pipeline_resolver_factory(Arc::new(DualResourceHeapResolverFactory));
     let dev = create_device_with_iid(&module, IID_ID3D12DEVICE);
     (module, mock, dev)

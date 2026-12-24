@@ -207,8 +207,77 @@ impl AliasScene {
         pso
     }
 
+    pub(crate) fn add_graphics_pso(
+        &mut self,
+        marker: &[u8],
+        depth_stencil_state: D3D12DepthStencilDescRaw,
+    ) -> CreatedComObject {
+        let vs = make_dummy_dxbc(&[(b"SHEX", marker)]);
+        let desc = D3D12GraphicsPipelineStateDescRaw {
+            vs: bytecode_ref(&vs),
+            primitive_topology_type: 3,
+            dsv_format: D16_UNORM_S8,
+            depth_stencil_state,
+            ..D3D12GraphicsPipelineStateDescRaw::default()
+        };
+        let mut out = 0u64;
+        let pso = create_com_obj(
+            &self.module,
+            self.dev,
+            10,
+            &[ptr_u64(&raw const desc), 0, ptr_u64(&raw mut out)],
+        );
+        self.owned.push(pso);
+        pso
+    }
+
+    pub(crate) fn record_draw_with_pso(&self, pso: CreatedComObject, bind_uav_heap: bool) {
+        self.set_pipeline(pso);
+        if bind_uav_heap {
+            let proxy = make_proxy(ComInterfaceId::D3D12DescriptorHeap, self.uav_heap.handle);
+            let heaps = [ptr_u64(&raw const proxy)];
+            ok_slot(&self.module, self.cmd, 32, &[1, ptr_u64(heaps.as_ptr())]);
+        }
+        ok_slot(&self.module, self.cmd, 20, &[4]);
+        let args = [0, 0, 0, ptr_u64(&raw const self.dsv_cpu)];
+        ok_slot(&self.module, self.cmd, 50, &args);
+        ok_slot(&self.module, self.cmd, 12, &[3, 1, 0, 0]);
+    }
+
+    pub(crate) fn queue_handle(&self) -> u64 {
+        self.queue.handle
+    }
+
+    pub(crate) fn cmd_handle(&self) -> u64 {
+        self.cmd.handle
+    }
+
+    pub(crate) fn close_and_reset_cmd(&self) {
+        ok_slot(&self.module, self.cmd, 9, &[]);
+    }
+
+    pub(crate) fn reset_cmd(&self) {
+        let alloc = make_proxy(ComInterfaceId::D3D12CommandAllocator, self.alloc.handle);
+        ok_slot(&self.module, self.cmd, 10, &[ptr_u64(&raw const alloc), 0]);
+    }
+
     pub(crate) fn record_sampling_dispatch_with(&self, pso: CreatedComObject) {
         self.record_dispatch_pso(pso, self.srv_heap, self.srv_table);
+    }
+
+    pub(crate) fn record_uav_heap_dispatch_with(&self, pso: CreatedComObject) {
+        self.record_dispatch_pso(pso, self.uav_heap, self.uav_table);
+    }
+
+    pub(crate) fn record_copy_resource(&self, dst: CreatedComObject, src: CreatedComObject) {
+        let dst_proxy = make_proxy(ComInterfaceId::D3D12Resource, dst.handle);
+        let src_proxy = make_proxy(ComInterfaceId::D3D12Resource, src.handle);
+        ok_slot(
+            &self.module,
+            self.cmd,
+            17,
+            &[ptr_u64(&raw const dst_proxy), ptr_u64(&raw const src_proxy)],
+        );
     }
 
     pub(crate) fn record_storage_dispatch(&self) {
@@ -228,11 +297,15 @@ impl AliasScene {
     }
 
     pub(crate) fn record_depth_clear(&self) {
+        self.record_depth_stencil_clear(D3D12_CLEAR_FLAG_DEPTH, 0);
+    }
+
+    pub(crate) fn record_depth_stencil_clear(&self, flags: u32, stencil: u8) {
         let args = [
             self.dsv_cpu,
-            u64::from(D3D12_CLEAR_FLAG_DEPTH),
+            u64::from(flags),
             u64::from(1.0f32.to_bits()),
-            0,
+            u64::from(stencil),
             0,
             0,
         ];

@@ -7,15 +7,14 @@ use uvr_gfx_core::{GfxError, GraphicsDevice, ImageDesc, ImageHandle, ImageUsageF
 
 use crate::abi::D3D12ResourceDesc;
 use crate::error::D3D12XError;
-use crate::resource_heap_sync::mark_resource_heap_slots_dirty;
 use crate::resource_image::{
     BackingCreateOutcome, ImageUsageHints, MaterializeStep, destroy_backing_gpu,
     find_compatible_materialized_image, image_desc_from_d3d12, images_can_alias_with_dsv,
     is_permanent_backing_error, retain_image_ref,
 };
+use crate::resource_image_adopt::attach_image_to_resource;
 use crate::resource_materialize::{commit_materialized_backing, ensure_resource_backing_gpu};
 use crate::state::{D3D12XInner, ObjectTables};
-use crate::uma_image_sync::mark_cpu_dirty_image;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImageBatchCommitKind {
@@ -116,15 +115,13 @@ fn commit_image_alias_follower(
             let Some(retained) = retain_image_ref(tables, device_handle, existing_img) else {
                 return true;
             };
-            let mark_dirty = tables.resources.get_mut(&resource_handle).is_some_and(|r| {
-                r.gpu_image = Some(retained);
-                r.gpu_image_usage = existing_usage;
-                r.backing_flags.take_pending_cpu_image_dirty()
-            });
-            if mark_dirty {
-                mark_cpu_dirty_image(tables, device_handle, retained);
-            }
-            mark_resource_heap_slots_dirty(tables, device_handle, resource_handle);
+            attach_image_to_resource(
+                tables,
+                device_handle,
+                resource_handle,
+                retained,
+                existing_usage,
+            );
             false
         }
         BackingCreateOutcome::PermanentFailure => {

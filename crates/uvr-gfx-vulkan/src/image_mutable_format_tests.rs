@@ -9,7 +9,8 @@ use uvr_gfx_core::{
 
 use crate::image_mutable_format::{MutableViewPolicy, select_mutable_view_policy};
 use crate::image_views_custom::{
-    CustomViewSource, ImageViewPlan, plan_custom_sampled_view, plan_custom_storage_view,
+    CustomViewSource, ImageViewIncompatibility, ImageViewPlan, plan_custom_sampled_view,
+    plan_custom_storage_view,
 };
 
 fn rgba8_features(fmt: vk::Format) -> vk::FormatFeatureFlags {
@@ -259,5 +260,96 @@ fn r32g32_and_rgba16_enable_r64_uint_view_only_when_int64_image_atomics_supporte
     assert_eq!(
         disabled_policy.reinterpret_component(ImageComponentType::AtomicUint64),
         None
+    );
+}
+
+fn r32_features(
+    shared_exponent: vk::FormatFeatureFlags,
+) -> impl Fn(vk::Format) -> vk::FormatFeatureFlags {
+    move |fmt| match fmt {
+        vk::Format::R32_SFLOAT | vk::Format::R32_UINT | vk::Format::R32_SINT => {
+            vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::STORAGE_IMAGE
+        }
+        vk::Format::E5B9G9R9_UFLOAT_PACK32 => shared_exponent,
+        _ => vk::FormatFeatureFlags::empty(),
+    }
+}
+
+#[test]
+fn r32_uint_images_allow_shared_exponent_views_for_sampling_only() {
+    let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
+    let policy_for = |usage, shared_exponent| {
+        select_mutable_view_policy(
+            PixelFormat::R32Uint,
+            vk::Format::R32_UINT,
+            usage,
+            false,
+            r32_features(shared_exponent),
+        )
+        .1
+    };
+    let policy = policy_for(usage, vk::FormatFeatureFlags::SAMPLED_IMAGE);
+    let mut scratch = [vk::Format::UNDEFINED; 2];
+    assert_eq!(
+        policy.format_list_slice(vk::Format::R32_UINT, &mut scratch),
+        &[
+            vk::Format::R32_SFLOAT,
+            vk::Format::R32_UINT,
+            vk::Format::R32_SINT,
+            vk::Format::E5B9G9R9_UFLOAT_PACK32,
+        ]
+    );
+    for denied in [
+        policy_for(usage, vk::FormatFeatureFlags::empty()),
+        policy_for(
+            vk::ImageUsageFlags::STORAGE,
+            vk::FormatFeatureFlags::SAMPLED_IMAGE,
+        ),
+    ] {
+        assert!(!denied.allows_format(vk::Format::E5B9G9R9_UFLOAT_PACK32));
+    }
+
+    let src = CustomViewSource {
+        handle: ImageHandle::new(NonZeroU64::MIN),
+        image: vk::Image::from_raw(7),
+        image_type: vk::ImageType::TYPE_2D,
+        view_type: vk::ImageViewType::TYPE_2D,
+        create_flags: vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
+        samples: vk::SampleCountFlags::TYPE_1,
+        pixel_format: PixelFormat::R32Uint,
+        vk_format: vk::Format::R32_UINT,
+        alt_color_format: None,
+        mutable_view_policy: policy,
+        aspect: vk::ImageAspectFlags::COLOR,
+        sampling_swizzle: None,
+        mip_levels: 1,
+        array_layers: 1,
+        usage,
+    };
+    let spec = Some(ImageViewSpec {
+        format: PixelFormat::Rgb9E5Ufloat,
+        swizzle: [ComponentSwizzle::Identity; 4],
+        base_mip: 0,
+        mip_count: 1,
+        base_layer: 0,
+        layer_count: 1,
+        view_kind: None,
+    });
+    let sampled = plan_custom_sampled_view(&src, spec, Some(ImageComponentType::Float), None);
+    let Ok(ImageViewPlan::Custom(key)) = sampled else {
+        panic!("expected a shared exponent sampled view, got {sampled:?}");
+    };
+    assert_eq!(
+        (key.format, key.usage_override),
+        (
+            vk::Format::E5B9G9R9_UFLOAT_PACK32,
+            vk::ImageUsageFlags::SAMPLED
+        )
+    );
+    assert_eq!(
+        plan_custom_storage_view(&src, spec, None, None),
+        Ok(ImageViewPlan::Incompatible(
+            ImageViewIncompatibility::ViewFormatMismatch
+        ))
     );
 }

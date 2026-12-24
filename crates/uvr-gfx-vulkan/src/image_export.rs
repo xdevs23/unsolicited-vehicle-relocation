@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "image_export_stencil.rs"]
+mod stencil;
+
 use std::slice;
 
 use ash::vk;
@@ -7,6 +10,9 @@ use uvr_gfx_core::{
     BarrierStage, DescriptorBindingKind, ExportImageOp, GfxOperation, ImageHandle,
     ImageSubresourceRange, MemoryBarrierOp,
 };
+
+pub(crate) use self::stencil::{is_stencil_export_pair, required_stencil_export_bytes};
+use self::stencil::{plan_stencil_export, record_stencil_export};
 
 use crate::command_barrier::record_memory_barrier;
 use crate::command_record::RecordState;
@@ -137,6 +143,9 @@ pub(crate) fn plan_image_export(
     let resolved = resolve(src)?;
     if resolved != resolve(dst)? {
         return Err(ImageExportIncompatibility::SubresourceMismatch);
+    }
+    if is_stencil_export_pair(src.vk_format, dst.vk_format) {
+        return plan_stencil_export(src, dst, resolved);
     }
     let src_format = src
         .value_format(vk::FormatFeatureFlags::SAMPLED_IMAGE, &mut format_features)
@@ -307,6 +316,9 @@ pub fn record_export_image(
     let Some(plan) = plan_recorded_export(rec, op)? else {
         return Ok(());
     };
+    if is_stencil_export_pair(plan.src_format, plan.dst_format) {
+        return record_stencil_export(rec, op, plan);
+    }
     let src_aspect = format_aspect_mask(plan.src_format);
     let dst_aspect = format_aspect_mask(plan.dst_format);
     let src_view_aspect = if src_aspect.contains(vk::ImageAspectFlags::DEPTH) {

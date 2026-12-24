@@ -22,7 +22,7 @@ use crate::command_resource_heap::{
     resolve_variable_descriptor_set,
 };
 use crate::error::VulkanError;
-use crate::image_diagnostics::StorageViewLocation;
+use crate::image_diagnostics::ImageViewLocation;
 use crate::pipeline_formats::map_descriptor_type;
 use crate::queue_tickets::QueueTicketSet;
 use crate::resource_heap_set::ResourceHeapSetPool;
@@ -112,7 +112,7 @@ fn make_image_descriptor_info(
             expected_view_kind,
         )?
     } else {
-        let loc = StorageViewLocation::FixedBinding {
+        let loc = ImageViewLocation::FixedBinding {
             set: entry.set,
             binding: entry.binding,
         };

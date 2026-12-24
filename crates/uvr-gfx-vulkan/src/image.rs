@@ -106,6 +106,21 @@ impl ImageRecord {
         }
     }
 
+    pub(crate) fn plan_sampled_view(
+        &self,
+        handle: ImageHandle,
+        view_spec: Option<ImageViewSpec>,
+        expected_component: Option<ImageComponentType>,
+        expected_view_kind: Option<ImageViewKind>,
+    ) -> Result<ImageViewPlan, GfxError> {
+        plan_custom_sampled_view(
+            &self.custom_view_source(handle),
+            view_spec,
+            expected_component,
+            expected_view_kind,
+        )
+    }
+
     pub(crate) fn plan_storage_view(
         &self,
         handle: ImageHandle,

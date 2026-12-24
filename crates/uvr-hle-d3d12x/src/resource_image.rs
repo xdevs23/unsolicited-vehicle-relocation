@@ -138,22 +138,22 @@ pub(crate) const fn decode_resource_format(
 }
 
 #[must_use]
+pub(crate) fn images_share_texel_grid(a: &D3D12ResourceDesc, b: &D3D12ResourceDesc) -> bool {
+    a.dimension == b.dimension
+        && a.dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && (a.width, a.height, a.depth_or_array_size) == (b.width, b.height, b.depth_or_array_size)
+        && a.sample_desc.count.max(1) == b.sample_desc.count.max(1)
+        && effective_mip_levels(a) == effective_mip_levels(b)
+}
+
+#[must_use]
 pub(crate) fn images_can_alias_with_dsv(
     a: &D3D12ResourceDesc,
     a_dsv: bool,
     b: &D3D12ResourceDesc,
     b_dsv: bool,
 ) -> bool {
-    if a.dimension != b.dimension || a.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        return false;
-    }
-    if a.width != b.width || a.height != b.height || a.depth_or_array_size != b.depth_or_array_size
-    {
-        return false;
-    }
-    if a.sample_desc.count.max(1) != b.sample_desc.count.max(1)
-        || effective_mip_levels(a) != effective_mip_levels(b)
-    {
+    if !images_share_texel_grid(a, b) {
         return false;
     }
     let fmt_a = decode_resource_format(a, a_dsv);
@@ -323,6 +323,8 @@ pub(crate) fn release_image_ref(dev: &mut DeviceState, img: ImageHandle) -> bool
     };
     if last {
         dev.depth_aliases.remove(img);
+        dev.image_tracking.remove_image(img);
+        dev.storage_companions.forget_uncleared_stencil_image(img);
         evict_map_key(&mut dev.image_sync, &img);
     }
     last

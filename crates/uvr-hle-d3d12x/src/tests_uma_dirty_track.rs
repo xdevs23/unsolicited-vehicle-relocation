@@ -360,6 +360,7 @@ fn raw_uma_span_skips_clean_reads_and_catches_cpu_and_xmem_writes_and_map_fixed(
                 true,
             )],
             evict_bound_cap: None,
+            heap_span_room: None,
         },
     );
     assert_eq!(redundant, Vec::new());

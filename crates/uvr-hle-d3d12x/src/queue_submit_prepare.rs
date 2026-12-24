@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashSet;
+#[path = "queue_submit_types.rs"]
+mod types;
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9,96 +11,36 @@ use uvr_gfx_core::{
 };
 use uvr_runtime_core::PhysicalPageStore;
 
-use crate::buffer_stride_table::{
-    BufferStrideBatch, BufferStrideTableReservation, sync_buffer_stride_table,
+use self::types::{
+    AssemblePreparedArgs, abort_global_va_sync, assemble_prepared_execution, build_staging_views,
 };
-use crate::depth_color_alias::AliasGroupUndo;
+pub(crate) use self::types::{ExecutionContext, GpuSubmission, PreparedExecution};
+use crate::buffer_stride_table::{BufferStrideBatch, sync_buffer_stride_table};
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
 use crate::fence_cascade::dedup_tickets_by_role;
-use crate::global_va_table::{
-    GlobalVaTableReservation, GlobalVaTableSync, destroy_global_va_table_buffers,
-    sync_global_va_table,
-};
-use crate::pso_resolve::PendingAsyncPipelines;
+use crate::global_va_table::{GlobalVaTableReservation, sync_global_va_table};
+use crate::image_binding_resolve::{ImageWriteOverlay, collect_submit_packed_float_overlay};
 use crate::queue_alias_sync::{AliasSyncPlan, insert_alias_exports};
 use crate::queue_com::resolve_pending_fence_waits;
-use crate::queue_flush::{
-    BufferSyncCommits, PersistentFlushJob, ResolvedSourceFlushes, snapshot_source_flushes,
-};
+use crate::queue_flush::{PersistentFlushJob, ResolvedSourceFlushes, snapshot_source_flushes};
 use crate::queue_ops::{TranslateOpsCtx, translate_recorded_ops};
+use crate::queue_ops_clear::clear_new_stencil_companions;
 use crate::queue_ops_query::QueryStagingView;
-use crate::queue_write_value::PendingValueWrite;
 use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::raw_uma_heap_buffers::UncoveredHeapStaging;
-use crate::resource_heap_sync::{retire_gpu_handle_from_resource_heaps, sync_bound_resource_heaps};
+use crate::resource_heap_sync::{
+    mark_slots_for_reresolve, retire_gpu_handle_from_resource_heaps, sync_bound_resource_heaps,
+};
 use crate::sampler_heap_sync::sync_bound_sampler_heaps;
 use crate::state::{ObjectTables, RecordedCmdOp};
 use crate::state_services::D3D12XServices;
 use crate::submit_detail::SnapshotTiming;
 use crate::tables_msg::{SubmitSnapshotOutput, SubmitTranslateInput};
-use crate::uma_image_sync::{
-    ImageDigestCommit, ImageUnreadableCommit, emit_uma_image_upload_prefix,
-};
+use crate::uma_image_sync::emit_uma_image_upload_prefix;
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingView, UmaSubmitSnapshot, snapshot_uma_staging};
 use crate::uma_staging_pool::{finalize_uma_staging_commits, install_submit_uma_staging};
 use crate::uma_upload_pipeline::UmaImagePreuploadResult;
-
-pub(crate) struct GpuSubmission {
-    pub gpu_dev: Arc<dyn GraphicsDevice>,
-    pub role: QueueRole,
-    pub gpu_ops: Vec<RecordedGpuOp>,
-    pub waits: Vec<SubmissionTicket>,
-}
-
-pub(crate) struct PreparedExecution {
-    pub active_staging: Option<BufferHandle>,
-    pub obsolete_staging: Option<(Arc<dyn GraphicsDevice>, BufferHandle)>,
-    pub flushes: Vec<PersistentFlushJob>,
-    pub preupload_tickets: Vec<SubmissionTicket>,
-    pub digest_commits: Vec<ImageDigestCommit>,
-    pub unreadable_image_commits: Vec<ImageUnreadableCommit>,
-    pub buffer_sync_commits: BufferSyncCommits,
-    pub gpu_written_images: Vec<ImageHandle>,
-    pub alias_written_images: Vec<ImageHandle>,
-    pub alias_refreshed_images: Vec<ImageHandle>,
-    pub gpu_written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
-    pub query_value_writes: Vec<(usize, PendingValueWrite)>,
-    pub global_va_table_reservation: Option<GlobalVaTableReservation>,
-    pub obsolete_global_va_buffers: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
-    pub buffer_stride_table_reservation: Option<BufferStrideTableReservation>,
-    pub obsolete_buffer_stride_buffer: Option<(Arc<dyn GraphicsDevice>, BufferHandle)>,
-    pub deferred_draws: u64,
-    pub alias_undo: Vec<AliasGroupUndo>,
-    pub submission: Option<GpuSubmission>,
-}
-
-pub(crate) struct ExecutionContext<'a> {
-    pub queue_handle: u64,
-    pub dev_handle: u64,
-    pub role: QueueRole,
-    pub recorded_ops: &'a [RecordedCmdOp],
-    pub live_guest_mem: bool,
-    pub services: &'a D3D12XServices,
-    pub page_store: Option<&'a dyn PhysicalPageStore>,
-    pub pending_async: &'a PendingAsyncPipelines,
-}
-
-fn abort_global_va_sync(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    global_va_sync: GlobalVaTableSync,
-) {
-    if let Some(reservation) = global_va_sync.reservation
-        && let Some(dev) = tables.devices.get_mut(&dev_handle)
-    {
-        dev.global_va_table
-            .release_reservation(reservation.release_token());
-    }
-    if let Some((gdev, old_bufs)) = global_va_sync.retired_buffers {
-        destroy_global_va_table_buffers(gdev.as_ref(), &old_bufs);
-    }
-}
 
 #[derive(Clone, Copy)]
 struct RawUmaViews<'a> {
@@ -112,12 +54,15 @@ fn translate_ops_and_stride_table(
     ctx: &ExecutionContext<'_>,
     raw_uma: RawUmaViews<'_>,
     global_va_binding: Option<(BufferHandle, u64)>,
+    uploaded_images: &[ImageHandle],
     desc_cache: &mut DescriptorTableCache,
     flushes: &mut Vec<PersistentFlushJob>,
 ) -> Result<
     (
         crate::queue_ops::TranslatedOps,
         crate::buffer_stride_table::BufferStrideTableSync,
+        usize,
+        Vec<ImageHandle>,
     ),
     D3D12XError,
 > {
@@ -138,6 +83,7 @@ fn translate_ops_and_stride_table(
             pooled_raw_uma: raw_uma.pooled,
             query_staging: raw_uma.query,
             global_va_table: global_va_binding,
+            uploaded_images,
             live_guest_mem: ctx.live_guest_mem,
             pending_async: ctx.pending_async,
         },
@@ -152,13 +98,27 @@ fn translate_ops_and_stride_table(
         &mut translated.ops,
         flushes,
     )?;
-    Ok((translated, stride_sync))
+    let (companion_clears, claimed_stencil_clears) = match ctx.role {
+        QueueRole::Transfer => (Vec::new(), Vec::new()),
+        QueueRole::Graphics | QueueRole::Compute => {
+            clear_new_stencil_companions(tables, ctx.dev_handle, &translated.ops)
+        }
+    };
+    let stencil_init_clear_count = companion_clears.len();
+    drop(translated.ops.splice(0..0, companion_clears));
+    Ok((
+        translated,
+        stride_sync,
+        stencil_init_clear_count,
+        claimed_stencil_clears,
+    ))
 }
 
 fn sync_descriptor_heaps_for_submit(
     tables: &mut ObjectTables,
     ctx: &ExecutionContext<'_>,
     uma_view: Option<UmaStagingView<'_>>,
+    write_overlay: Option<&ImageWriteOverlay>,
     obsolete_staging: Option<&(Arc<dyn GraphicsDevice>, BufferHandle)>,
 ) -> Result<(), D3D12XError> {
     sync_bound_sampler_heaps(tables, ctx.dev_handle, ctx.recorded_ops, ctx.live_guest_mem)?;
@@ -167,6 +127,7 @@ fn sync_descriptor_heaps_for_submit(
         ctx.dev_handle,
         ctx.recorded_ops,
         uma_view,
+        write_overlay,
         ctx.live_guest_mem,
         ctx.page_store,
     )?;
@@ -191,33 +152,12 @@ struct TranslateStageInputs {
     waits: Vec<SubmissionTicket>,
 }
 
-fn build_staging_views(
-    active_staging: Option<BufferHandle>,
-    uma_prep: Option<&UmaStagingPrep>,
-) -> (Option<UmaStagingView<'_>>, Option<QueryStagingView<'_>>) {
-    let Some((buffer, prep)) = active_staging.zip(uma_prep) else {
-        return (None, None);
-    };
-    let uma_view = UmaStagingView {
-        buffer,
-        offsets: &prep.packed.offsets,
-        root_view_offsets: &prep.packed.root_view_offsets,
-        rectlist_draws: &prep.packed.rectlist_draws,
-    };
-    let query_view = QueryStagingView {
-        buffer,
-        query_resolves: &prep.packed.query_resolves,
-        staging_bytes: &prep.packed.bytes,
-        copy_scratch: prep.packed.copy_scratch,
-    };
-    (Some(uma_view), Some(query_view))
-}
-
 fn build_gpu_submission(
     tables: &mut ObjectTables,
     ctx: &ExecutionContext<'_>,
     preuploaded_images: &[ImageHandle],
     uma_prefix_op_count: usize,
+    stencil_init_clear_count: usize,
     mut gpu_ops: Vec<RecordedGpuOp>,
     waits: Vec<SubmissionTicket>,
 ) -> (Option<GpuSubmission>, AliasSyncPlan) {
@@ -232,6 +172,7 @@ fn build_gpu_submission(
         ctx.dev_handle,
         preuploaded_images,
         uma_prefix_op_count,
+        stencil_init_clear_count,
         &mut gpu_ops,
     );
     let role = if alias_plan.has_exports && ctx.role == QueueRole::Transfer {
@@ -256,17 +197,68 @@ fn build_gpu_submission(
     (Some(submission), alias_plan)
 }
 
-fn merge_alias_written_images(
-    mut base: Vec<ImageHandle>,
-    extra: Vec<ImageHandle>,
+fn collect_submit_uploaded_images(
+    preupload: &UmaImagePreuploadResult,
+    uma_prep: Option<&UmaStagingPrep>,
 ) -> Vec<ImageHandle> {
-    let mut seen: HashSet<ImageHandle> = base.iter().copied().collect();
-    for img in extra {
-        if seen.insert(img) {
-            base.push(img);
-        }
+    let mut uploaded = preupload.uploaded_images();
+    if let Some(prep) = uma_prep {
+        uploaded.extend(
+            prep.packed
+                .image_digest_commits
+                .iter()
+                .filter(|c| c.uploaded)
+                .map(|c| c.image),
+        );
     }
-    base
+    uploaded
+}
+
+#[derive(Clone, Copy)]
+struct HeapTableSyncArgs<'a> {
+    uma_view: Option<UmaStagingView<'a>>,
+    active_staging: Option<BufferHandle>,
+    uma_prep: Option<&'a UmaStagingPrep>,
+    pooled_raw_uma: &'a PooledRawUmaBindings,
+    uploaded_images: &'a [ImageHandle],
+    obsolete_staging: Option<&'a (Arc<dyn GraphicsDevice>, BufferHandle)>,
+}
+
+fn sync_submit_tables_and_heaps(
+    tables: &mut ObjectTables,
+    ctx: &ExecutionContext<'_>,
+    args: HeapTableSyncArgs<'_>,
+    desc_cache: &mut DescriptorTableCache,
+    flushes: &mut Vec<PersistentFlushJob>,
+) -> Result<(crate::global_va_table::GlobalVaTableSync, Vec<u64>), D3D12XError> {
+    let (write_overlay, affected_packed_float) = collect_submit_packed_float_overlay(
+        tables,
+        ctx.dev_handle,
+        args.uploaded_images,
+        ctx.recorded_ops,
+        ctx.live_guest_mem,
+        desc_cache,
+    );
+    sync_descriptor_heaps_for_submit(
+        tables,
+        ctx,
+        args.uma_view,
+        Some(&write_overlay),
+        args.obsolete_staging,
+    )?;
+    let global_va_sync = sync_global_va_table(
+        tables,
+        ctx.dev_handle,
+        ctx.recorded_ops,
+        args.active_staging,
+        args.uma_prep,
+        args.pooled_raw_uma,
+        flushes,
+    )
+    .inspect_err(|_| {
+        mark_slots_for_reresolve(tables, ctx.dev_handle, &affected_packed_float);
+    })?;
+    Ok((global_va_sync, affected_packed_float))
 }
 
 fn translate_prepared_execution(
@@ -279,11 +271,11 @@ fn translate_prepared_execution(
         pooled_raw_uma,
         uma_prep,
         new_uma_staging,
-        resolved_flushes,
-        preupload,
+        mut resolved_flushes,
+        mut preupload,
         waits,
     } = inputs;
-    let mut flushes = resolved_flushes.flushes;
+    let mut flushes = std::mem::take(&mut resolved_flushes.flushes);
     let installed =
         install_submit_uma_staging(tables, ctx.dev_handle, uma_prep.as_ref(), new_uma_staging)?;
     let (active_staging, obsolete_staging) = (installed.active, installed.obsolete);
@@ -293,88 +285,81 @@ fn translate_prepared_execution(
         emit_uma_image_upload_prefix(active_staging, &prep.packed.image_uploads, &mut gpu_ops);
     }
     let uma_prefix_op_count = gpu_ops.len();
-    sync_descriptor_heaps_for_submit(tables, ctx, uma_view, obsolete_staging.as_ref())?;
-    let global_va_sync = sync_global_va_table(
+    let uploaded_images = collect_submit_uploaded_images(&preupload, uma_prep.as_ref());
+    let (global_va_sync, affected_packed_float) = sync_submit_tables_and_heaps(
         tables,
-        ctx.dev_handle,
-        ctx.recorded_ops,
-        active_staging,
-        uma_prep.as_ref(),
-        &pooled_raw_uma,
+        ctx,
+        HeapTableSyncArgs {
+            uma_view,
+            active_staging,
+            uma_prep: uma_prep.as_ref(),
+            pooled_raw_uma: &pooled_raw_uma,
+            uploaded_images: &uploaded_images,
+            obsolete_staging: obsolete_staging.as_ref(),
+        },
+        desc_cache,
         &mut flushes,
     )?;
     let global_va_binding = global_va_sync
         .reservation
         .as_ref()
         .map(GlobalVaTableReservation::binding);
-    let (translated, stride_sync) = match translate_ops_and_stride_table(
-        tables,
-        ctx,
-        RawUmaViews {
-            pooled: &pooled_raw_uma,
-            staging: uma_view,
-            query: query_view,
-        },
-        global_va_binding,
-        desc_cache,
-        &mut flushes,
-    ) {
-        Ok(res) => res,
-        Err(err) => {
-            abort_global_va_sync(tables, ctx.dev_handle, global_va_sync);
-            return Err(err);
-        }
-    };
-    gpu_ops.extend(translated.ops);
+    let (mut translated, stride_sync, stencil_init_clear_count, claimed_stencil_clears) =
+        match translate_ops_and_stride_table(
+            tables,
+            ctx,
+            RawUmaViews {
+                pooled: &pooled_raw_uma,
+                staging: uma_view,
+                query: query_view,
+            },
+            global_va_binding,
+            &uploaded_images,
+            desc_cache,
+            &mut flushes,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                abort_global_va_sync(tables, ctx.dev_handle, global_va_sync);
+                mark_slots_for_reresolve(tables, ctx.dev_handle, &affected_packed_float);
+                return Err(err);
+            }
+        };
+    gpu_ops.extend(std::mem::take(&mut translated.ops));
+    let background_image_staged_bytes = uma_prep
+        .as_ref()
+        .map_or(0, |prep| prep.packed.background_image_staged_bytes);
     let (mut digest_commits, mut unreadable_image_commits) =
         finalize_uma_staging_commits(uma_prep, active_staging, &mut flushes);
-    let preuploaded_images: Vec<ImageHandle> = preupload
-        .digest_commits
-        .iter()
-        .filter(|commit| commit.uploaded)
-        .map(|commit| commit.image)
-        .collect();
-    digest_commits.extend(preupload.digest_commits);
-    unreadable_image_commits.extend(preupload.unreadable_commits);
-    let (submission, alias_plan) = build_gpu_submission(
+    let preuploaded_images = preupload.uploaded_images();
+    digest_commits.extend(std::mem::take(&mut preupload.digest_commits));
+    unreadable_image_commits.extend(std::mem::take(&mut preupload.unreadable_commits));
+    let (submission, mut alias_plan) = build_gpu_submission(
         tables,
         ctx,
         &preuploaded_images,
         uma_prefix_op_count,
+        stencil_init_clear_count,
         gpu_ops,
         waits,
     );
-    let alias_written_images = merge_alias_written_images(
-        translated.definite_written_images,
-        alias_plan.written_images,
-    );
-    Ok(PreparedExecution {
+    alias_plan.undo.claimed_stencil_clears = claimed_stencil_clears;
+    alias_plan.undo.reresolve_packed_float_resources = affected_packed_float;
+    Ok(assemble_prepared_execution(AssemblePreparedArgs {
         active_staging,
         obsolete_staging,
         flushes,
-        preupload_tickets: preupload.tickets,
+        resolved_flushes,
+        preupload,
         digest_commits,
         unreadable_image_commits,
-        buffer_sync_commits: BufferSyncCommits {
-            digests: resolved_flushes.digest_commits,
-            armed: resolved_flushes.armed_commits,
-            unreadable: resolved_flushes.unreadable_commits,
-            possibly_gpu_written: translated.possibly_written_buffer_pages,
-            used_global_va_table: translated.used_global_va_table,
-        },
-        gpu_written_images: translated.written_images,
-        alias_written_images,
-        alias_refreshed_images: alias_plan.refreshed_images,
-        gpu_written_buffer_pages: translated.written_buffer_pages,
-        query_value_writes: translated.query_value_writes,
-        global_va_table_reservation: global_va_sync.reservation,
-        obsolete_global_va_buffers: global_va_sync.retired_buffers,
-        buffer_stride_table_reservation: stride_sync.reservation,
-        obsolete_buffer_stride_buffer: stride_sync.retired_buffer,
-        deferred_draws: translated.deferred_draws,
-        alias_undo: alias_plan.undo,
+        translated,
+        global_va_sync,
+        stride_sync,
+        alias_plan,
+        background_image_staged_bytes,
         submission,
-    })
+    }))
 }
 
 pub(crate) fn snapshot_submit_prep_on_tables(

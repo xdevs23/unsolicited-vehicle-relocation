@@ -15,7 +15,7 @@ use crate::raw_uma_heap_buffers::{
     RawUmaHeapSpan, RawUmaHeapSpanCommit, UncoveredHeapStaging,
     commit_raw_uma_heap_spans_on_tables, prepare_raw_uma_heap_spans_on_tables, raw_uma_span_limits,
 };
-use crate::resource_heap_sync::collect_resource_heap_diff;
+use crate::resource_heap_sync::collect_resource_heap_diff_with_overlay;
 use crate::state::{CbvSrvUavDescriptor, DeviceState, ObjectTables};
 use crate::state_services::D3D12XServices;
 use crate::tests::render_present_tests::ok_slot;
@@ -235,16 +235,28 @@ fn collect_staging_snapshot(
     .staging
 }
 
+fn raw_uma_heap_span_entry(
+    base_va: u64,
+    byte_size: u64,
+    buffer: uvr_gfx_core::BufferHandle,
+) -> (RawUmaHeapSpan, bool) {
+    (
+        RawUmaHeapSpan {
+            base_va,
+            byte_size,
+            buffer,
+        },
+        true,
+    )
+}
+
 #[test]
 fn covered_slots_skipped_in_uma_staging_snapshot_and_resource_heap_diff() {
-    let dev_handle = 1u64;
-    let heap_handle = 2u64;
-    let span_buf = buffer_handle(10);
-    let staging_buf = buffer_handle(20);
+    let (dev_handle, heap_handle) = (1u64, 2u64);
+    let (span_buf, staging_buf) = (buffer_handle(10), buffer_handle(20));
     let digest = ContentDigest::from_bytes([0xBB; 32]);
     let variant = DrawVariantKey::default();
-    let covered_va = 0x50_200u64;
-    let uncovered_va = 0x90_100u64;
+    let (covered_va, uncovered_va) = (0x50_200u64, 0x90_100u64);
     let mut tables = setup_covered_and_uncovered_heap_tables(
         dev_handle,
         heap_handle,
@@ -254,22 +266,13 @@ fn covered_slots_skipped_in_uma_staging_snapshot_and_resource_heap_diff() {
         &variant,
     );
 
-    let span = |base_va, byte_size, buffer| {
-        (
-            RawUmaHeapSpan {
-                base_va,
-                byte_size,
-                buffer,
-            },
-            true,
-        )
-    };
     let commit = RawUmaHeapSpanCommit {
         spans: vec![
-            span(0x50_000, 0x2000, span_buf),
-            span(0x51_000, 0x1000, buffer_handle(99)),
+            raw_uma_heap_span_entry(0x50_000, 0x2000, span_buf),
+            raw_uma_heap_span_entry(0x51_000, 0x1000, buffer_handle(99)),
         ],
         evict_bound_cap: None,
+        heap_span_room: None,
     };
     let redundant = commit_raw_uma_heap_spans_on_tables(&mut tables, dev_handle, commit);
     assert_eq!(redundant, vec![buffer_handle(99)]);
@@ -311,8 +314,14 @@ fn covered_slots_skipped_in_uma_staging_snapshot_and_resource_heap_diff() {
     let Some(heap_ref) = tables.descriptor_heaps.get(&heap_handle) else {
         panic!("missing descriptor heap");
     };
-    let (updates, still_pending) =
-        collect_resource_heap_diff(&tables, dev_handle, heap_ref, 8, Some(uma_view));
+    let (updates, still_pending) = collect_resource_heap_diff_with_overlay(
+        &tables,
+        dev_handle,
+        heap_ref,
+        8,
+        Some(uma_view),
+        None,
+    );
     assert!(still_pending.is_empty());
     assert_eq!(
         updates,

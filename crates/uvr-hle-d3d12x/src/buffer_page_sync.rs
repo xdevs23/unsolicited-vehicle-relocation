@@ -362,11 +362,15 @@ pub(crate) fn commit_uma_buffer_digests(
                 push_page(&mut baseline, commit.page_idx);
             }
         }
+        let was_diverged = !sync.gpu_diverged_pages.is_empty();
         coalesce_page_ranges(&mut uploaded);
         if !uploaded.is_empty() {
             sync.mark_uploaded(&uploaded, uploaded_epoch);
         }
         sync.mark_diverged(&baseline);
+        if was_diverged && sync.gpu_diverged_pages.is_empty() {
+            dev.raw_uma_heap_buffers.note_eviction_state_changed();
+        }
     }
 }
 

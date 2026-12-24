@@ -8,16 +8,17 @@ use uvr_gfx_core::{
 };
 
 use super::{
-    DroppedStorageView, ImageDiagnostics, NarrowIntStorageAsFloat, StorageViewLocation,
-    storage_view_incompatibility,
+    DroppedImageView, ImageDiagnostics, ImageViewAccess, ImageViewLocation,
+    NarrowIntStorageAsFloat, image_view_incompatibility,
 };
 use crate::image_views_custom::{ImageViewIncompatibility, ImageViewPlan};
 
 #[test]
-fn dropped_storage_view_is_reported_once_per_location_format_pair_and_reason() {
+fn dropped_image_view_is_reported_once_per_access_location_format_pair_and_reason() {
     let mut diagnostics = ImageDiagnostics::default();
-    let dropped = DroppedStorageView {
-        location: StorageViewLocation::FixedBinding {
+    let dropped = DroppedImageView {
+        access: ImageViewAccess::Storage,
+        location: ImageViewLocation::FixedBinding {
             set: 3,
             binding: 10,
         },
@@ -25,36 +26,40 @@ fn dropped_storage_view_is_reported_once_per_location_format_pair_and_reason() {
         view_format: PixelFormat::R16Unorm,
         reason: ImageViewIncompatibility::MissingUsage,
     };
-    assert!(diagnostics.is_first_dropped_storage_view(dropped));
-    assert!(!diagnostics.is_first_dropped_storage_view(dropped));
+    assert!(diagnostics.is_first_dropped_view(dropped));
+    assert!(!diagnostics.is_first_dropped_view(dropped));
     for other in [
-        DroppedStorageView {
-            location: StorageViewLocation::FixedBinding { set: 3, binding: 5 },
+        DroppedImageView {
+            access: ImageViewAccess::Sampled,
             ..dropped
         },
-        DroppedStorageView {
-            location: StorageViewLocation::ResourceHeap,
+        DroppedImageView {
+            location: ImageViewLocation::FixedBinding { set: 3, binding: 5 },
             ..dropped
         },
-        DroppedStorageView {
+        DroppedImageView {
+            location: ImageViewLocation::ResourceHeap,
+            ..dropped
+        },
+        DroppedImageView {
             resource_format: PixelFormat::D32Float,
             ..dropped
         },
-        DroppedStorageView {
+        DroppedImageView {
             view_format: PixelFormat::R16Uint,
             ..dropped
         },
-        DroppedStorageView {
+        DroppedImageView {
             reason: ImageViewIncompatibility::ViewTypeMismatch,
             ..dropped
         },
     ] {
-        assert!(diagnostics.is_first_dropped_storage_view(other));
+        assert!(diagnostics.is_first_dropped_view(other));
     }
 }
 
 #[test]
-fn failed_view_plans_report_missing_storage_usage_before_format_and_subresource_causes() {
+fn failed_view_plans_report_missing_usage_before_format_and_subresource_causes() {
     let handle = ImageHandle::new(NonZeroU64::MIN);
     let storage = vk::ImageUsageFlags::STORAGE;
     let depth_only = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
@@ -71,11 +76,21 @@ fn failed_view_plans_report_missing_storage_usage_before_format_and_subresource_
     let swizzle_error = Err(GfxError::InvalidImageUsage { handle });
     assert_eq!(
         [
-            storage_view_incompatibility(depth_only, &format_error),
-            storage_view_incompatibility(storage, &format_error),
-            storage_view_incompatibility(storage, &subresource_error),
-            storage_view_incompatibility(storage, &swizzle_error),
-            storage_view_incompatibility(storage, &Ok(ImageViewPlan::Default)),
+            image_view_incompatibility(ImageViewAccess::Storage, depth_only, &format_error),
+            image_view_incompatibility(ImageViewAccess::Storage, storage, &format_error),
+            image_view_incompatibility(ImageViewAccess::Storage, storage, &subresource_error),
+            image_view_incompatibility(ImageViewAccess::Storage, storage, &swizzle_error),
+            image_view_incompatibility(
+                ImageViewAccess::Storage,
+                storage,
+                &Ok(ImageViewPlan::Default)
+            ),
+            image_view_incompatibility(ImageViewAccess::Sampled, storage, &format_error),
+            image_view_incompatibility(
+                ImageViewAccess::Sampled,
+                vk::ImageUsageFlags::SAMPLED,
+                &format_error
+            ),
         ],
         [
             Some(ImageViewIncompatibility::MissingUsage),
@@ -83,6 +98,8 @@ fn failed_view_plans_report_missing_storage_usage_before_format_and_subresource_
             Some(ImageViewIncompatibility::SubresourceOutOfBounds),
             Some(ImageViewIncompatibility::SwizzledStorageView),
             None,
+            Some(ImageViewIncompatibility::MissingUsage),
+            Some(ImageViewIncompatibility::ViewFormatMismatch),
         ]
     );
 }
@@ -90,7 +107,7 @@ fn failed_view_plans_report_missing_storage_usage_before_format_and_subresource_
 #[test]
 fn narrow_integer_storage_view_as_float_is_reported_once_per_key() {
     let mut diagnostics = ImageDiagnostics::default();
-    let fixed = StorageViewLocation::FixedBinding { set: 3, binding: 2 };
+    let fixed = ImageViewLocation::FixedBinding { set: 3, binding: 2 };
     let r8_unorm_view = Some(ImageViewSpec {
         format: PixelFormat::R8Unorm,
         swizzle: [ComponentSwizzle::Identity; 4],
@@ -130,13 +147,13 @@ fn narrow_integer_storage_view_as_float_is_reported_once_per_key() {
 
     for (loc, res_fmt, view, comp, vk_fmt, want) in [
         (
-            StorageViewLocation::ResourceHeap,
+            ImageViewLocation::ResourceHeap,
             PixelFormat::R8Uint,
             r8_unorm_view,
             None,
             vk::Format::R8_UNORM,
             NarrowIntStorageAsFloat {
-                location: StorageViewLocation::ResourceHeap,
+                location: ImageViewLocation::ResourceHeap,
                 resource_format: PixelFormat::R8Uint,
                 view_format: PixelFormat::R8Unorm,
                 vk_format: vk::Format::R8_UNORM,
@@ -183,7 +200,7 @@ fn narrow_integer_storage_view_as_float_is_reported_once_per_key() {
 #[test]
 fn narrow_integer_storage_view_as_float_ignores_32bit_and_matching_int() {
     let mut diagnostics = ImageDiagnostics::default();
-    let fixed = StorageViewLocation::FixedBinding { set: 3, binding: 2 };
+    let fixed = ImageViewLocation::FixedBinding { set: 3, binding: 2 };
     for (res_fmt, comp, vk_fmt) in [
         (
             PixelFormat::R32Uint,

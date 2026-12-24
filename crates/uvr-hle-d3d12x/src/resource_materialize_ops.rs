@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use uvr_runtime_core::{PhysicalPageStore, SubmitSubStage};
@@ -21,7 +22,9 @@ use crate::state::{
     RootViewSource,
 };
 use crate::state_services::D3D12XServices;
-use crate::storage_companion::{ensure_storage_companion, needs_storage_companion};
+use crate::storage_companion::{
+    CompanionPlane, ensure_storage_companion, needs_storage_companion, viewed_plane,
+};
 use crate::uma_readability::LiveUmaReadabilityMap;
 
 pub(crate) fn mark_resource_attachment_usage(
@@ -51,7 +54,7 @@ pub(crate) struct UnmaterializedOps {
 
 struct CollectedOpResources {
     handles: Vec<u64>,
-    storage_images: Vec<u64>,
+    storage_images: Vec<(u64, CompanionPlane)>,
     raw_slices: BoundRawUmaSlices,
 }
 
@@ -75,11 +78,12 @@ fn collect_root_binding_resources(
         CbvSrvUavDescriptor::Image {
             resource_handle,
             access,
-            ..
+            view,
         } => {
             out.handles.push(resource_handle);
             if access == ImageDescriptorAccess::Uav {
-                out.storage_images.push(resource_handle);
+                let plane = viewed_plane(tables, resource_handle, view.map(|spec| spec.format));
+                out.storage_images.push((resource_handle, plane));
             }
         }
         CbvSrvUavDescriptor::RawUmaBuffer { .. } => out.raw_slices.push_descriptor(desc),
@@ -93,17 +97,26 @@ fn push_unmaterialized_resource_heap_resources(
     live_guest_mem: bool,
     page_store: Option<&dyn PhysicalPageStore>,
     handles: &mut Vec<u64>,
-    storage_images: &mut Vec<u64>,
+    storage_images: &mut Vec<(u64, CompanionPlane)>,
 ) -> Result<(), D3D12XError> {
     let heap_handles =
         refresh_bound_resource_heaps(tables, dev_handle, recorded_ops, live_guest_mem, page_store)?;
+    if let Some(dev) = tables.devices.get_mut(&dev_handle) {
+        for &heap_h in &heap_handles {
+            if dev.raw_uma_heap_buffers.note_heap_bound(heap_h) {
+                dev.bump_heap_topology_epoch();
+            }
+        }
+    }
+    let mut stored_views = Vec::new();
     for heap_h in heap_handles {
         if let Some(heap) = tables.descriptor_heaps.get_mut(&heap_h) {
-            for slot_idx in heap.pending_storage_companion_slots.drain() {
-                if let Some(&resource) = heap.uav_image_slots.get(&slot_idx) {
-                    storage_images.push(resource);
-                }
-            }
+            let pending_slots = std::mem::take(&mut heap.pending_storage_companion_slots);
+            stored_views.extend(
+                pending_slots
+                    .into_iter()
+                    .filter_map(|slot_idx| heap.uav_image_target(slot_idx)),
+            );
             for &slot_idx in &heap.pending_unmaterialized_slots {
                 if let Some(&desc) = heap.decoded_guest_slots.get(&slot_idx) {
                     match desc {
@@ -119,6 +132,11 @@ fn push_unmaterialized_resource_heap_resources(
             }
         }
     }
+    storage_images.extend(
+        stored_views
+            .into_iter()
+            .map(|(resource, format)| (resource, viewed_plane(tables, resource, format))),
+    );
     Ok(())
 }
 
@@ -248,10 +266,15 @@ fn collect_single_op_resources(
             out.handles.push(*src_image);
             out.handles.push(*dst_image);
         }
-        RecordedCmdOp::ClearColor { resource, .. } => {
+        RecordedCmdOp::ClearColor {
+            resource,
+            view_format,
+            ..
+        } => {
             mark_resource_attachment_usage(tables, *resource, false);
             out.handles.push(*resource);
-            out.storage_images.push(*resource);
+            let plane = viewed_plane(tables, *resource, Some(*view_format));
+            out.storage_images.push((*resource, plane));
         }
         RecordedCmdOp::FillBuffer { resource, .. }
         | RecordedCmdOp::ResolveQueryData {
@@ -338,11 +361,12 @@ pub(crate) fn collect_unmaterialized_ops_resources(
         &mut handles,
         &mut storage_images,
     )?;
-    storage_images.sort_unstable();
-    storage_images.dedup();
-    storage_images.retain(|&resource| needs_storage_companion(tables, resource));
-    for resource in storage_images {
-        handles.extend(ensure_storage_companion(services, tables, resource));
+    let mut seen_storage = HashSet::new();
+    storage_images.retain(|&(resource, plane)| {
+        seen_storage.insert((resource, plane)) && needs_storage_companion(tables, resource, plane)
+    });
+    for (resource, plane) in storage_images {
+        handles.extend(ensure_storage_companion(services, tables, resource, plane));
     }
     handles.retain(|h| {
         tables.resources.get(h).is_some_and(|r| {

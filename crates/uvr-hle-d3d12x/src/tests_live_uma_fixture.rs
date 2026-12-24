@@ -214,6 +214,7 @@ impl RawSpanFixture {
         let commit = RawUmaHeapSpanCommit {
             spans: vec![(span, true)],
             evict_bound_cap: None,
+            heap_span_room: None,
         };
         let redundant = commit_raw_uma_heap_spans_on_tables(&mut tables, Self::DEVICE, commit);
         assert_eq!(redundant, Vec::new());

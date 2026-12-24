@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "state_image_tracking.rs"]
+mod image_tracking;
+
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
@@ -15,6 +18,8 @@ use uvr_gfx_core::{
 };
 use uvr_guest_mem::GuestBuffer;
 
+use self::image_tracking::device_luid_for;
+pub(crate) use self::image_tracking::{DeviceImageTracking, StencilAliasTracker, StencilAliasUndo};
 use crate::abi::{
     D3D12CommandQueueDesc, D3D12HeapDesc, D3D12HeapProperties, D3D12Luid, D3D12ResourceDesc,
 };
@@ -52,6 +57,7 @@ pub use crate::state_ops::{
     apply_root_constant_overlay,
 };
 pub use crate::storage_companion::StorageCompanionMap;
+use crate::uma_image_stream::BackgroundImagePacer;
 pub use crate::uma_image_sync::ImageSyncState;
 use crate::uma_staging_pool::{UmaChunkStagingSlot, destroy_device_uma_staging};
 use crate::va_map::GpuVaMap;
@@ -108,6 +114,9 @@ pub struct DeviceState {
     pub pipeline_uses_buffer_stride_table: HashMap<PipelineHandle, bool>,
     pub pipeline_workgroup_sizes: HashMap<PipelineHandle, [u32; 3]>,
     pub pipeline_writes_depth: HashMap<PipelineHandle, bool>,
+    pub pipeline_reads_stencil: HashMap<PipelineHandle, bool>,
+    pub pipeline_writes_stencil: HashMap<PipelineHandle, bool>,
+    pub(crate) heap_topology_epoch: u64,
     pub last_frame_instant: Option<Instant>,
     pub next_frame_token: u64,
     pub present_count: u64,
@@ -126,7 +135,9 @@ pub struct DeviceState {
     pub image_refcounts: HashMap<ImageHandle, usize>,
     pub image_sync: HashMap<ImageHandle, ImageSyncState>,
     pub(crate) depth_aliases: DepthColorAliasTracker,
+    pub(crate) image_tracking: DeviceImageTracking,
     pub storage_companions: StorageCompanionMap,
+    pub(crate) background_images: BackgroundImagePacer,
     pub indirect_diagnostics: IndirectDiagnosticState,
 }
 
@@ -136,26 +147,7 @@ impl DeviceState {
         gpu_device: Option<Arc<dyn GraphicsDevice>>,
         pipeline_resolver: Option<Arc<dyn PipelineResolver>>,
     ) -> Self {
-        let luid = gpu_device.as_ref().map_or(
-            D3D12Luid {
-                low_part: 0x5556_5201,
-                high_part: 0,
-            },
-            |dev| {
-                let uuid = dev.capabilities().device_uuid;
-                let low = u32::from_le_bytes([uuid[0], uuid[1], uuid[2], uuid[3]]);
-                let high = i32::from_le_bytes([uuid[4], uuid[5], uuid[6], uuid[7]]);
-                let low_part = if low == 0 && high == 0 {
-                    0x5556_5202
-                } else {
-                    low
-                };
-                D3D12Luid {
-                    low_part,
-                    high_part: high,
-                }
-            },
-        );
+        let luid = device_luid_for(gpu_device.as_ref());
         Self {
             ref_count: 1,
             meta: ObjectMeta::default(),
@@ -199,6 +191,9 @@ impl DeviceState {
             pipeline_uses_buffer_stride_table: HashMap::new(),
             pipeline_workgroup_sizes: HashMap::new(),
             pipeline_writes_depth: HashMap::new(),
+            pipeline_reads_stencil: HashMap::new(),
+            pipeline_writes_stencil: HashMap::new(),
+            heap_topology_epoch: 0,
             last_frame_instant: None,
             next_frame_token: 1,
             present_count: 0,
@@ -217,13 +212,19 @@ impl DeviceState {
             image_refcounts: HashMap::new(),
             image_sync: HashMap::new(),
             depth_aliases: DepthColorAliasTracker::default(),
+            image_tracking: DeviceImageTracking::default(),
             storage_companions: StorageCompanionMap::default(),
+            background_images: BackgroundImagePacer::default(),
             indirect_diagnostics: IndirectDiagnosticState::default(),
         }
     }
 
     pub(crate) fn evict_buffer_bda(&mut self, buf: BufferHandle) {
         self.buffer_bda_cache.retain(|&key, _| key != buf);
+    }
+
+    pub(crate) const fn bump_heap_topology_epoch(&mut self) {
+        self.heap_topology_epoch = self.heap_topology_epoch.wrapping_add(1);
     }
 
     pub(crate) fn set_cbv_srv_uav_view(

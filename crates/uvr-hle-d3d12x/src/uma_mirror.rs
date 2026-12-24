@@ -28,6 +28,7 @@ use crate::state::{
 };
 use crate::state_services::D3D12XServices;
 use crate::uma_image_layout::PreparedImageLayout;
+use crate::uma_image_stream::BackgroundImageBudget;
 use crate::uma_image_sync::{
     ImageDigestCommit, ImageUnreadableCommit, PendingImageUpload, UmaImageCandidate,
     snapshot_uma_image_candidates,
@@ -84,6 +85,7 @@ pub(crate) struct PackedUmaStaging {
     pub image_uploads: Vec<PendingImageUpload>,
     pub image_digest_commits: Vec<ImageDigestCommit>,
     pub image_unreadable_commits: Vec<ImageUnreadableCommit>,
+    pub background_image_staged_bytes: u64,
 }
 
 pub(crate) struct UmaStagingPrep {
@@ -104,6 +106,7 @@ pub(crate) struct UmaStagingSnapshot {
     copy_scratch_bytes: u64,
     pub(crate) image_candidates: Vec<UmaImageCandidate>,
     pub(crate) prepared_image_layouts: Option<Vec<PreparedImageLayout>>,
+    pub(crate) background_images: Arc<BackgroundImageBudget>,
 }
 
 pub(crate) struct UmaSubmitSnapshot {
@@ -330,6 +333,11 @@ pub(crate) fn snapshot_uma_staging(
     } else {
         snapshot_rectlist_draws(tables, recorded_ops, live_guest_mem)
     };
+    let background_limit = tables
+        .devices
+        .get(&dev_handle)
+        .map_or(0, |dev| dev.background_images.limit_bytes());
+    let background_images = Arc::new(BackgroundImageBudget::new(background_limit));
     let layout_calc = services.surface_layout_calculator();
     let image_candidates = snapshot_uma_image_candidates(
         tables,
@@ -338,6 +346,7 @@ pub(crate) fn snapshot_uma_staging(
         live_guest_mem,
         layout_calc.as_deref(),
         desc_cache,
+        &background_images,
     )?;
     if collected.raw_slices.is_empty()
         && collected.vb_ib_raw_slices.is_empty()
@@ -366,6 +375,7 @@ pub(crate) fn snapshot_uma_staging(
         copy_scratch_bytes: collected.copy_scratch_bytes,
         image_candidates,
         prepared_image_layouts: None,
+        background_images,
     };
     Ok(UmaSubmitSnapshot {
         staging: Some(staging),

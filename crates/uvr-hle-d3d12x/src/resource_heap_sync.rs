@@ -4,19 +4,20 @@
 mod retire;
 #[path = "resource_heap_scan.rs"]
 mod scan;
+#[path = "resource_heap_slot.rs"]
+mod slot;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use uvr_gfx_core::{
-    GfxError, GpuFeatureFlags, ImageUsageFlags, ImageViewSpec, ResourceHeapSlot, ResourceHeapUpdate,
-};
+use uvr_gfx_core::{GfxError, GpuFeatureFlags, ResourceHeapSlot, ResourceHeapUpdate};
 use uvr_runtime_core::PhysicalPageStore;
 
 pub(crate) use self::retire::{
     cleanup_removed_descriptor_heap_refs, collect_gpu_handle_heap_clears,
     commit_cleared_resource_heap_slots, evict_destroyed_resource_from_heaps,
-    mark_resource_heap_slots_dirty, retire_gpu_handle_from_resource_heaps,
+    mark_resource_heap_slots_dirty, mark_slots_for_reresolve,
+    retire_gpu_buffers_from_resource_heaps, retire_gpu_handle_from_resource_heaps,
     track_resource_heap_storage_slots,
 };
 use self::retire::{clear_all_decoded_slots, remove_synced_slot, set_synced_slot};
@@ -24,18 +25,17 @@ use self::scan::{
     descriptor_resource_handle, refresh_live_guest_heap, refresh_tracked_views_heap,
     resource_needs_materialization,
 };
+pub(crate) use self::slot::resolve_resource_heap_slot;
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
 };
 use crate::error::D3D12XError;
+use crate::image_binding_resolve::ImageWriteOverlay;
 use crate::state::{
     CbvSrvUavDescriptor, DescriptorHeapState, ImageDescriptorAccess, ObjectTables, RecordedCmdOp,
     RecordedIndirectTarget,
 };
-use crate::storage_companion::{
-    can_bind_color_image_as_storage, resolve_bound_image, storage_image_resource,
-};
+use crate::storage_companion::storage_image_resource;
 use crate::uma_mirror::UmaStagingView;
 
 fn is_shader_visible_resource_heap(heap: &DescriptorHeapState, dev_handle: u64) -> bool {
@@ -153,7 +153,12 @@ pub(crate) fn refresh_resource_heap_slots(
     validate_resource_heap_size(heap.desc.num_descriptors, max_slots)?;
     let slot_limit = heap.desc.num_descriptors.min(max_slots);
     if slot_limit == 0 {
-        clear_all_decoded_slots(heap_handle, heap, &mut dev.resource_to_heap_slots);
+        clear_all_decoded_slots(
+            heap_handle,
+            heap,
+            &mut dev.resource_to_heap_slots,
+            &mut dev.heap_topology_epoch,
+        );
         return Ok(());
     }
     if live_guest_mem && heap.host_alloc.is_some() {
@@ -178,131 +183,13 @@ pub(crate) fn refresh_bound_resource_heaps(
     Ok(handles)
 }
 
-fn resolve_image_heap_slot(
-    tables: &ObjectTables,
-    dev_handle: u64,
-    resource_handle: u64,
-    access: ImageDescriptorAccess,
-    view: Option<ImageViewSpec>,
-) -> Option<ResourceHeapSlot> {
-    let res = tables.resources.get(&resource_handle)?;
-    match access {
-        ImageDescriptorAccess::Srv => {
-            let (image, view) = resolve_bound_image(tables, resource_handle, false, view)?;
-            Some(ResourceHeapSlot::SampledImage { image, view })
-        }
-        ImageDescriptorAccess::Uav => {
-            let (image, view) = resolve_bound_image(tables, resource_handle, true, view)?;
-            let denies_sampling = (res.desc.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0;
-            Some(if denies_sampling {
-                ResourceHeapSlot::StorageImage { image, view }
-            } else {
-                ResourceHeapSlot::SampledAndStorageImage {
-                    image,
-                    storage_image: image,
-                    view,
-                }
-            })
-        }
-        ImageDescriptorAccess::RawTSharp => {
-            let sampled = res
-                .gpu_image
-                .filter(|_| res.gpu_image_usage.contains(ImageUsageFlags::SAMPLED));
-            let storage = tables
-                .devices
-                .get(&dev_handle)
-                .filter(|dev| {
-                    dev.storage_companions
-                        .companion_of(resource_handle)
-                        .is_some()
-                        || can_bind_color_image_as_storage(res, &dev.depth_aliases)
-                })
-                .and_then(|_| resolve_bound_image(tables, resource_handle, true, view));
-            match (sampled, storage) {
-                (Some(image), Some((storage_image, _))) => {
-                    Some(ResourceHeapSlot::SampledAndStorageImage {
-                        image,
-                        storage_image,
-                        view,
-                    })
-                }
-                (Some(image), None) => Some(ResourceHeapSlot::SampledImage { image, view }),
-                (None, Some((image, view))) => Some(ResourceHeapSlot::StorageImage { image, view }),
-                (None, None) => None,
-            }
-        }
-    }
-}
-
-pub(crate) fn resolve_resource_heap_slot(
-    tables: &ObjectTables,
-    dev_handle: u64,
-    uma_staging: Option<UmaStagingView<'_>>,
-    desc: CbvSrvUavDescriptor,
-) -> ResourceHeapSlot {
-    match desc {
-        CbvSrvUavDescriptor::Buffer {
-            resource_handle,
-            offset,
-            size,
-            element,
-            ..
-        } => {
-            let Some(res) = tables.resources.get(&resource_handle) else {
-                return ResourceHeapSlot::Empty;
-            };
-            let Some(buffer) = res.gpu_buffer else {
-                return ResourceHeapSlot::Empty;
-            };
-            let remaining = res.byte_size.saturating_sub(offset).max(1);
-            let range = if size == 0 {
-                remaining
-            } else {
-                size.min(remaining).max(1)
-            };
-            ResourceHeapSlot::Buffer {
-                buffer,
-                offset,
-                range,
-                element,
-            }
-        }
-        CbvSrvUavDescriptor::RawUmaBuffer {
-            gpu_va,
-            size,
-            element,
-            ..
-        } => {
-            let resolved = tables
-                .devices
-                .get(&dev_handle)
-                .and_then(|dev| dev.raw_uma_heap_buffers.resolve(gpu_va, size))
-                .or_else(|| uma_staging.and_then(|s| s.resolve(gpu_va, size)));
-            let Some((buffer, offset)) = resolved else {
-                return ResourceHeapSlot::Empty;
-            };
-            ResourceHeapSlot::Buffer {
-                buffer,
-                offset,
-                range: size.max(1),
-                element,
-            }
-        }
-        CbvSrvUavDescriptor::Image {
-            resource_handle,
-            access,
-            view,
-        } => resolve_image_heap_slot(tables, dev_handle, resource_handle, access, view)
-            .unwrap_or(ResourceHeapSlot::Empty),
-    }
-}
-
-pub(crate) fn collect_resource_heap_diff(
+pub(crate) fn collect_resource_heap_diff_with_overlay(
     tables: &ObjectTables,
     dev_handle: u64,
     heap: &DescriptorHeapState,
     descriptor_count: u32,
     uma_staging: Option<UmaStagingView<'_>>,
+    write_overlay: Option<&ImageWriteOverlay>,
 ) -> (Vec<ResourceHeapUpdate>, HashSet<u32>) {
     let mut candidates: Vec<u32> = Vec::with_capacity(
         heap.dirty_resource_slots.len()
@@ -331,7 +218,7 @@ pub(crate) fn collect_resource_heap_diff(
                 .is_some_and(|s| *s != ResourceHeapSlot::Empty)
         };
         if let Some(&desc) = heap.decoded_guest_slots.get(&slot_idx) {
-            match resolve_resource_heap_slot(tables, dev_handle, uma_staging, desc) {
+            match resolve_resource_heap_slot(tables, dev_handle, uma_staging, desc, write_overlay) {
                 ResourceHeapSlot::Empty => {
                     if is_non_empty(slot_idx) {
                         updates.push(empty_update(slot_idx));
@@ -340,8 +227,12 @@ pub(crate) fn collect_resource_heap_diff(
                         CbvSrvUavDescriptor::Image {
                             resource_handle,
                             access: ImageDescriptorAccess::Uav,
-                            ..
-                        } => Some(storage_image_resource(tables, resource_handle)),
+                            view,
+                        } => Some(storage_image_resource(
+                            tables,
+                            resource_handle,
+                            view.map(|spec| spec.format),
+                        )),
                         _ => descriptor_resource_handle(desc),
                     };
                     if target_res
@@ -399,6 +290,7 @@ pub(crate) fn sync_bound_resource_heaps(
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
     uma_staging: Option<UmaStagingView<'_>>,
+    write_overlay: Option<&ImageWriteOverlay>,
     live_guest_mem: bool,
     page_store: Option<&dyn PhysicalPageStore>,
 ) -> Result<(), D3D12XError> {
@@ -461,7 +353,14 @@ pub(crate) fn sync_bound_resource_heaps(
             .descriptor_heaps
             .get(&heap_handle)
             .map(|heap| {
-                collect_resource_heap_diff(tables, dev_handle, heap, descriptor_count, uma_staging)
+                collect_resource_heap_diff_with_overlay(
+                    tables,
+                    dev_handle,
+                    heap,
+                    descriptor_count,
+                    uma_staging,
+                    write_overlay,
+                )
             })
             .unwrap_or_default();
 

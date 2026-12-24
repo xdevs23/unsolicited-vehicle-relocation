@@ -10,6 +10,7 @@ use uvr_gfx_core::{
 
 use crate::error::VulkanError;
 use crate::image_format::MutableViewPolicy;
+use crate::image_mutable_format::is_sampled_only_format;
 use crate::image_view_compat::{
     compose_swizzle, is_effective_identity, matches_expected_component,
     resolve_depth_stencil_sampled_view, resolve_expected_view_type,
@@ -369,6 +370,11 @@ pub(crate) fn plan_custom_storage_view(
     if !matches_expected_component(format, src.aspect, expected_component) {
         return Ok(ImageViewPlan::Incompatible(
             ImageViewIncompatibility::ComponentTypeMismatch,
+        ));
+    }
+    if is_sampled_only_format(format) {
+        return Ok(ImageViewPlan::Incompatible(
+            ImageViewIncompatibility::ViewFormatMismatch,
         ));
     }
     if view_type == src.view_type && format == src.vk_format && is_full_subresource(src, range) {

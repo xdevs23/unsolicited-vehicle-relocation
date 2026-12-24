@@ -118,7 +118,7 @@ impl SubmitProfile {
         add_local_nanos(stage, nanos);
     }
 
-    fn total_elapsed(&self, stages: &[SubmitStage]) -> Duration {
+    pub(crate) fn total_elapsed(&self, stages: &[SubmitStage]) -> Duration {
         stages
             .iter()
             .map(|&stage| Duration::from_nanos(self.stages.of(stage).load(Ordering::Relaxed)))

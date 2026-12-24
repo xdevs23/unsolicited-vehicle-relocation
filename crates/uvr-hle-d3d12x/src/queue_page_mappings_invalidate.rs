@@ -8,7 +8,8 @@ use uvr_gfx_core::{BufferHandle, GraphicsDevice, ImageHandle};
 use crate::abi::D3D12_RESOURCE_DIMENSION_BUFFER;
 use crate::buffer_dirty_track::intersect_sorted_ranges;
 use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_SIZE, coalesce_page_ranges};
-use crate::state::{ObjectTables, evict_map_key};
+use crate::raw_uma_heap_buffers::release_evicted_raw_uma_buffers;
+use crate::state::ObjectTables;
 use crate::uma_image_sync::{GPU_WRITABLE_IMAGE_FLAGS, mark_remapped_image};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,15 +256,6 @@ pub(crate) fn invalidate_remapped_uma_resources_on_tables(
         } = tables;
         let dev = devices.get_mut(&dev_handle)?;
         let evicted_bufs = dev.raw_uma_heap_buffers.note_remapped(&spans.events);
-        for &buf in &evicted_bufs {
-            evict_map_key(&mut dev.buffer_refcounts, &buf);
-            evict_map_key(&mut dev.buffer_sync, &buf);
-        }
-        let evicted = dev
-            .gpu_device
-            .as_ref()
-            .filter(|_| !evicted_bufs.is_empty())
-            .map(|gpu| (Arc::clone(gpu), evicted_bufs));
         let dirty_tracker_active = dev.uma_dirty_tracker.is_available();
         let SplitRemappedSpans { mapped, unmapped } = spans.split_coalesced();
         let mut targets = OverlappingRemapTargets::default();
@@ -276,23 +268,35 @@ pub(crate) fn invalidate_remapped_uma_resources_on_tables(
             targets.unmapped_images,
         );
         let global_va_write_epoch = dev.global_va_write_epoch;
+        let mut diverged_cleared = false;
         for (gpu_buffer, mut pages) in targets.buffer_pages {
             coalesce_page_ranges(&mut pages.unmapped);
-            dev.buffer_sync
-                .entry(gpu_buffer)
-                .or_default()
-                .invalidate_remapped_pages(
-                    &pages.mapped,
-                    &pages.unmapped,
-                    dirty_tracker_active,
-                    global_va_write_epoch,
-                );
+            let sync = dev.buffer_sync.entry(gpu_buffer).or_default();
+            let was_diverged = !sync.gpu_diverged_pages.is_empty();
+            sync.invalidate_remapped_pages(
+                &pages.mapped,
+                &pages.unmapped,
+                dirty_tracker_active,
+                global_va_write_epoch,
+            );
+            if was_diverged && sync.gpu_diverged_pages.is_empty() {
+                diverged_cleared = true;
+            }
         }
-        (dirty_images, evicted)
+        if diverged_cleared {
+            dev.raw_uma_heap_buffers.note_eviction_state_changed();
+        }
+        (dirty_images, evicted_bufs)
     };
+    release_evicted_raw_uma_buffers(tables, dev_handle, &evicted);
 
     for gpu_image in dirty_images {
         mark_remapped_image(tables, dev_handle, gpu_image);
     }
-    evicted
+    if evicted.is_empty() {
+        return None;
+    }
+    tables
+        .gpu_device_for(dev_handle)
+        .map(|gpu_dev| (gpu_dev, evicted))
 }

@@ -154,6 +154,7 @@ fn emit_indirect_compute(
         pooled_raw_uma: target.pooled_raw_uma,
         global_va_table: target.global_va_table,
         live_guest_mem: target.live_guest_mem,
+        write_overlay: Some(out.written.write_overlay()),
     };
     if !emit_dispatch_bindings(
         ctx,
@@ -270,6 +271,7 @@ fn emit_indirect_graphics(
         pooled_raw_uma: target.pooled_raw_uma,
         global_va_table: target.global_va_table,
         live_guest_mem: target.live_guest_mem,
+        write_overlay: Some(out.written.write_overlay()),
     };
     let mut draw_out = DrawEmitOut {
         desc_cache: out.desc_cache,

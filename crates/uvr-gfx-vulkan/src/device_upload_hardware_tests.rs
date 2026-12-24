@@ -243,6 +243,10 @@ impl GatedDevice {
         waits: &[SubmissionTicket],
     ) -> QueueStep<SubmissionTicket> {
         let ctx = self.ctx.allocator_context();
+        let staged_ops = must(
+            crate::depth_copy_stage::stage_cross_format_depth_copies(&ctx, &mut self.memory, ops),
+            "stage depth/stencil copies",
+        );
         let mut resources = SubmitResources {
             allocator: &mut self.memory.allocator,
             buffers: &mut self.memory.buffers,
@@ -251,11 +255,16 @@ impl GatedDevice {
             sampler_heaps: &mut self.memory.sampler_heaps,
             resource_heaps: &mut self.memory.resource_heaps,
             mesh_shader: None,
+            stencil_export_scratch: self.memory.depth_copy_scratch.map(|(handle, _)| handle),
         };
         must(
-            self.memory
-                .commands
-                .submit_ops(&ctx, &mut resources, QueueRole::Graphics, ops, waits),
+            self.memory.commands.submit_ops(
+                &ctx,
+                &mut resources,
+                QueueRole::Graphics,
+                staged_ops.as_ref(),
+                waits,
+            ),
             "submit ops",
         )
     }

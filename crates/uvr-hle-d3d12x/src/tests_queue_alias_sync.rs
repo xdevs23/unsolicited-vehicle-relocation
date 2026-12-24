@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 
 use uvr_gfx_core::{
-    BindDescriptorsOp, BufferHandle, BufferImageCopyOp, ClearDepthStencilOp,
-    ClearDepthStencilSubresourceOp, DescriptorBindingWrite, DescriptorResourceRef, DispatchOp,
-    DrawOp, ExportImageOp, ImageHandle, ImageSubresourceRange, PipelineHandle, RecordedGpuOp,
-    RenderingPassOp, STORAGE_IMAGE_SET, ScissorOp,
+    BindDescriptorsOp, BufferHandle, BufferImageCopyOp, ClearColorOp, ClearColorSubresourceOp,
+    ClearDepthStencilOp, ClearDepthStencilSubresourceOp, DescriptorBindingWrite,
+    DescriptorResourceRef, DispatchOp, DrawOp, ExportImageOp, ImageHandle, ImageSubresourceRange,
+    PipelineHandle, PixelFormat, RecordedGpuOp, RenderingPassOp, STORAGE_IMAGE_SET, ScissorOp,
 };
 
 use super::{WHOLE_IMAGE, insert_alias_exports};
@@ -81,7 +81,7 @@ impl AliasRig {
     fn submit(&mut self, mut ops: Vec<RecordedGpuOp>) -> Vec<RecordedGpuOp> {
         let dev = self.dev;
         let before = ops.len();
-        let plan = insert_alias_exports(self.tables(), dev, &[], 0, &mut ops);
+        let plan = insert_alias_exports(self.tables(), dev, &[], 0, 0, &mut ops);
         assert_eq!(plan.has_exports, ops.len() > before);
         ops
     }
@@ -321,7 +321,7 @@ fn images_uploaded_ahead_of_the_submit_count_as_written() {
     let mut rig = AliasRig::flat();
     let (dev, color, depth) = (rig.dev, rig.color, rig.depth);
     let mut ops = rig.pass(READ_ONLY_DEPTH, &[]);
-    let plan = insert_alias_exports(rig.tables(), dev, &[color], 0, &mut ops);
+    let plan = insert_alias_exports(rig.tables(), dev, &[color], 0, 0, &mut ops);
     assert!(plan.has_exports);
     assert_eq!(ops[0], rig.to_depth());
     assert_eq!(plan.written_images, Vec::new());
@@ -346,7 +346,7 @@ fn uma_prefix_uploads_advance_alias_version_without_marking_image_gpu_written() 
     let mut ops = vec![RecordedGpuOp::CopyBufferToImage(copy)];
     let prefix_count = ops.len();
     ops.extend(rig.pass(READ_ONLY_DEPTH, &[]));
-    let plan = insert_alias_exports(rig.tables(), dev, &[], prefix_count, &mut ops);
+    let plan = insert_alias_exports(rig.tables(), dev, &[], prefix_count, 0, &mut ops);
     assert!(plan.has_exports);
     assert_eq!(ops[1], rig.to_depth());
     assert_eq!(plan.written_images, Vec::new());
@@ -368,4 +368,64 @@ fn dual_sampled_and_storage_bind_on_same_alias_group_refreshes_before_write() {
     assert_eq!(export_positions(&planned), vec![0, 4]);
     assert_eq!(planned[0], rig.to_color());
     assert_eq!(planned[4], rig.to_depth());
+}
+
+#[test]
+fn depth_export_before_stencil_init_clear_does_not_shift_init_range_into_real_uav_write() {
+    let mut rig = AliasRig::flat();
+    let (dev_h, depth_img) = (rig.dev, rig.depth);
+    let companion = image(3);
+    if let Some(dev) = rig.tables().devices.get_mut(&dev_h) {
+        dev.image_tracking
+            .stencil_aliases
+            .pair_companion(depth_img, companion);
+        dev.pipeline_reads_stencil
+            .extend([(pipeline(DEPTH_WRITING), true)]);
+        dev.pipeline_writes_stencil
+            .extend([(pipeline(DEPTH_WRITING), true)]);
+    }
+    assert_eq!(
+        rig.submit(dispatch(&[view(STORAGE_IMAGE_SET, rig.color)]))
+            .len(),
+        3
+    );
+    let partial_upload = BufferImageCopyOp {
+        buffer: BufferHandle::new(NonZeroU64::MIN),
+        buffer_offset: 0,
+        row_length_texels: 0,
+        image_height_texels: 0,
+        image: rig.depth,
+        mip_level: 0,
+        array_layer: 0,
+        image_offset: [0; 3],
+        image_extent: [16, 16, 1],
+    };
+    let init_clear = RecordedGpuOp::ClearColorSubresource(ClearColorSubresourceOp {
+        clear: ClearColorOp {
+            image: companion,
+            view_format: PixelFormat::R8Uint,
+            color: [0.0; 4],
+            rects: Vec::new(),
+        },
+        subresource: WHOLE_IMAGE,
+    });
+    let mut ops = vec![RecordedGpuOp::CopyBufferToImage(partial_upload), init_clear];
+    ops.extend(rig.pass(DEPTH_WRITING, &[]));
+    let dev = rig.dev;
+    let plan = insert_alias_exports(rig.tables(), dev, &[], 1, 1, &mut ops);
+    assert!(plan.has_exports);
+    let stencil_exports: Vec<ExportImageOp> = ops
+        .iter()
+        .filter_map(|op| match *op {
+            RecordedGpuOp::ExportImage(exp) if exp.src == companion || exp.dst == companion => {
+                Some(exp)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stencil_exports,
+        [],
+        "init clear shifted by depth export must not look like a real UAV write"
+    );
 }

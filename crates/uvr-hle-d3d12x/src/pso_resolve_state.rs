@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    ContentDigest, DepthStencilFlags, DrawVariantKey, InlineSamplerBinding, PipelineHandle,
-    PipelineResolver,
+    ContentDigest, DepthStencilFlags, DrawVariantKey, InlineSamplerBinding,
+    PipelineDepthStencilSummary, PipelineHandle, PipelineResolver,
 };
 
 use crate::state::ObjectTables;
@@ -83,20 +83,22 @@ impl PendingAsyncPipelines {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ResolvedPipelineUsage(u8);
+pub(crate) struct ResolvedPipelineUsage(u16);
 
 impl ResolvedPipelineUsage {
-    const SAMPLER_HEAP: u8 = 1 << 0;
-    const RESOURCE_HEAP: u8 = 1 << 1;
-    const GLOBAL_VA_TABLE: u8 = 1 << 2;
-    const BUFFER_STRIDE_TABLE: u8 = 1 << 3;
-    const DEPTH_WRITE: u8 = 1 << 4;
-    const RESOURCE_HEAP_SAMPLED_IMAGES: u8 = 1 << 5;
-    const RESOURCE_HEAP_STORAGE_IMAGES: u8 = 1 << 6;
+    const SAMPLER_HEAP: u16 = 1 << 0;
+    const RESOURCE_HEAP: u16 = 1 << 1;
+    const GLOBAL_VA_TABLE: u16 = 1 << 2;
+    const BUFFER_STRIDE_TABLE: u16 = 1 << 3;
+    const DEPTH_WRITE: u16 = 1 << 4;
+    const RESOURCE_HEAP_SAMPLED_IMAGES: u16 = 1 << 5;
+    const RESOURCE_HEAP_STORAGE_IMAGES: u16 = 1 << 6;
+    const STENCIL_READ: u16 = 1 << 7;
+    const STENCIL_WRITE: u16 = 1 << 8;
 
     #[must_use]
     pub(crate) fn from_resolver(resolver: &dyn PipelineResolver, handle: PipelineHandle) -> Self {
-        let mut bits = 0u8;
+        let mut bits = 0u16;
         if resolver.pipeline_uses_sampler_heap(handle) {
             bits |= Self::SAMPLER_HEAP;
         }
@@ -119,17 +121,23 @@ impl ResolvedPipelineUsage {
     }
 
     #[must_use]
-    pub(crate) fn with_depth_writes(self, flags: DepthStencilFlags) -> Self {
-        let writing = DepthStencilFlags::DEPTH_ENABLE | DepthStencilFlags::DEPTH_WRITE_ALL;
-        if flags.contains(writing) {
-            Self(self.0 | Self::DEPTH_WRITE)
-        } else {
-            self
+    pub(crate) fn with_depth_stencil_writes(self, ds: &PipelineDepthStencilSummary) -> Self {
+        let mut bits = self.0;
+        let depth_writing = DepthStencilFlags::DEPTH_ENABLE | DepthStencilFlags::DEPTH_WRITE_ALL;
+        if ds.flags.contains(depth_writing) {
+            bits |= Self::DEPTH_WRITE;
         }
+        if ds.flags.contains(DepthStencilFlags::STENCIL_ENABLE) {
+            bits |= Self::STENCIL_READ;
+            if ds.stencil_write_mask != 0 {
+                bits |= Self::STENCIL_WRITE;
+            }
+        }
+        Self(bits)
     }
 
     #[must_use]
-    const fn has(self, bit: u8) -> bool {
+    const fn has(self, bit: u16) -> bool {
         (self.0 & bit) != 0
     }
 }
@@ -229,6 +237,14 @@ pub(crate) fn apply_resolved_pipelines_on_tables(
         dev.pipeline_writes_depth.extend([(
             entry.handle,
             entry.usage.has(ResolvedPipelineUsage::DEPTH_WRITE),
+        )]);
+        dev.pipeline_reads_stencil.extend([(
+            entry.handle,
+            entry.usage.has(ResolvedPipelineUsage::STENCIL_READ),
+        )]);
+        dev.pipeline_writes_stencil.extend([(
+            entry.handle,
+            entry.usage.has(ResolvedPipelineUsage::STENCIL_WRITE),
         )]);
         if let Some(local_size) = entry.workgroup_size {
             dev.pipeline_workgroup_sizes

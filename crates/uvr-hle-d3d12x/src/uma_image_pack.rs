@@ -1,38 +1,25 @@
 // SPDX-License-Identifier: MIT
 
-use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::time::Instant;
 
 use uvr_actor::fork_join_all;
-use uvr_runtime_core::{
-    LinearSubresourcePitch, PhysicalPageStore, RuntimeError, SurfaceLayoutCalculator,
-};
 
 use crate::error::D3D12XError;
 use crate::parallel_work::{run_indexed_parallel, worker_count};
-use crate::uma_image_layout::{
-    ImagePackPlan, LinearImagePlan, PreparedImageLayout, TiledImagePlan, prepare_image_layouts,
+use crate::uma_image_detile::{detile_tiled_jobs, pack_linear_into_slice};
+use crate::uma_image_layout::{ImagePackPlan, PreparedImageLayout, prepare_image_layouts};
+use crate::uma_image_source_read::{
+    CandidateSource, ImagePackContext, ReadyImage, prepare_candidate_source,
 };
-use crate::uma_image_subresources::{PackedSubresource, compact_changed_subresources};
+use crate::uma_image_subresources::{
+    PackedSubresource, SubresourceScan, compact_changed_subresources,
+};
 use crate::uma_image_sync::{
     ImageDigestCommit, ImageSourceInput, ImageUnreadableCommit, PackedUmaImages, UmaImageCandidate,
 };
-use crate::uma_read::read_live_uma_bytes;
-
-enum Phase1Outcome<'a> {
-    Ready(ReadyImage<'a>),
-    Unchanged(Option<ImageDigestCommit>),
-    Unreadable(ImageUnreadableCommit),
-    Skip,
-}
-
-struct ReadyImage<'a> {
-    idx: usize,
-    src_bytes: Cow<'a, [u8]>,
-    digest: [u8; 32],
-}
+use crate::uma_readable_run::has_any_readable_uma_page;
 
 struct WriteJob<'a> {
     ready: ReadyImage<'a>,
@@ -45,25 +32,13 @@ enum Phase2Outcome {
         idx: usize,
         base_offset: usize,
         digest: [u8; 32],
-        subresource_digests: Arc<[[u8; 32]]>,
+        scan: SubresourceScan,
     },
     Unreadable(ImageUnreadableCommit),
     Skip,
 }
 
-const fn skip_or_unreadable_p1<'a>(cand: &UmaImageCandidate) -> Phase1Outcome<'a> {
-    if cand.from_resource_heap_only {
-        Phase1Outcome::Unreadable(ImageUnreadableCommit {
-            resource_handle: cand.resource_handle,
-            image: cand.gpu_image,
-            dirty_generation: cand.dirty_generation,
-        })
-    } else {
-        Phase1Outcome::Skip
-    }
-}
-
-const fn skip_or_unreadable_p2(cand: &UmaImageCandidate) -> Phase2Outcome {
+const fn skip_or_unreadable(cand: &UmaImageCandidate) -> Phase2Outcome {
     if cand.from_resource_heap_only {
         Phase2Outcome::Unreadable(ImageUnreadableCommit {
             resource_handle: cand.resource_handle,
@@ -75,180 +50,25 @@ const fn skip_or_unreadable_p2(cand: &UmaImageCandidate) -> Phase2Outcome {
     }
 }
 
-fn prepare_candidate_source<'a>(
-    idx: usize,
-    cand: &'a UmaImageCandidate,
-    layout: &PreparedImageLayout,
-    has_layout_calc: bool,
-    page_store: Option<&dyn PhysicalPageStore>,
-) -> Result<Phase1Outcome<'a>, D3D12XError> {
-    let src_bytes: Cow<'a, [u8]> = match &cand.source {
-        ImageSourceInput::PreRead(pre) => Cow::Borrowed(pre.as_slice()),
-        ImageSourceInput::LiveUma => {
-            let Some((required, read_va)) = layout.live_source else {
-                return Ok(skip_or_unreadable_p1(cand));
-            };
-            let len = usize::try_from(required).map_err(|_| D3D12XError::OutOfMemory)?;
-            if len == 0 || read_va == 0 {
-                return Ok(skip_or_unreadable_p1(cand));
-            }
-            let Some(live) = read_live_uma_bytes(read_va, len, page_store)? else {
-                return Ok(skip_or_unreadable_p1(cand));
-            };
-            Cow::Owned(live)
-        }
-    };
-    let digest = *blake3::hash(src_bytes.as_ref()).as_bytes();
-    if cand.last_digest == Some(digest) {
-        return Ok(Phase1Outcome::Unchanged(cand.cpu_image_dirty.then_some(
-            ImageDigestCommit {
-                resource_handle: cand.resource_handle,
-                image: cand.gpu_image,
-                dirty_generation: cand.dirty_generation,
-                digest,
-                subresource_digests: None,
-                uploaded: false,
-            },
-        )));
-    }
-    if layout.staging_align.is_none() {
-        return Ok(skip_or_unreadable_p1(cand));
-    }
-    match &layout.pack_plan {
-        Some(ImagePackPlan::Linear(plan)) => {
-            if src_bytes.len() < plan.min_src_len {
-                return Ok(skip_or_unreadable_p1(cand));
-            }
-        }
-        Some(ImagePackPlan::Tiled(_)) => {
-            if !has_layout_calc {
-                return Ok(skip_or_unreadable_p1(cand));
-            }
-        }
-        None => return Ok(skip_or_unreadable_p1(cand)),
-    }
-    Ok(Phase1Outcome::Ready(ReadyImage {
-        idx,
-        src_bytes,
-        digest,
-    }))
-}
-
-fn pack_linear_into_slice(plan: &LinearImagePlan, src_bytes: &[u8], dst_bytes: &mut [u8]) {
-    for sub in &plan.subresources {
-        let src = &src_bytes[sub.src_off..sub.src_off + sub.src_len];
-        let dst = &mut dst_bytes[sub.dst_off..sub.dst_off + sub.dst_len];
-        if let Some(tight) = sub.tight {
-            let mut dst_cursor = 0usize;
-            for z in 0..tight.depth {
-                let z_base = z * tight.slice_pitch;
-                for y in 0..tight.elem_rows {
-                    let row_start = z_base + y * tight.row_pitch;
-                    dst[dst_cursor..dst_cursor + tight.raw_row]
-                        .copy_from_slice(&src[row_start..row_start + tight.raw_row]);
-                    dst_cursor += tight.raw_row;
-                }
-            }
-        } else {
-            dst.copy_from_slice(src);
-        }
-    }
-}
-
-fn try_detile_jobs_parallel(
-    calc: &dyn SurfaceLayoutCalculator,
-    plan: &TiledImagePlan,
-    src_bytes: &[u8],
-    dst_bytes: &mut [u8],
-    workers: NonZeroUsize,
-) -> Result<Option<()>, RuntimeError> {
-    let mut split_cursor = 0usize;
-    let mut rest = dst_bytes;
-    let mut work_items = Vec::with_capacity(plan.jobs.len());
-    for job in &plan.jobs {
-        let pad = job.dst_start - split_cursor;
-        let (_, after_pad) = rest.split_at_mut(pad);
-        let (sub_dst, tail) = after_pad.split_at_mut(job.dst_len);
-        split_cursor = job.dst_start + job.dst_len;
-        rest = tail;
-        work_items.push((job, sub_dst));
-    }
-    work_items.sort_unstable_by_key(|(job, _)| Reverse(job.dst_len));
-    let Ok(results) = fork_join_all(work_items, workers, |(job, sub_dst)| {
-        calc.detile_subresource_with_workers(
-            &plan.surface_desc,
-            job.subresource,
-            src_bytes,
-            sub_dst,
-            LinearSubresourcePitch {
-                row_pitch: job.row_pitch,
-                slice_pitch: job.slice_pitch,
-            },
-            NonZeroUsize::MIN,
-        )
-    }) else {
-        return Ok(None);
-    };
-    for result in results {
-        result?;
-    }
-    Ok(Some(()))
-}
-
-fn detile_tiled_jobs(
-    calc: &dyn SurfaceLayoutCalculator,
-    plan: &TiledImagePlan,
-    src_bytes: &[u8],
-    dst_bytes: &mut [u8],
-    inner_workers: NonZeroUsize,
-) -> Result<(), RuntimeError> {
-    let sub_workers = if inner_workers.get() > 1
-        && plan.jobs.len() > 1
-        && plan.max_sub_bytes <= plan.total_detile_bytes / 2
-    {
-        if try_detile_jobs_parallel(calc, plan, src_bytes, dst_bytes, inner_workers)?.is_some() {
-            return Ok(());
-        }
-        NonZeroUsize::MIN
-    } else {
-        inner_workers
-    };
-    for job in &plan.jobs {
-        let start = job.dst_start;
-        let end = start + job.dst_len;
-        calc.detile_subresource_with_workers(
-            &plan.surface_desc,
-            job.subresource,
-            src_bytes,
-            &mut dst_bytes[start..end],
-            LinearSubresourcePitch {
-                row_pitch: job.row_pitch,
-                slice_pitch: job.slice_pitch,
-            },
-            sub_workers,
-        )?;
-    }
-    Ok(())
-}
-
 fn execute_write_job(
     cand: &UmaImageCandidate,
     layout: &PreparedImageLayout,
-    layout_calc: Option<&dyn SurfaceLayoutCalculator>,
+    ctx: &ImagePackContext<'_>,
     job: &WriteJob<'_>,
     dst_slice: &mut [u8],
     inner_workers: NonZeroUsize,
 ) -> Phase2Outcome {
     let Some(plan) = &layout.pack_plan else {
-        return skip_or_unreadable_p2(cand);
+        return skip_or_unreadable(cand);
     };
     match plan {
+        _ if job.ready.is_zero => {}
         ImagePackPlan::Linear(linear) => {
             pack_linear_into_slice(linear, job.ready.src_bytes.as_ref(), dst_slice);
         }
         ImagePackPlan::Tiled(tiled) => {
-            let Some(calc) = layout_calc else {
-                return skip_or_unreadable_p2(cand);
+            let Some(calc) = ctx.layout_calc else {
+                return skip_or_unreadable(cand);
             };
             if let Err(err) = detile_tiled_jobs(
                 calc,
@@ -261,7 +81,7 @@ fn execute_write_job(
                     "uvr-hle-d3d12x: tiled image detile failed for va=0x{:x}: {err}",
                     cand.gpu_va
                 );
-                return skip_or_unreadable_p2(cand);
+                return skip_or_unreadable(cand);
             }
         }
     }
@@ -269,7 +89,7 @@ fn execute_write_job(
         idx: job.ready.idx,
         base_offset: job.base_offset,
         digest: job.ready.digest,
-        subresource_digests: plan.digest_packed_subresources(dst_slice),
+        scan: plan.scan_packed_subresources(dst_slice),
     }
 }
 
@@ -282,7 +102,7 @@ struct CollectedWriteJobs<'a> {
 }
 
 fn collect_write_jobs<'a>(
-    phase1: Vec<Phase1Outcome<'a>>,
+    phase1: Vec<CandidateSource<'a>>,
     layouts: &[PreparedImageLayout],
     initial_len: usize,
 ) -> Result<CollectedWriteJobs<'a>, D3D12XError> {
@@ -293,7 +113,7 @@ fn collect_write_jobs<'a>(
     let mut hashed_unchanged = 0u64;
     for outcome in phase1 {
         match outcome {
-            Phase1Outcome::Ready(ready) => {
+            CandidateSource::Ready(ready) => {
                 let layout = &layouts[ready.idx];
                 let (Some(align), Some(plan)) = (layout.staging_align, layout.pack_plan.as_ref())
                 else {
@@ -312,12 +132,12 @@ fn collect_write_jobs<'a>(
                     end_offset,
                 });
             }
-            Phase1Outcome::Unchanged(commit) => {
+            CandidateSource::Unchanged(commit) => {
                 hashed_unchanged += 1;
                 unchanged_commits.extend(commit);
             }
-            Phase1Outcome::Unreadable(commit) => unreadable_commits.push(commit),
-            Phase1Outcome::Skip => {}
+            CandidateSource::Unreadable(commit) => unreadable_commits.push(commit),
+            CandidateSource::Skip => {}
         }
     }
     Ok(CollectedWriteJobs {
@@ -343,7 +163,7 @@ fn collect_changed_subresources(
                 idx,
                 base_offset,
                 digest,
-                subresource_digests,
+                scan,
             } => {
                 let cand = &candidates[idx];
                 let layout = &layouts[idx];
@@ -355,12 +175,13 @@ fn collect_changed_subresources(
                 let changed_before = changed.len();
                 for (sub_idx, (offset, byte_len, upload)) in plan.packed_subresources().enumerate()
                 {
-                    if previous.get(sub_idx) != Some(&subresource_digests[sub_idx]) {
+                    if previous.get(sub_idx) != Some(&scan.digests[sub_idx]) {
                         changed.push(PackedSubresource {
                             upload,
                             byte_offset: base_offset + offset,
                             byte_len,
                             align,
+                            is_zero: scan.zero_flags[sub_idx],
                         });
                     }
                 }
@@ -369,7 +190,7 @@ fn collect_changed_subresources(
                     image: cand.gpu_image,
                     dirty_generation: cand.dirty_generation,
                     digest,
-                    subresource_digests: Some(subresource_digests),
+                    subresource_digests: Some(scan.digests),
                     uploaded: changed.len() > changed_before,
                 });
             }
@@ -380,20 +201,18 @@ fn collect_changed_subresources(
     changed
 }
 
-pub(crate) fn pack_uma_image_candidates_prepared(
+fn pack_admitted_group(
+    admitted: &[(usize, Option<u64>)],
     candidates: &[UmaImageCandidate],
     layouts: &[PreparedImageLayout],
-    layout_calc: Option<&dyn SurfaceLayoutCalculator>,
-    page_store: Option<&dyn PhysicalPageStore>,
+    ctx: &ImagePackContext<'_>,
     bytes: &mut Vec<u8>,
 ) -> Result<PackedUmaImages, D3D12XError> {
-    if candidates.is_empty() {
+    if admitted.is_empty() {
         return Ok(PackedUmaImages::default());
     }
-    let indexed: Vec<usize> = (0..candidates.len()).collect();
-    let has_calc = layout_calc.is_some();
-    let phase1 = run_indexed_parallel(&indexed, |&idx| {
-        prepare_candidate_source(idx, &candidates[idx], &layouts[idx], has_calc, page_store)
+    let phase1 = run_indexed_parallel(admitted, |&(idx, admitted_bytes)| {
+        prepare_candidate_source(idx, &candidates[idx], &layouts[idx], ctx, admitted_bytes)
     })?;
     let initial_len = bytes.len();
     let CollectedWriteJobs {
@@ -444,7 +263,7 @@ pub(crate) fn pack_uma_image_candidates_prepared(
         let outcome = execute_write_job(
             &candidates[job.ready.idx],
             &layouts[job.ready.idx],
-            layout_calc,
+            ctx,
             &job,
             dst_slice,
             inner_workers,
@@ -473,20 +292,83 @@ pub(crate) fn pack_uma_image_candidates_prepared(
         digest_commits,
         unreadable_commits,
         hashed_unchanged,
+        background_staged_bytes: 0,
     })
 }
 
-pub(crate) fn pack_uma_image_candidates(
+pub(crate) fn pack_uma_image_candidates_prepared(
     candidates: &[UmaImageCandidate],
-    layout_calc: Option<&dyn SurfaceLayoutCalculator>,
-    page_store: Option<&dyn PhysicalPageStore>,
+    layouts: &[PreparedImageLayout],
+    ctx: &ImagePackContext<'_>,
     bytes: &mut Vec<u8>,
 ) -> Result<PackedUmaImages, D3D12XError> {
     if candidates.is_empty() {
         return Ok(PackedUmaImages::default());
     }
-    let layouts = prepare_image_layouts(candidates, layout_calc)?;
-    pack_uma_image_candidates_prepared(candidates, &layouts, layout_calc, page_store, bytes)
+    let mut direct = Vec::new();
+    let mut background = Vec::new();
+    let mut unreadable_precheck = Vec::new();
+    for (idx, (cand, layout)) in candidates.iter().zip(layouts).enumerate() {
+        if !cand.from_resource_heap_only {
+            direct.push((idx, None));
+            continue;
+        }
+        if let Some(admitted) = cand.budget_admitted {
+            background.push((idx, Some(admitted)));
+            continue;
+        }
+        if ctx.background.is_full() {
+            ctx.background.note_deferred();
+            continue;
+        }
+        if matches!(cand.source, ImageSourceInput::LiveUma) {
+            let has_readable = match layout.live_source {
+                Some((required, read_va)) if required > 0 && read_va != 0 => {
+                    let len = usize::try_from(required).map_err(|_| D3D12XError::OutOfMemory)?;
+                    has_any_readable_uma_page(read_va, len, ctx.readability)?
+                }
+                _ => false,
+            };
+            if !has_readable {
+                unreadable_precheck.push(ImageUnreadableCommit {
+                    resource_handle: cand.resource_handle,
+                    image: cand.gpu_image,
+                    dirty_generation: cand.dirty_generation,
+                });
+                continue;
+            }
+        }
+        if ctx.background.try_admit(layout.estimated_bytes) {
+            background.push((idx, Some(layout.estimated_bytes)));
+        }
+    }
+    let mut combined = pack_admitted_group(&direct, candidates, layouts, ctx, bytes)?;
+    combined.unreadable_commits.extend(unreadable_precheck);
+    if !background.is_empty() {
+        let bg_start_len = bytes.len();
+        let bg_started = Instant::now();
+        let bg = pack_admitted_group(&background, candidates, layouts, ctx, bytes)?;
+        ctx.background.add_elapsed(bg_started.elapsed());
+        let bg_staged = u64::try_from(bytes.len().saturating_sub(bg_start_len)).unwrap_or(u64::MAX);
+        combined.uploads.extend(bg.uploads);
+        combined.digest_commits.extend(bg.digest_commits);
+        combined.unreadable_commits.extend(bg.unreadable_commits);
+        combined.hashed_unchanged += bg.hashed_unchanged;
+        combined.background_staged_bytes = bg_staged;
+    }
+    Ok(combined)
+}
+
+pub(crate) fn pack_uma_image_candidates(
+    candidates: &[UmaImageCandidate],
+    ctx: &ImagePackContext<'_>,
+    bytes: &mut Vec<u8>,
+) -> Result<PackedUmaImages, D3D12XError> {
+    if candidates.is_empty() {
+        return Ok(PackedUmaImages::default());
+    }
+    let layouts = prepare_image_layouts(candidates, ctx.layout_calc)?;
+    pack_uma_image_candidates_prepared(candidates, &layouts, ctx, bytes)
 }
 
 #[cfg(test)]

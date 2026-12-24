@@ -296,7 +296,12 @@ fn stencil_and_depth_srv_views_map_fallback_and_native_d24_aspects_and_g_swizzle
             Some(PixelFormat::R24UnormX8Typeless),
             Some(PixelFormat::X24TypelessG8Uint),
         ),
-        (&d16_s8, PixelFormat::R16Unorm, None, None),
+        (
+            &d16_s8,
+            PixelFormat::R16Unorm,
+            Some(PixelFormat::R16UnormX8Typeless),
+            Some(PixelFormat::X16TypelessG8Uint),
+        ),
     ] {
         assert_depth_stencil_srv_views(src, depth_fmt, dxgi_depth_fmt, dxgi_stencil_fmt);
     }
@@ -335,6 +340,8 @@ fn incompatible_depth_and_stencil_srv_views_are_rejected() {
         (&d32, PixelFormat::R8Uint),
         (&d32, PixelFormat::X32TypelessG8X24Uint),
         (&d16, PixelFormat::R32Float),
+        (&d16, PixelFormat::X16TypelessG8Uint),
+        (&d32_s8, PixelFormat::X16TypelessG8Uint),
         (&d24_s8_native, PixelFormat::R32FloatX8X24Typeless),
         (&d24_s8_native, PixelFormat::X32TypelessG8X24Uint),
         (&d32_s8, PixelFormat::R24UnormX8Typeless),

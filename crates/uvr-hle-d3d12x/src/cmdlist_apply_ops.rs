@@ -9,11 +9,13 @@ use uvr_gfx_core::{
 use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
 use crate::abi::{D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL};
+use crate::clear_color::float_to_clear_color;
 use crate::cmdlist_com::require_open_cmd;
 use crate::error::{D3D12XError, HRESULT_E_INVALIDARG, HRESULT_S_OK};
 use crate::fast_cmd_ops::{ClearDepthStencilOp, CopyBufferRegionOp, PipelinedRenderTargets};
 use crate::memory_value::{MemoryWait, RecordedWriteValue};
 use crate::object_com::{com_err, com_ok};
+use crate::pso_enums::decode_dxgi_format;
 use crate::resource_materialize::mark_resource_attachment_usage;
 use crate::state::{BoundRootView, ObjectTables, RecordedCmdOp, RootViewKind, RootViewSource};
 use crate::state_services::D3D12XServices;
@@ -437,9 +439,14 @@ pub(crate) fn apply_clear_render_target_view(
     color: [f32; 4],
     rects: Option<Vec<ScissorOp>>,
 ) -> ComCallOutcome {
-    if let Some((res_h, _, _)) = rtv_target {
+    let rtv_target = rtv_target.map(|(res_h, view_format, subresource)| {
         mark_resource_attachment_usage(tables, res_h, false);
-    }
+        let target_format = match (view_format, tables.resources.get(&res_h)) {
+            (PixelFormat::Unknown, Some(res)) => decode_dxgi_format(res.desc.format),
+            _ => view_format,
+        };
+        (res_h, target_format, subresource)
+    });
     let cmd = match require_open_cmd(tables.command_lists.get_mut(&handle), handle) {
         Ok(c) => c,
         Err(outcome) => return outcome,
@@ -451,7 +458,7 @@ pub(crate) fn apply_clear_render_target_view(
         cmd.recorded_ops.push(RecordedCmdOp::ClearColor {
             resource,
             view_format,
-            color,
+            color: float_to_clear_color(view_format, color),
             rects,
             subresource,
         });

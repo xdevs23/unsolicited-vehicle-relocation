@@ -15,7 +15,8 @@ use uvr_gfx_core::{
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
-use self::dev::{CapsOverrideBackend, PRESSURE_ELEVATED};
+pub(crate) use self::dev::CapsOverrideBackend;
+use self::dev::PRESSURE_ELEVATED;
 use crate::D3D12XModule;
 use crate::abi::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,

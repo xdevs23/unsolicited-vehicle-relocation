@@ -103,6 +103,7 @@ pub(crate) fn resolve_depth_stencil_sampled_view(
     let has_stencil = aspect.contains(vk::ImageAspectFlags::STENCIL);
     match (pixel_format, requested) {
         (PixelFormat::D16Unorm | PixelFormat::D16UnormS8Uint, PixelFormat::R16Unorm)
+        | (PixelFormat::D16UnormS8Uint, PixelFormat::R16UnormX8Typeless)
         | (PixelFormat::D32Float, PixelFormat::R32Float)
         | (
             PixelFormat::D32FloatS8X24Uint,
@@ -119,6 +120,7 @@ pub(crate) fn resolve_depth_stencil_sampled_view(
         ) if has_stencil => Some((vk::ImageAspectFlags::STENCIL, sampling_swizzle)),
         (PixelFormat::D24UnormS8Uint, PixelFormat::X24TypelessG8Uint)
         | (PixelFormat::D32FloatS8X24Uint, PixelFormat::X32TypelessG8X24Uint)
+        | (PixelFormat::D16UnormS8Uint, PixelFormat::X16TypelessG8Uint)
             if has_stencil =>
         {
             Some((vk::ImageAspectFlags::STENCIL, Some(STENCIL_G_SWIZZLE)))

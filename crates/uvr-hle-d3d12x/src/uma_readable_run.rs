@@ -289,6 +289,97 @@ pub(crate) fn probe_readable_runs(
     Ok(runs)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadableByteRun {
+    pub(crate) source: LiveUmaSource,
+    pub(crate) start_offset: usize,
+    pub(crate) len: usize,
+}
+
+pub(crate) fn probe_readable_byte_runs(
+    addr: u64,
+    len: usize,
+    readability: &LiveUmaReadabilityMap<'_>,
+) -> Result<Vec<ReadableByteRun>, D3D12XError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if let Err(err) = validate_range(addr, len) {
+        return match err {
+            GuestMemError::UnreadableMemory => Ok(Vec::new()),
+            other => Err(D3D12XError::from(other)),
+        };
+    }
+    let page_mask = BUFFER_SYNC_PAGE_SIZE - 1;
+    let aligned_start = addr & !page_mask;
+    let lead = usize::try_from(addr - aligned_start).map_err(|_| D3D12XError::InvalidArgument)?;
+    let aligned_len = lead.checked_add(len).ok_or(D3D12XError::OutOfMemory)?;
+    let page_runs = probe_readable_runs(aligned_start, aligned_len, readability)?;
+    let mut byte_runs = Vec::with_capacity(page_runs.len());
+    for run in page_runs {
+        let run_start = run
+            .skipped_pages
+            .checked_mul(BUFFER_SYNC_PAGE_SIZE)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or(D3D12XError::OutOfMemory)?;
+        let run_bytes = run
+            .pages
+            .checked_mul(BUFFER_SYNC_PAGE_SIZE)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or(D3D12XError::OutOfMemory)?;
+        let run_end = run_start.saturating_add(run_bytes).min(aligned_len);
+        let clamped_start = run_start.max(lead);
+        let clamped_end = run_end.min(aligned_len);
+        if clamped_end > clamped_start {
+            byte_runs.push(ReadableByteRun {
+                source: run.source,
+                start_offset: clamped_start - lead,
+                len: clamped_end - clamped_start,
+            });
+        }
+    }
+    Ok(byte_runs)
+}
+
+pub(crate) fn has_any_readable_uma_page(
+    addr: u64,
+    len: usize,
+    readability: &LiveUmaReadabilityMap<'_>,
+) -> Result<bool, D3D12XError> {
+    if len == 0 {
+        return Ok(false);
+    }
+    if let Err(err) = validate_range(addr, len) {
+        return match err {
+            GuestMemError::UnreadableMemory => Ok(false),
+            other => Err(D3D12XError::from(other)),
+        };
+    }
+    let len_u64 = u64::try_from(len).map_err(|_| D3D12XError::OutOfMemory)?;
+    let Some(end) = addr.checked_add(len_u64) else {
+        return Ok(false);
+    };
+    if let Some(page_store_map) = readability.page_store_map() {
+        if !page_store_map.readable_subranges(addr, len_u64).is_empty() {
+            return Ok(true);
+        }
+        let host_candidates = readability.host_candidate_subranges(addr, end)?;
+        if host_candidates.is_empty() {
+            return Ok(false);
+        }
+        if let Some(host_map) = readability.host_vma_map() {
+            return Ok(host_candidates
+                .iter()
+                .any(|&(s, e)| !host_map.readable_subranges(s, e - s).is_empty()));
+        }
+    } else if readability.page_store().is_none()
+        && let Some(host_map) = readability.host_vma_map()
+    {
+        return Ok(!host_map.readable_subranges(addr, len_u64).is_empty());
+    }
+    Ok(!probe_readable_byte_runs(addr, len, readability)?.is_empty())
+}
+
 #[cfg(test)]
 #[path = "tests_uma_readable_run.rs"]
 mod tests;

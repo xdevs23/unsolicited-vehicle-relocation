@@ -346,6 +346,7 @@ fn bindless_submit_skips_bound_only_spans_and_unmap_destroys_bound_only_spans() 
                 ),
             ],
             evict_bound_cap: None,
+            heap_span_room: None,
         },
     );
     assert_eq!(redundant, Vec::new());

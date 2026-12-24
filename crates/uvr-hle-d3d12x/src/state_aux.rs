@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use uvr_gfx_core::{
-    BufferHandle, ContentDigest, GraphicsDevice, ImageHandle, PipelineStateDescriptor,
+    BufferHandle, ContentDigest, GraphicsDevice, ImageHandle, PipelineStateDescriptor, PixelFormat,
     ResourceHeapSetHandle, ResourceHeapSlot, RootArgumentLayout, SamplerDesc, SamplerHeapSetHandle,
     SubmissionTicket,
 };
@@ -146,6 +146,8 @@ pub struct DescriptorHeapState {
     pub decoded_guest_slots: HashMap<u32, CbvSrvUavDescriptor>,
     pub explicit_null_slots: HashSet<u32>,
     pub uav_image_slots: HashMap<u32, u64>,
+    pub uav_image_stencil_slots: HashSet<u32>,
+    pub uav_image_target_counts: BTreeMap<(u64, bool), usize>,
     pub pending_storage_companion_slots: HashSet<u32>,
     pub uav_buffer_slots: HashSet<u32>,
     pub buffer_slots: HashMap<u32, (u64, u64, u64)>,
@@ -159,6 +161,73 @@ pub struct DescriptorHeapState {
     pub raw_heap_shadow_initialized: bool,
     pub raw_heap_wp_epoch: Option<u64>,
     pub last_unresolved_retry_va_gen: u64,
+}
+
+impl DescriptorHeapState {
+    #[must_use]
+    pub(crate) fn new(
+        device_handle: u64,
+        desc: D3D12DescriptorHeapDesc,
+        cpu_start: u64,
+        cpu_end: u64,
+        gpu_start: u64,
+        host_alloc: Option<(u64, u64)>,
+    ) -> Self {
+        Self {
+            meta: ObjectMeta::default(),
+            device_handle,
+            desc,
+            cpu_start,
+            cpu_end,
+            gpu_start,
+            host_alloc,
+            gpu_device: None,
+            gpu_sampler_heap_set: None,
+            synced_samplers: Vec::new(),
+            gpu_resource_heap_set: None,
+            synced_resources: HashMap::new(),
+            buffer_to_synced_slots: HashMap::new(),
+            image_to_synced_slots: HashMap::new(),
+            raw_heap_shadow: Vec::new(),
+            decoded_guest_slots: HashMap::new(),
+            explicit_null_slots: HashSet::new(),
+            uav_image_slots: HashMap::new(),
+            uav_image_stencil_slots: HashSet::new(),
+            uav_image_target_counts: BTreeMap::new(),
+            pending_storage_companion_slots: HashSet::new(),
+            uav_buffer_slots: HashSet::new(),
+            buffer_slots: HashMap::new(),
+            uncovered_raw_uma_slots: HashSet::new(),
+            pending_uma_image_resources: HashSet::new(),
+            dirty_resource_slots: HashSet::new(),
+            pending_unmaterialized_slots: HashSet::new(),
+            unresolved_guest_slots: HashSet::new(),
+            imperfect_tsharp_slots: HashMap::new(),
+            synced_views_generation: None,
+            raw_heap_shadow_initialized: false,
+            raw_heap_wp_epoch: None,
+            last_unresolved_retry_va_gen: 0,
+        }
+    }
+
+    pub(crate) fn uav_image_target(&self, slot_idx: u32) -> Option<(u64, Option<PixelFormat>)> {
+        let &resource_handle = self.uav_image_slots.get(&slot_idx)?;
+        let view = match self.decoded_guest_slots.get(&slot_idx) {
+            Some(CbvSrvUavDescriptor::Image { view, .. }) => *view,
+            _ => None,
+        };
+        Some((resource_handle, view.map(|spec| spec.format)))
+    }
+
+    pub(crate) fn uav_image_targets(
+        &self,
+    ) -> impl Iterator<Item = (u64, Option<PixelFormat>)> + '_ {
+        self.uav_image_target_counts
+            .keys()
+            .map(|&(resource_handle, is_stencil)| {
+                (resource_handle, is_stencil.then_some(PixelFormat::R8Uint))
+            })
+    }
 }
 
 impl Drop for DescriptorHeapState {

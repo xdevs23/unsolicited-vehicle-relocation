@@ -6,7 +6,7 @@ use uvr_gfx_core::{
     ViewportOp,
 };
 
-use crate::cmdlist_com::float_to_u32_clamped;
+use crate::clear_color::float_to_u32_clamped;
 use crate::state::{ObjectTables, RecordedDrawState};
 
 const DEFAULT_MAX_FRAMEBUFFER_DIM: u32 = 16_384;

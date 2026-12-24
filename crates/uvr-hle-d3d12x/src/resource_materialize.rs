@@ -13,7 +13,7 @@ use crate::resource_image::{
     find_and_retain_aliased_buffer, find_compatible_materialized_image, image_desc_from_d3d12,
     map_memory_role, retain_image_ref, sibling_image_usage_flags,
 };
-use crate::resource_image_adopt::{AdoptedImage, adopt_image_backing};
+use crate::resource_image_adopt::{AdoptedImage, adopt_image_backing, attach_image_to_resource};
 use crate::resource_image_upgrade::{
     ImageUpgradePlan, execute_image_upgrade, image_upgrade_hints, resource_needs_image_upgrade,
 };
@@ -21,7 +21,6 @@ pub(crate) use crate::resource_materialize_ops::{
     mark_resource_attachment_usage, materialize_recorded_ops_resources,
 };
 use crate::state::{D3D12XInner, ObjectTables, ResourceBackingFlags};
-use crate::uma_image_sync::mark_cpu_dirty_image;
 
 pub(crate) enum MaterializePlan {
     AlreadyReady,
@@ -150,23 +149,24 @@ fn build_upgrade_plan(
     let Some(target) = image_desc_from_d3d12(&snap.desc, hints) else {
         return MaterializePlan::AlreadyReady;
     };
-    let (copy_old_contents, old_content_version) =
-        tables
-            .devices
-            .get(&snap.device_handle)
-            .map_or((false, 0), |dev| {
-                let gpu_written = dev
-                    .image_sync
-                    .get(&old_image)
-                    .is_some_and(|s| s.gpu_written);
-                let version = dev.depth_aliases.content_version(old_image).unwrap_or(0);
-                (gpu_written, version)
-            });
+    let (copy_old_contents, old_content_version, old_stencil_version) = tables
+        .devices
+        .get(&snap.device_handle)
+        .map_or((false, 0, 0), |dev| {
+            let gpu_written = dev
+                .image_sync
+                .get(&old_image)
+                .is_some_and(|s| s.gpu_written);
+            let version = dev.depth_aliases.content_version(old_image).unwrap_or(0);
+            let stencil_ver = dev.image_tracking.stencil_aliases.dsv_version(old_image);
+            (gpu_written, version, stencil_ver)
+        });
     MaterializePlan::UpgradeImage(ImageUpgradePlan {
         device_handle: snap.device_handle,
         gpu_device: snap.gpu_device,
         old_image,
         old_content_version,
+        old_stencil_version,
         desc: snap.desc,
         hints,
         required_usage: target.usage,
@@ -193,18 +193,13 @@ fn prepare_image_materialization(
     {
         if existing_usage.contains(own_desc.usage) {
             if let Some(retained) = retain_image_ref(tables, snap.device_handle, existing_img) {
-                let mark_dirty = tables
-                    .resources
-                    .get_mut(&resource_handle)
-                    .is_some_and(|res| {
-                        res.gpu_image = Some(retained);
-                        res.gpu_image_usage = existing_usage;
-                        res.backing_flags.take_pending_cpu_image_dirty()
-                    });
-                if mark_dirty {
-                    mark_cpu_dirty_image(tables, snap.device_handle, retained);
-                }
-                mark_resource_heap_slots_dirty(tables, snap.device_handle, resource_handle);
+                attach_image_to_resource(
+                    tables,
+                    snap.device_handle,
+                    resource_handle,
+                    retained,
+                    existing_usage,
+                );
             }
             return MaterializePlan::AlreadyReady;
         }
@@ -360,18 +355,13 @@ fn commit_created_image(
                 );
                 (img, usage, None)
             };
-            let mark_dirty = tables
-                .resources
-                .get_mut(&target.resource_handle)
-                .is_some_and(|r| {
-                    r.gpu_image = Some(installed);
-                    r.gpu_image_usage = installed_usage;
-                    r.backing_flags.take_pending_cpu_image_dirty()
-                });
-            if mark_dirty {
-                mark_cpu_dirty_image(tables, target.device_handle, installed);
-            }
-            mark_resource_heap_slots_dirty(tables, target.device_handle, target.resource_handle);
+            attach_image_to_resource(
+                tables,
+                target.device_handle,
+                target.resource_handle,
+                installed,
+                installed_usage,
+            );
             ImageCommitOutcome::Done { discard }
         }
         BackingCreateOutcome::PermanentFailure => {

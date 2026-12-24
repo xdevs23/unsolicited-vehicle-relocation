@@ -62,6 +62,7 @@ fn setup_raw_uma_table(
     let commit = RawUmaHeapSpanCommit {
         spans: vec![(span, true)],
         evict_bound_cap: None,
+        heap_span_room: None,
     };
     assert_eq!(
         commit_raw_uma_heap_spans_on_tables(&mut tables, dev_handle, commit),

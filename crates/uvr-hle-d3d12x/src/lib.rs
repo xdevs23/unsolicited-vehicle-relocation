@@ -16,6 +16,8 @@ mod buffer_stride_table;
 #[forbid(unsafe_code)]
 mod buffer_sync_state;
 #[forbid(unsafe_code)]
+mod clear_color;
+#[forbid(unsafe_code)]
 mod cmdlist_apply_ops;
 mod cmdlist_bind;
 mod cmdlist_bundle;
@@ -69,6 +71,8 @@ mod global_va_table;
 mod guids;
 mod heap_com;
 #[forbid(unsafe_code)]
+mod image_binding_resolve;
+#[forbid(unsafe_code)]
 mod image_descriptor_access;
 #[forbid(unsafe_code)]
 mod in_flight_writes;
@@ -107,6 +111,8 @@ mod queue_flush;
 mod queue_op;
 #[forbid(unsafe_code)]
 mod queue_ops;
+#[forbid(unsafe_code)]
+mod queue_ops_clear;
 #[forbid(unsafe_code)]
 mod queue_ops_copy;
 #[forbid(unsafe_code)]
@@ -317,6 +323,9 @@ mod tests_raw_uma_bound_fixture;
 mod tests_raw_uma_heap_buffers;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_redirected_images;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_render_pass_batching;
 #[cfg(test)]
 #[forbid(unsafe_code)]
@@ -364,6 +373,9 @@ mod tests_uma_dirty_track;
 mod tests_uma_dirty_track_alias;
 #[cfg(test)]
 #[forbid(unsafe_code)]
+mod tests_uma_image_background;
+#[cfg(test)]
+#[forbid(unsafe_code)]
 mod tests_uma_image_sync;
 #[cfg(test)]
 #[forbid(unsafe_code)]
@@ -380,15 +392,23 @@ mod tests_write_value;
 #[forbid(unsafe_code)]
 mod uma_image_chunks;
 #[forbid(unsafe_code)]
+mod uma_image_detile;
+#[forbid(unsafe_code)]
 mod uma_image_layout;
 #[forbid(unsafe_code)]
 mod uma_image_pack;
+#[forbid(unsafe_code)]
+mod uma_image_source_read;
+#[forbid(unsafe_code)]
+mod uma_image_stream;
 #[forbid(unsafe_code)]
 mod uma_image_subresources;
 #[forbid(unsafe_code)]
 mod uma_image_sync;
 #[forbid(unsafe_code)]
 mod uma_mirror;
+#[forbid(unsafe_code)]
+mod uma_partial_read;
 #[forbid(unsafe_code)]
 mod uma_raw_pack;
 mod uma_read;

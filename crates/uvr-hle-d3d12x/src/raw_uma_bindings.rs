@@ -151,10 +151,10 @@ impl BoundRawUmaSlices {
 
     #[must_use]
     pub(crate) fn into_uncovered(self, pool: &mut RawUmaHeapBufferPool) -> Vec<(u64, u64)> {
+        pool.advance_submit_gen();
         if self.slices.is_empty() {
             return Vec::new();
         }
-        pool.advance_submit_gen();
         let clusters = build_slice_clusters(&self.slices);
         let mut uncovered = Vec::new();
         for cluster in clusters {

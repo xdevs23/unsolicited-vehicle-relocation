@@ -118,6 +118,8 @@ pixel_format_enum! {
         X32TypelessG8X24Uint = 71,
         R24UnormX8Typeless = 72,
         X24TypelessG8Uint = 73,
+        R16UnormX8Typeless = 74,
+        X16TypelessG8Uint = 75,
     }
 }
 
@@ -143,7 +145,9 @@ impl PixelFormat {
             | Self::R32FloatX8X24Typeless
             | Self::X32TypelessG8X24Uint
             | Self::R24UnormX8Typeless
-            | Self::X24TypelessG8Uint => None,
+            | Self::X24TypelessG8Uint
+            | Self::R16UnormX8Typeless
+            | Self::X16TypelessG8Uint => None,
             Self::Rgba32Float | Self::Rgba32Uint | Self::Rgba32Sint => Some(16),
             Self::Rgb32Float | Self::Rgb32Uint | Self::Rgb32Sint => Some(12),
             Self::Rgba16Float
@@ -250,6 +254,14 @@ impl PixelFormat {
     }
 
     #[must_use]
+    pub const fn is_stencil_plane_view(self) -> bool {
+        matches!(
+            self,
+            Self::X32TypelessG8X24Uint | Self::X24TypelessG8Uint | Self::X16TypelessG8Uint
+        )
+    }
+
+    #[must_use]
     pub const fn srgb_unorm_sibling(self) -> Option<Self> {
         match self {
             Self::Rgba8Unorm => Some(Self::Rgba8UnormSrgb),
@@ -296,6 +308,8 @@ mod tests {
             PixelFormat::X32TypelessG8X24Uint,
             PixelFormat::R24UnormX8Typeless,
             PixelFormat::X24TypelessG8Uint,
+            PixelFormat::R16UnormX8Typeless,
+            PixelFormat::X16TypelessG8Uint,
         ]
         .into_iter()
         .enumerate()

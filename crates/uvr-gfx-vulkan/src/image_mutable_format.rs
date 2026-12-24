@@ -232,6 +232,25 @@ const fn extra_normalized_siblings(format: vk::Format) -> &'static [vk::Format] 
     }
 }
 
+#[must_use]
+pub(crate) const fn is_sampled_only_format(format: vk::Format) -> bool {
+    matches!(format, vk::Format::E5B9G9R9_UFLOAT_PACK32)
+}
+
+fn sampled_only_sibling(
+    primary: vk::Format,
+    usage: vk::ImageUsageFlags,
+    query_features: &mut impl FnMut(vk::Format) -> vk::FormatFeatureFlags,
+) -> Option<vk::Format> {
+    let sibling = match primary {
+        vk::Format::R32_UINT => vk::Format::E5B9G9R9_UFLOAT_PACK32,
+        _ => return None,
+    };
+    (usage.contains(vk::ImageUsageFlags::SAMPLED)
+        && query_features(sibling).contains(vk::FormatFeatureFlags::SAMPLED_IMAGE))
+    .then_some(sibling)
+}
+
 fn required_mutable_features(usage: vk::ImageUsageFlags) -> vk::FormatFeatureFlags {
     let mut required_features = vk::FormatFeatureFlags::empty();
     if usage.contains(vk::ImageUsageFlags::SAMPLED) {
@@ -338,7 +357,7 @@ pub(crate) fn select_mutable_view_policy(
         );
     let family = select_bit_compatible_mutable_family(primary, usage, &mut query_features);
     let required_features = required_mutable_features(usage);
-    let extra_norms: Vec<vk::Format> = if required_features.is_empty() {
+    let mut extra_siblings: Vec<vk::Format> = if required_features.is_empty() {
         Vec::new()
     } else {
         extra_normalized_siblings(primary)
@@ -347,6 +366,7 @@ pub(crate) fn select_mutable_view_policy(
             .filter(|&fmt| fmt == primary || query_features(fmt).contains(required_features))
             .collect()
     };
+    extra_siblings.extend(sampled_only_sibling(primary, usage, &mut query_features));
     let policy = match (srgb_sibling, family, supports_atomic_u64) {
         (Some(srgb), Some(family), _) => {
             let srgb_entry = if family.contains(&srgb) {
@@ -354,21 +374,21 @@ pub(crate) fn select_mutable_view_policy(
             } else {
                 srgb
             };
-            if extra_norms.is_empty() {
+            if extra_siblings.is_empty() {
                 MutableViewPolicy::BitCompatibleWithSrgb([
                     family[0], srgb_entry, family[1], family[2],
                 ])
             } else {
                 build_bit_compatible_list(
                     family,
-                    std::iter::once(srgb_entry).chain(extra_norms),
+                    std::iter::once(srgb_entry).chain(extra_siblings),
                     false,
                 )
             }
         }
         (Some(srgb), None, _) => MutableViewPolicy::SrgbSibling(srgb),
         (None, Some(family), atomic_u64) => {
-            if extra_norms.is_empty() {
+            if extra_siblings.is_empty() {
                 if atomic_u64 {
                     MutableViewPolicy::BitCompatibleWithAtomicUint64([
                         family[0],
@@ -380,7 +400,7 @@ pub(crate) fn select_mutable_view_policy(
                     MutableViewPolicy::BitCompatibleFamily(family)
                 }
             } else {
-                build_bit_compatible_list(family, extra_norms, atomic_u64)
+                build_bit_compatible_list(family, extra_siblings, atomic_u64)
             }
         }
         (None, None, true) => MutableViewPolicy::AtomicUint64Only,

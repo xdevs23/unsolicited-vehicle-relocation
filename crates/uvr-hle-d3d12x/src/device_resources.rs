@@ -240,11 +240,18 @@ pub(crate) fn create_placed_uma_resource(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompanionBacking {
+    OwnerMemory,
+    GpuOnly,
+}
+
 pub(crate) fn create_companion_resource(
     services: &D3D12XServices,
     tables: &mut ObjectTables,
     owner_handle: u64,
     desc: D3D12ResourceDesc,
+    backing: CompanionBacking,
 ) -> Result<u64, D3D12XError> {
     let owner = tables
         .resources
@@ -254,7 +261,7 @@ pub(crate) fn create_companion_resource(
         })?;
     let (device_handle, gpu_va, is_uma_backed) =
         (owner.device_handle, owner.gpu_va, owner.is_uma_backed);
-    let placement = if is_uma_backed {
+    let placement = if is_uma_backed && backing == CompanionBacking::OwnerMemory {
         ResourcePlacement::PlacedUma(gpu_va)
     } else {
         ResourcePlacement::PlacedOnHeap(gpu_va)

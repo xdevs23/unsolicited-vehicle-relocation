@@ -24,7 +24,7 @@ use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::resource_heap_sync::refresh_resource_heap_slots;
 use crate::resource_materialize::mark_resource_attachment_usage;
 use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess, RootBindingView};
-use crate::storage_companion::ensure_storage_companion;
+use crate::storage_companion::{CompanionPlane, ensure_storage_companion};
 use crate::tests::direct::DirectTables;
 use crate::tests::ptr_u64;
 use crate::tests::render_present_tests::tex2d_desc;
@@ -351,7 +351,12 @@ fn tsharp_address_shared_by_placed_resources_picks_the_image_it_describes() {
 fn tsharp_on_a_depth_address_keeps_resolving_to_the_depth_owner_after_companion_creation() {
     let mut rig = TrackingRig::new();
     let depth = rig.place(&tex2d_desc(64, 32, D16_UNORM_S8, 0));
-    let companion = ensure_storage_companion(&rig.dt.services, &mut rig.dt.tables, depth);
+    let companion = ensure_storage_companion(
+        &rig.dt.services,
+        &mut rig.dt.tables,
+        depth,
+        CompanionPlane::Depth,
+    );
     assert!(companion.is_some_and(|handle| handle != depth));
     assert_eq!(rig.resolve_tsharp(), Some(depth));
 }

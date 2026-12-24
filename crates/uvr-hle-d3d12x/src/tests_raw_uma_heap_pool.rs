@@ -131,10 +131,13 @@ fn resource_heap_spans_excludes_bound_only_until_upgraded_and_lru_evicts_cold_bo
     assert!(pool.try_insert_with_kind(span(0x40_000, 0x4000, 4), false));
     assert_eq!(pool.bound_only_bytes(), 0xC000);
 
-    let evicted = pool.evict_lru_bound_only(BoundSpanCap::KeepRecentFrames {
-        soft_cap_bytes: 0,
-        vram_share_bytes: u64::MAX,
-    });
+    let evicted = pool.evict_lru_bound_only(
+        BoundSpanCap::KeepRecentFrames {
+            soft_cap_bytes: 0,
+            vram_share_bytes: u64::MAX,
+        },
+        |_| true,
+    );
     assert_eq!(evicted, vec![test_buf(3)]);
     assert_eq!(pool.bound_only_bytes(), 0x8000);
     assert!(pool.resolve(0x30_000, 0x1000).is_none());
@@ -151,7 +154,7 @@ fn resource_heap_spans_excludes_bound_only_until_upgraded_and_lru_evicts_cold_bo
     heap_bufs.sort_unstable_by_key(|b| b.get());
     assert_eq!(heap_bufs, vec![test_buf(1), test_buf(2)]);
 
-    let pressure_evicted = pool.evict_lru_bound_only(BoundSpanCap::KeepCurrentSubmit);
+    let pressure_evicted = pool.evict_lru_bound_only(BoundSpanCap::KeepCurrentSubmit, |_| true);
     assert_eq!(pressure_evicted, vec![test_buf(4)]);
     assert_eq!(pool.bound_only_bytes(), 0);
     assert!(pool.resolve(0x10_000, 0x1000).is_some());

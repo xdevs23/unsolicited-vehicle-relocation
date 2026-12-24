@@ -116,21 +116,19 @@ pub fn resolve_descriptor_bindings_for_images_checked(
     writes: &[DescriptorBindingWrite],
     images: &mut ImageTable,
 ) -> Vec<ResolvedDescriptorBinding> {
-    let mut storage_rejected = false;
+    let mut image_rejected = false;
     let resolved = resolve_descriptor_bindings(
         bundle_bindings,
         writes,
         |image, view, kind, view_kind, component| {
             let compatible =
                 is_image_binding_compatible(images, image, view, kind, view_kind, component);
-            if !compatible && kind == DescriptorBindingKind::StorageTexture {
-                storage_rejected = true;
-            }
+            image_rejected |= !compatible;
             compatible
         },
     );
-    if storage_rejected {
-        images.note_dropped_storage_bindings(bundle_bindings, writes, &resolved);
+    if image_rejected {
+        images.note_dropped_image_bindings(bundle_bindings, writes, &resolved);
     }
     resolved
 }

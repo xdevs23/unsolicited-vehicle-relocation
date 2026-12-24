@@ -11,12 +11,12 @@ use uvr_gfx_core::{
 use crate::abi::{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, descriptor_increment_size};
 use crate::descriptor_mem::{SamplerSlotState, read_heap_slot_sampler};
 use crate::descriptor_table_cache::DescriptorTableCache;
+use crate::image_binding_resolve::resolve_bound_image_with_overlay as resolve_image;
 use crate::queue_ops_draw::DrawTranslateCtx;
 use crate::state::{
     BoundRootView, CbvSrvUavDescriptor, DescriptorHeapState, FixedImageBindings,
     ImageDescriptorAccess, RootViewSource, resource_table_scan_limit, table_scan_limit,
 };
-use crate::storage_companion::resolve_bound_image;
 
 pub(crate) struct WriteCollector {
     pub(crate) writes: Vec<DescriptorBindingWrite>,
@@ -269,7 +269,8 @@ fn resolve_descriptor_resource(
             view,
         } => {
             let is_uav = access == ImageDescriptorAccess::Uav;
-            let (image, view) = resolve_bound_image(ctx.tables, resource_handle, is_uav, view)?;
+            let (image, view) =
+                resolve_image(ctx.tables, resource_handle, is_uav, view, ctx.write_overlay)?;
             let set = if is_uav {
                 STORAGE_IMAGE_SET
             } else {

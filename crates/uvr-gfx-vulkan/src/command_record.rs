@@ -265,6 +265,7 @@ pub fn record_command_ops(
         resource_heaps: args.resource_heaps,
         descriptor_arena: args.descriptor_arena,
         image_exports: args.image_exports,
+        stencil_export_scratch: args.stencil_export_scratch,
         buffers: args.buffers,
         images: args.images,
         pipelines: args.pipelines,

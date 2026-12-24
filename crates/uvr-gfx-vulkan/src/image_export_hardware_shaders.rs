@@ -8,7 +8,7 @@ use super::super::must;
 
 pub(super) const UNORM16_STEP_BITS: u32 = 0x3780_0080;
 
-fn shader_builder() -> Builder {
+pub(super) fn shader_builder() -> Builder {
     let mut builder = Builder::new();
     builder.set_version(1, 5);
     builder.capability(spirv::Capability::Shader);
@@ -16,7 +16,7 @@ fn shader_builder() -> Builder {
     builder
 }
 
-fn stage(stage: ShaderStage, builder: Builder) -> CompiledShaderStage {
+pub(super) fn stage(stage: ShaderStage, builder: Builder) -> CompiledShaderStage {
     CompiledShaderStage {
         stage,
         spirv_words: builder.module().assemble(),

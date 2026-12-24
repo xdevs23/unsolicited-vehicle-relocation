@@ -6,6 +6,7 @@ use uvr_gfx_core::{BufferHandle, ImageHandle, RecordedGpuOp};
 
 use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_SIZE, coalesce_page_ranges};
 use crate::descriptor_table_cache::DescriptorTableCache;
+use crate::image_binding_resolve::ImageWriteOverlay;
 use crate::queue_write_value::PendingValueWrite;
 use crate::raw_uma_bindings::PooledRawUmaBindings;
 use crate::state::{
@@ -59,11 +60,32 @@ pub(crate) struct WrittenResources {
     possible_buffer_pages: BufferPageSet,
     query_value_writes: Vec<(usize, PendingValueWrite)>,
     used_resource_heaps: HashSet<u64>,
-    used_resource_heap_storage_images: HashSet<u64>,
+    write_overlay: ImageWriteOverlay,
 }
 
 impl WrittenResources {
+    pub(crate) fn with_overlay(
+        tables: &ObjectTables,
+        dev_handle: u64,
+        uploaded_images: &[ImageHandle],
+    ) -> Self {
+        let mut write_overlay = ImageWriteOverlay::from_device(tables, dev_handle);
+        for &img in uploaded_images {
+            write_overlay.record_cpu_upload(img);
+        }
+        Self {
+            write_overlay,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn write_overlay(&self) -> &ImageWriteOverlay {
+        &self.write_overlay
+    }
+
     pub(crate) fn push_image(&mut self, img: ImageHandle) {
+        self.write_overlay.record_gpu_write(img);
         if self.seen_images.insert(img) {
             self.images.push(img);
         }
@@ -120,20 +142,32 @@ impl WrittenResources {
         let Some(dev) = tables.devices.get(&dev_handle) else {
             return;
         };
-        if dev.uses_resource_heap_pipeline(bindings.pipeline_digest, bindings.variant) {
-            self.used_resource_heaps.extend([heap_h]);
-            if !self.used_resource_heap_storage_images.contains(&heap_h)
-                && dev
-                    .resolved_pipelines
-                    .get(&(bindings.pipeline_digest, bindings.variant.clone()))
-                    .and_then(|pipe| {
-                        dev.pipeline_uses_resource_heap_storage_images
-                            .get(pipe)
-                            .copied()
-                    })
-                    .unwrap_or(false)
-            {
-                self.used_resource_heap_storage_images.extend([heap_h]);
+        if !dev.uses_resource_heap_pipeline(bindings.pipeline_digest, bindings.variant) {
+            return;
+        }
+        self.used_resource_heaps.extend([heap_h]);
+        let writes_storage = dev
+            .resolved_pipelines
+            .get(&(bindings.pipeline_digest, bindings.variant.clone()))
+            .and_then(|pipe| {
+                dev.pipeline_uses_resource_heap_storage_images
+                    .get(pipe)
+                    .copied()
+            })
+            .unwrap_or(false);
+        if writes_storage
+            && let Some(heap) = tables.descriptor_heaps.get(&heap_h)
+            && heap.device_handle == dev_handle
+        {
+            let mut seen_res = HashSet::new();
+            for (res_handle, view_format) in heap.uav_image_targets() {
+                let target = storage_image_resource(tables, res_handle, view_format);
+                if !seen_res.insert(target) {
+                    continue;
+                }
+                if let Some(img) = tables.resources.get(&target).and_then(|r| r.gpu_image) {
+                    self.push_definite_image(img);
+                }
             }
         }
     }
@@ -143,22 +177,6 @@ impl WrittenResources {
         tables: &ObjectTables,
         dev_handle: u64,
     ) {
-        let mut seen_res = HashSet::new();
-        for heap_h in std::mem::take(&mut self.used_resource_heap_storage_images) {
-            if let Some(heap) = tables.descriptor_heaps.get(&heap_h)
-                && heap.device_handle == dev_handle
-            {
-                for &res_handle in heap.uav_image_slots.values() {
-                    if !seen_res.insert(res_handle) {
-                        continue;
-                    }
-                    let target = storage_image_resource(tables, res_handle);
-                    if let Some(img) = tables.resources.get(&target).and_then(|r| r.gpu_image) {
-                        self.push_definite_image(img);
-                    }
-                }
-            }
-        }
         for heap_h in std::mem::take(&mut self.used_resource_heaps) {
             if let Some(heap) = tables.descriptor_heaps.get(&heap_h)
                 && heap.device_handle == dev_handle
@@ -249,9 +267,10 @@ pub(crate) fn collect_uav_writes(
         CbvSrvUavDescriptor::Image {
             resource_handle,
             access: ImageDescriptorAccess::Uav,
-            ..
+            view,
         } => {
-            let target = storage_image_resource(tables, resource_handle);
+            let target =
+                storage_image_resource(tables, resource_handle, view.map(|spec| spec.format));
             if let Some(img) = tables.resources.get(&target).and_then(|r| r.gpu_image) {
                 written.push_definite_image(img);
             }

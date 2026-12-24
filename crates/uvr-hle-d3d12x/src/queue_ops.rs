@@ -9,8 +9,8 @@ mod pass;
 mod written;
 
 use uvr_gfx_core::{
-    BarrierStage, BufferHandle, DrawIndexedOp, DrawMeshTasksOp, DrawOp, MemoryBarrierOp,
-    RecordedGpuOp,
+    BarrierStage, BufferHandle, DrawIndexedOp, DrawMeshTasksOp, DrawOp, ImageHandle,
+    MemoryBarrierOp, RecordedGpuOp,
 };
 use uvr_runtime_core::PhysicalPageStore;
 
@@ -21,8 +21,10 @@ pub(crate) use self::written::{
 };
 use crate::buffer_stride_table::BufferStrideBatch;
 use crate::descriptor_table_cache::DescriptorTableCache;
+use crate::image_binding_resolve::ImageWriteOverlay;
 use crate::pso_resolve::PendingAsyncPipelines;
-use crate::queue_ops_copy::{translate_clear_or_barrier_op, translate_copy_op};
+use crate::queue_ops_clear::translate_clear_or_barrier_op;
+use crate::queue_ops_copy::translate_copy_op;
 use crate::queue_ops_draw::{DrawEmitOut, DrawTranslateCtx, emit_dispatch_ops, emit_draw_ops};
 use crate::queue_ops_query::QueryStagingView;
 use crate::raw_uma_bindings::PooledRawUmaBindings;
@@ -99,12 +101,17 @@ pub(crate) struct TranslateOpsCtx<'a> {
     pub pooled_raw_uma: &'a PooledRawUmaBindings,
     pub query_staging: Option<QueryStagingView<'a>>,
     pub global_va_table: Option<(BufferHandle, u64)>,
+    pub uploaded_images: &'a [ImageHandle],
     pub live_guest_mem: bool,
     pub pending_async: &'a PendingAsyncPipelines,
 }
 
 impl<'a> TranslateOpsCtx<'a> {
-    fn draw_ctx(self, tables: &'a ObjectTables) -> DrawTranslateCtx<'a> {
+    fn draw_ctx(
+        self,
+        tables: &'a ObjectTables,
+        write_overlay: Option<&'a ImageWriteOverlay>,
+    ) -> DrawTranslateCtx<'a> {
         DrawTranslateCtx {
             tables,
             dev_handle: self.dev_handle,
@@ -112,6 +119,7 @@ impl<'a> TranslateOpsCtx<'a> {
             pooled_raw_uma: self.pooled_raw_uma,
             global_va_table: self.global_va_table,
             live_guest_mem: self.live_guest_mem,
+            write_overlay,
         }
     }
 
@@ -129,7 +137,7 @@ pub(crate) fn translate_recorded_ops(
     stride_batch: &mut BufferStrideBatch,
 ) -> TranslatedOps {
     let mut gpu_ops = Vec::with_capacity(recorded_ops.len());
-    let mut written = WrittenResources::default();
+    let mut written = WrittenResources::with_overlay(tables, tctx.dev_handle, tctx.uploaded_images);
     let mut active_pass: Option<ActiveRenderPass> = None;
     let mut deferred_draws = 0u64;
     for (op_index, op) in recorded_ops.iter().enumerate() {
@@ -144,7 +152,7 @@ pub(crate) fn translate_recorded_ops(
                 gpu_ops: &mut gpu_ops,
             };
             if emit_draw_ops(
-                tctx.draw_ctx(tables),
+                tctx.draw_ctx(tables, Some(written.write_overlay())),
                 op_index,
                 state,
                 draw_cmd,
@@ -193,7 +201,7 @@ pub(crate) fn translate_recorded_ops(
         match op {
             RecordedCmdOp::Dispatch(state) => {
                 if emit_dispatch_ops(
-                    tctx.draw_ctx(tables),
+                    tctx.draw_ctx(tables, Some(written.write_overlay())),
                     desc_cache,
                     state,
                     stride_batch,

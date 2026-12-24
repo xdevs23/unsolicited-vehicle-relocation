@@ -2,6 +2,10 @@
 
 #[path = "queue_alias_heap.rs"]
 mod heap;
+#[path = "queue_stencil_sync.rs"]
+mod stencil;
+#[path = "queue_alias_undo.rs"]
+mod undo;
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,11 +15,13 @@ use uvr_gfx_core::{
 };
 
 use self::heap::{HeapPairedImages, HeapScopeAccess, collect_heap_images};
+use self::stencil::insert_stencil_exports;
+pub(crate) use self::undo::{AliasPlanUndo, undo_alias_plan};
 
-use crate::depth_color_alias::{AliasGroupKey, AliasGroupUndo, DepthColorAliasTracker};
+use crate::depth_color_alias::{AliasGroupKey, DepthColorAliasTracker};
 use crate::state::{DeviceState, ObjectTables};
 
-const WHOLE_IMAGE: ImageSubresourceRange = ImageSubresourceRange {
+pub(crate) const WHOLE_IMAGE: ImageSubresourceRange = ImageSubresourceRange {
     base_mip: 0,
     mip_count: 0,
     base_layer: 0,
@@ -45,7 +51,7 @@ pub(crate) struct AliasSyncPlan {
     pub(crate) has_exports: bool,
     pub(crate) written_images: Vec<ImageHandle>,
     pub(crate) refreshed_images: Vec<ImageHandle>,
-    pub(crate) undo: Vec<AliasGroupUndo>,
+    pub(crate) undo: AliasPlanUndo,
 }
 
 fn axis_covers(base: u32, count: u32, total: u32) -> bool {
@@ -65,7 +71,7 @@ fn region_covers(key: &AliasGroupKey, offset: [u32; 3], extent: [u32; 3]) -> boo
         && extent[1] >= key.height
 }
 
-fn is_draw(op: &RecordedGpuOp) -> bool {
+pub(super) fn is_draw(op: &RecordedGpuOp) -> bool {
     matches!(
         op,
         RecordedGpuOp::Draw(_)
@@ -390,7 +396,7 @@ impl AliasSyncPlanner<'_> {
     }
 }
 
-fn splice_exports(ops: &mut Vec<RecordedGpuOp>, exports: Vec<(usize, ExportImageOp)>) {
+pub(super) fn splice_exports(ops: &mut Vec<RecordedGpuOp>, exports: Vec<(usize, ExportImageOp)>) {
     let mut spliced = Vec::with_capacity(ops.len() + exports.len());
     let mut pending = exports.into_iter().peekable();
     for (idx, op) in std::mem::take(ops).into_iter().enumerate() {
@@ -407,58 +413,64 @@ pub(crate) fn insert_alias_exports(
     dev_handle: u64,
     preuploaded: &[ImageHandle],
     uma_prefix_op_count: usize,
+    stencil_init_clear_count: usize,
     ops: &mut Vec<RecordedGpuOp>,
 ) -> AliasSyncPlan {
-    let Some(mut tracker) = tables
+    let mut has_exports = false;
+    let mut written_images = Vec::new();
+    let mut refreshed_images = Vec::new();
+    let mut depth_undo = Vec::new();
+    let mut init_clear_indices: Vec<usize> =
+        (uma_prefix_op_count..uma_prefix_op_count + stencil_init_clear_count).collect();
+    if let Some(mut tracker) = tables
         .devices
         .get_mut(&dev_handle)
         .filter(|dev| dev.depth_aliases.has_paired_groups())
         .map(|dev| std::mem::take(&mut dev.depth_aliases))
-    else {
-        return AliasSyncPlan::default();
-    };
-    for &image in preuploaded {
-        if tracker.is_in_paired_group(image) {
-            tracker.plan_write(image);
+    {
+        for &image in preuploaded {
+            if tracker.is_in_paired_group(image) {
+                tracker.plan_write(image);
+            }
+        }
+        let mut planner = AliasSyncPlanner {
+            tables,
+            dev_handle,
+            uma_prefix_op_count,
+            tracker: &mut tracker,
+            heap_images: HashMap::new(),
+            exports: Vec::new(),
+            written: UniqueImages::default(),
+            refreshed: UniqueImages::default(),
+        };
+        planner.plan(ops);
+        let exports = planner.exports;
+        written_images = planner.written.ordered;
+        refreshed_images = planner.refreshed.ordered;
+        depth_undo = tracker.finish_plan();
+        if let Some(dev) = tables.devices.get_mut(&dev_handle) {
+            dev.depth_aliases = tracker;
+        }
+        if !exports.is_empty() {
+            has_exports = true;
+            for idx in &mut init_clear_indices {
+                *idx += exports.iter().filter(|&&(at, _)| at <= *idx).count();
+            }
+            splice_exports(ops, exports);
         }
     }
-    let mut planner = AliasSyncPlanner {
-        tables,
-        dev_handle,
-        uma_prefix_op_count,
-        tracker: &mut tracker,
-        heap_images: HashMap::new(),
-        exports: Vec::new(),
-        written: UniqueImages::default(),
-        refreshed: UniqueImages::default(),
-    };
-    planner.plan(ops);
-    let exports = planner.exports;
-    let written_images = planner.written.ordered;
-    let refreshed_images = planner.refreshed.ordered;
-    let undo = tracker.finish_plan();
-    if let Some(dev) = tables.devices.get_mut(&dev_handle) {
-        dev.depth_aliases = tracker;
-    }
-    let has_exports = !exports.is_empty();
-    if has_exports {
-        splice_exports(ops, exports);
-    }
+    let (stencil_exports, stencil_undo) =
+        insert_stencil_exports(tables, dev_handle, &init_clear_indices, ops);
     AliasSyncPlan {
-        has_exports,
+        has_exports: has_exports || stencil_exports,
         written_images,
         refreshed_images,
-        undo,
-    }
-}
-
-pub(crate) fn undo_alias_plan(
-    tables: &mut ObjectTables,
-    dev_handle: u64,
-    undo: Vec<AliasGroupUndo>,
-) {
-    if let Some(dev) = tables.devices.get_mut(&dev_handle) {
-        dev.depth_aliases.undo_plan(undo);
+        undo: AliasPlanUndo {
+            depth: depth_undo,
+            stencil: stencil_undo,
+            claimed_stencil_clears: Vec::new(),
+            reresolve_packed_float_resources: Vec::new(),
+        },
     }
 }
 

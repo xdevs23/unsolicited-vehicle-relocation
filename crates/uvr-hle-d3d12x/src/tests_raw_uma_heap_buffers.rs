@@ -3,7 +3,6 @@
 #[path = "tests_raw_uma_heap_spans.rs"]
 mod spans_tests;
 
-use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -28,8 +27,8 @@ use crate::raw_uma_heap_buffers::{
     commit_raw_uma_heap_spans_on_tables, plan_raw_uma_heap_spans,
 };
 use crate::state::{
-    BundleRootConstantOverlay, DescriptorHeapState, DeviceState, ObjectMeta, ObjectTables,
-    RecordedCmdOp, RecordedDispatchState,
+    BundleRootConstantOverlay, DescriptorHeapState, DeviceState, ObjectTables, RecordedCmdOp,
+    RecordedDispatchState,
 };
 use crate::tests::mock_gfx::{MockGpuHandle, MockGraphicsBackend};
 use crate::tests::render_present_tests::ok_slot;
@@ -46,7 +45,7 @@ fn buffer_handle(raw: u64) -> BufferHandle {
     BufferHandle::new(nz)
 }
 
-fn make_mock_device() -> (MockGpuHandle, Arc<dyn GraphicsDevice>) {
+pub(crate) fn make_mock_device() -> (MockGpuHandle, Arc<dyn GraphicsDevice>) {
     let state = MockGpuHandle::new();
     let backend = MockGraphicsBackend {
         state: state.clone(),
@@ -63,44 +62,19 @@ fn make_mock_device() -> (MockGpuHandle, Arc<dyn GraphicsDevice>) {
 }
 
 pub(crate) fn make_resource_heap(dev_handle: u64, num_descriptors: u32) -> DescriptorHeapState {
-    DescriptorHeapState {
-        meta: ObjectMeta::default(),
-        device_handle: dev_handle,
-        desc: D3D12DescriptorHeapDesc {
+    DescriptorHeapState::new(
+        dev_handle,
+        D3D12DescriptorHeapDesc {
             heap_type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             num_descriptors,
             flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             node_mask: 1,
         },
-        cpu_start: 0x1000_0000,
-        cpu_end: 0x1000_0000 + u64::from(num_descriptors) * 32,
-        gpu_start: 0x2000_0000,
-        host_alloc: None,
-        gpu_device: None,
-        gpu_sampler_heap_set: None,
-        synced_samplers: Vec::new(),
-        gpu_resource_heap_set: None,
-        synced_resources: HashMap::new(),
-        buffer_to_synced_slots: HashMap::new(),
-        image_to_synced_slots: HashMap::new(),
-        raw_heap_shadow: Vec::new(),
-        decoded_guest_slots: HashMap::new(),
-        explicit_null_slots: HashSet::new(),
-        uav_image_slots: HashMap::new(),
-        pending_storage_companion_slots: HashSet::new(),
-        uav_buffer_slots: HashSet::new(),
-        buffer_slots: HashMap::new(),
-        uncovered_raw_uma_slots: HashSet::new(),
-        pending_uma_image_resources: HashSet::new(),
-        dirty_resource_slots: HashSet::new(),
-        pending_unmaterialized_slots: HashSet::new(),
-        unresolved_guest_slots: HashSet::new(),
-        imperfect_tsharp_slots: HashMap::new(),
-        synced_views_generation: None,
-        raw_heap_shadow_initialized: false,
-        raw_heap_wp_epoch: None,
-        last_unresolved_retry_va_gen: 0,
-    }
+        0x1000_0000,
+        0x1000_0000 + u64::from(num_descriptors) * 32,
+        0x2000_0000,
+        None,
+    )
 }
 
 pub(crate) fn make_dispatch_op(
@@ -269,6 +243,7 @@ fn dirty_page_sync_commits_digests_and_uploads_only_modified_page() {
                 true,
             )],
             evict_bound_cap: None,
+            heap_span_room: None,
         },
     );
     assert_eq!(redundant, Vec::new());

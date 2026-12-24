@@ -17,14 +17,40 @@ use crate::image_view_compat::vk_format_component_type;
 use crate::image_views_custom::{ImageViewIncompatibility, ImageViewPlan};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum StorageViewLocation {
+pub(crate) enum ImageViewAccess {
+    Sampled,
+    Storage,
+}
+
+impl ImageViewAccess {
+    const fn from_binding(kind: DescriptorBindingKind) -> Option<Self> {
+        match kind {
+            DescriptorBindingKind::SampledTexture => Some(Self::Sampled),
+            DescriptorBindingKind::StorageTexture => Some(Self::Storage),
+            DescriptorBindingKind::UniformBuffer
+            | DescriptorBindingKind::StorageBuffer
+            | DescriptorBindingKind::Sampler => None,
+        }
+    }
+
+    const fn required_usage(self) -> vk::ImageUsageFlags {
+        match self {
+            Self::Sampled => vk::ImageUsageFlags::SAMPLED,
+            Self::Storage => vk::ImageUsageFlags::STORAGE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ImageViewLocation {
     FixedBinding { set: u32, binding: u32 },
     ResourceHeap,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct DroppedStorageView {
-    location: StorageViewLocation,
+struct DroppedImageView {
+    access: ImageViewAccess,
+    location: ImageViewLocation,
     resource_format: PixelFormat,
     view_format: PixelFormat,
     reason: ImageViewIncompatibility,
@@ -32,7 +58,7 @@ struct DroppedStorageView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct NarrowIntStorageAsFloat {
-    location: StorageViewLocation,
+    location: ImageViewLocation,
     resource_format: PixelFormat,
     view_format: PixelFormat,
     vk_format: vk::Format,
@@ -47,7 +73,7 @@ pub(crate) struct SkippedExport {
 
 #[derive(Default)]
 pub(crate) struct ImageDiagnostics {
-    dropped_storage_views: HashSet<DroppedStorageView>,
+    dropped_views: HashSet<DroppedImageView>,
     narrow_int_storage_as_float: HashSet<NarrowIntStorageAsFloat>,
     skipped_exports: HashSet<SkippedExport>,
 }
@@ -78,7 +104,7 @@ fn effective_view_format(resource_format: PixelFormat, view: Option<ImageViewSpe
 }
 
 fn classify_narrow_int_storage_as_float(
-    location: StorageViewLocation,
+    location: ImageViewLocation,
     resource_format: PixelFormat,
     view: Option<ImageViewSpec>,
     expected_component: Option<ImageComponentType>,
@@ -100,13 +126,13 @@ fn classify_narrow_int_storage_as_float(
 }
 
 impl ImageDiagnostics {
-    fn is_first_dropped_storage_view(&mut self, dropped: DroppedStorageView) -> bool {
-        self.dropped_storage_views.insert(dropped)
+    fn is_first_dropped_view(&mut self, dropped: DroppedImageView) -> bool {
+        self.dropped_views.insert(dropped)
     }
 
     fn record_narrow_int_storage_as_float(
         &mut self,
-        location: StorageViewLocation,
+        location: ImageViewLocation,
         resource_format: PixelFormat,
         view: Option<ImageViewSpec>,
         expected_component: Option<ImageComponentType>,
@@ -126,7 +152,7 @@ impl ImageDiagnostics {
 
     pub(crate) fn log_narrow_int_storage_as_float_once(
         &mut self,
-        location: StorageViewLocation,
+        location: ImageViewLocation,
         resource_format: PixelFormat,
         view: Option<ImageViewSpec>,
         expected_component: Option<ImageComponentType>,
@@ -156,14 +182,15 @@ impl ImageDiagnostics {
     }
 }
 
-pub(crate) fn storage_view_incompatibility(
+pub(crate) fn image_view_incompatibility(
+    access: ImageViewAccess,
     usage: vk::ImageUsageFlags,
     plan: &Result<ImageViewPlan, GfxError>,
 ) -> Option<ImageViewIncompatibility> {
     match plan {
         Ok(ImageViewPlan::Default | ImageViewPlan::Custom(_)) => None,
         Ok(ImageViewPlan::Incompatible(reason)) => Some(*reason),
-        Err(_) if !usage.contains(vk::ImageUsageFlags::STORAGE) => {
+        Err(_) if !usage.contains(access.required_usage()) => {
             Some(ImageViewIncompatibility::MissingUsage)
         }
         Err(GfxError::InvalidImageSubresource { .. }) => {
@@ -180,7 +207,7 @@ impl ImageTable {
     pub(crate) fn get_or_create_storage_view_logged(
         &mut self,
         device: &ash::Device,
-        location: StorageViewLocation,
+        location: ImageViewLocation,
         image: ImageHandle,
         view: Option<ImageViewSpec>,
         expected_component: Option<ImageComponentType>,
@@ -211,9 +238,10 @@ impl ImageTable {
         Ok(Some(vk_view))
     }
 
-    pub(crate) fn note_dropped_storage_view(
+    pub(crate) fn note_dropped_image_view(
         &mut self,
-        location: StorageViewLocation,
+        access: ImageViewAccess,
+        location: ImageViewLocation,
         image: ImageHandle,
         view: Option<ImageViewSpec>,
         expected_component: Option<ImageComponentType>,
@@ -222,37 +250,49 @@ impl ImageTable {
         let Ok(record) = self.get(image) else {
             return;
         };
-        let plan = record.plan_storage_view(image, view, expected_component, expected_view_kind);
-        let Some(reason) = storage_view_incompatibility(record.usage, &plan) else {
+        let plan = match access {
+            ImageViewAccess::Sampled => {
+                record.plan_sampled_view(image, view, expected_component, expected_view_kind)
+            }
+            ImageViewAccess::Storage => {
+                record.plan_storage_view(image, view, expected_component, expected_view_kind)
+            }
+        };
+        let Some(reason) = image_view_incompatibility(access, record.usage, &plan) else {
             return;
         };
         let resource_format = record.pixel_format;
-        let dropped = DroppedStorageView {
+        let dropped = DroppedImageView {
+            access,
             location,
             resource_format,
             view_format: effective_view_format(resource_format, view),
             reason,
         };
-        if self.diagnostics.is_first_dropped_storage_view(dropped) {
+        if self.diagnostics.is_first_dropped_view(dropped) {
             eprintln!(
-                "uvr-gfx-vulkan: storage image binding dropped: location={:?} resource_format={:?} view_format={:?} reason={:?}",
-                dropped.location, dropped.resource_format, dropped.view_format, dropped.reason
+                "uvr-gfx-vulkan: image binding dropped: access={:?} location={:?} resource_format={:?} view_format={:?} reason={:?}",
+                dropped.access,
+                dropped.location,
+                dropped.resource_format,
+                dropped.view_format,
+                dropped.reason
             );
         }
     }
 
-    pub(crate) fn note_dropped_storage_bindings(
+    pub(crate) fn note_dropped_image_bindings(
         &mut self,
         bindings: &[DescriptorBindingSpec],
         writes: &[DescriptorBindingWrite],
         resolved: &[ResolvedDescriptorBinding],
     ) {
         for spec in bindings {
-            if spec.kind != DescriptorBindingKind::StorageTexture
-                || spec.shape != DescriptorBindingShape::Fixed
-            {
+            let Some(access) = ImageViewAccess::from_binding(spec.kind)
+                .filter(|_| spec.shape == DescriptorBindingShape::Fixed)
+            else {
                 continue;
-            }
+            };
             let requested = writes
                 .iter()
                 .rfind(|write| write.set == spec.set && write.binding == spec.binding);
@@ -267,8 +307,9 @@ impl ImageTable {
                     && entry.resource == DescriptorResourceRef::Image { image, view }
             });
             if !is_bound {
-                self.note_dropped_storage_view(
-                    StorageViewLocation::FixedBinding {
+                self.note_dropped_image_view(
+                    access,
+                    ImageViewLocation::FixedBinding {
                         set: spec.set,
                         binding: spec.binding,
                     },

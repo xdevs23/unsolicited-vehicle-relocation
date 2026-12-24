@@ -36,6 +36,7 @@ fn commit_heap_spans(tables: &mut ObjectTables, dev: u64, spans: Vec<RawUmaHeapS
     let commit = RawUmaHeapSpanCommit {
         spans: spans.into_iter().map(|s| (s, true)).collect(),
         evict_bound_cap: None,
+        heap_span_room: None,
     };
     assert_eq!(
         commit_raw_uma_heap_spans_on_tables(tables, dev, commit),

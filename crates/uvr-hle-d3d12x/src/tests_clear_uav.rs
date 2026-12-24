@@ -9,7 +9,7 @@ use uvr_gfx_core::{
 };
 use uvr_runtime_core::{ComDispatcher, CreatedComObject};
 
-use super::{align_buffer_fill_range, uav_float_to_clear_color, uav_uint_to_clear_color};
+use super::align_buffer_fill_range;
 use crate::D3D12XModule;
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD,
@@ -269,29 +269,6 @@ fn aligns_buffer_fill_range_without_escaping_bounds() {
     assert_eq!(align_buffer_fill_range(50, 100, 64), Some((52, 12)));
     assert_eq!(align_buffer_fill_range(0, 3, 64), None);
     assert_eq!(align_buffer_fill_range(64, 16, 64), None);
-}
-
-#[test]
-fn converts_uav_uint_and_float_values_for_unorm_f16_and_integer_formats() {
-    let unorm = uav_uint_to_clear_color(PixelFormat::Rgba8Unorm, [0, 255, 0x101, 512]);
-    assert_eq!(unorm, [0.0, 1.0, 1.0 / 255.0, 0.0]);
-
-    let half = uav_uint_to_clear_color(PixelFormat::Rgba16Float, [0x3C00, 0xBC00, 0x3800, 0x0000]);
-    assert_eq!(half, [1.0, -1.0, 0.5, 0.0]);
-
-    let raw = [0xFFFF_FFFFu32, 0x1234_5678, 0, 7];
-    let uint_bits = uav_uint_to_clear_color(PixelFormat::Rgba32Uint, raw);
-    assert_eq!(uint_bits.map(f32::to_bits), raw);
-
-    let flt_to_uint =
-        uav_float_to_clear_color(PixelFormat::Rgba32Uint, [-5.0, 42.9, 0.0, f32::NAN]);
-    assert_eq!(flt_to_uint.map(f32::to_bits), [0, 42, 0, 0]);
-    let signed_from_float =
-        uav_float_to_clear_color(PixelFormat::Rgba32Sint, [-5.9, 12.1, 0.0, f32::NAN]);
-    assert_eq!(
-        signed_from_float.map(|f| f.to_bits().cast_signed()),
-        [-5, 12, 0, 0]
-    );
 }
 
 #[test]

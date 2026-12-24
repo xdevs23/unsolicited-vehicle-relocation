@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use ash::vk;
 use uvr_gfx_core::{
-    GfxOperation, PipelineTimestampSample, QueueRole, RecordedGpuOp, SubmissionTicket,
+    BufferHandle, GfxOperation, PipelineTimestampSample, QueueRole, RecordedGpuOp, SubmissionTicket,
 };
 
 use crate::allocator::{AllocatorContext, VulkanAllocator};
 use crate::buffer::BufferTable;
 use crate::command_record::{
-    BufferDescriptorLimits, NullDescriptorSupport, RecordCommandArgs, ViewportCountMode,
-    finish_or_reset_timestamps, record_command_ops,
+    BufferDescriptorLimits, NullDescriptorSupport, RecordCommandArgs, RecordedBatchOutcome,
+    ViewportCountMode, finish_or_reset_timestamps, record_command_ops,
 };
 use crate::command_slot_ring::{CommandSlotRing, SlotAcquireContext};
 use crate::command_timestamps::TimestampQueryConfig;
@@ -33,6 +33,7 @@ pub struct SubmitResources<'a> {
     pub sampler_heaps: &'a mut SamplerHeapSetPool,
     pub resource_heaps: &'a mut ResourceHeapSetPool,
     pub mesh_shader: Option<&'a ash::ext::mesh_shader::Device>,
+    pub stencil_export_scratch: Option<BufferHandle>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -43,6 +44,42 @@ pub struct CommandSubmitterConfig {
     pub buffer_descriptor_limits: BufferDescriptorLimits,
     pub sampler_caps: SamplerDeviceCaps,
     pub timestamp_query: TimestampQueryConfig,
+}
+
+fn apply_submitted_outcome(
+    resources: &mut SubmitResources<'_>,
+    outcome: RecordedBatchOutcome,
+    ticket: SubmissionTicket,
+) -> Result<(), VulkanError> {
+    for (handle, layout) in outcome.final_layouts {
+        if let Ok(record) = resources.images.get_mut(handle) {
+            record.current_layout = layout;
+        }
+    }
+    resources
+        .resource_heaps
+        .replace_dirty_heap_images(outcome.dirty_heap_images);
+    for (heap_handle, flushed) in outcome.flushed_pending_heap_images {
+        resources
+            .resource_heaps
+            .clear_pending_layout_images(heap_handle, &flushed);
+    }
+    for handle in outcome.touched_buffers {
+        resources.buffers.record_ticket(handle, ticket);
+    }
+    for handle in outcome.touched_images {
+        resources.images.record_ticket(handle, ticket);
+    }
+    for handle in outcome.touched_sampler_heaps {
+        resources.sampler_heaps.record_ticket(handle, ticket);
+    }
+    for handle in outcome.touched_resource_heaps {
+        resources.resource_heaps.record_ticket(handle, ticket);
+    }
+    resources
+        .pipelines
+        .note_submission(&outcome.touched_pipelines, ticket)?;
+    Ok(())
 }
 
 pub struct CommandSubmitter {
@@ -232,6 +269,7 @@ impl CommandSubmitter {
             resource_heaps: resources.resource_heaps,
             descriptor_arena: &mut slot.descriptor_arena,
             image_exports: &mut self.image_exports,
+            stencil_export_scratch: resources.stencil_export_scratch,
             buffers: resources.buffers,
             images: resources.images,
             pipelines: resources.pipelines,
@@ -252,34 +290,7 @@ impl CommandSubmitter {
         )?;
         slot.in_flight = Some(ticket);
         slot.busy_pending = true;
-        for (handle, layout) in outcome.final_layouts {
-            if let Ok(record) = resources.images.get_mut(handle) {
-                record.current_layout = layout;
-            }
-        }
-        resources
-            .resource_heaps
-            .replace_dirty_heap_images(outcome.dirty_heap_images);
-        for (heap_handle, flushed) in outcome.flushed_pending_heap_images {
-            resources
-                .resource_heaps
-                .clear_pending_layout_images(heap_handle, &flushed);
-        }
-        for handle in outcome.touched_buffers {
-            resources.buffers.record_ticket(handle, ticket);
-        }
-        for handle in outcome.touched_images {
-            resources.images.record_ticket(handle, ticket);
-        }
-        for handle in outcome.touched_sampler_heaps {
-            resources.sampler_heaps.record_ticket(handle, ticket);
-        }
-        for handle in outcome.touched_resource_heaps {
-            resources.resource_heaps.record_ticket(handle, ticket);
-        }
-        resources
-            .pipelines
-            .note_submission(&outcome.touched_pipelines, ticket)?;
+        apply_submitted_outcome(resources, outcome, ticket)?;
         Ok(QueueStep::Done(ticket))
     }
 

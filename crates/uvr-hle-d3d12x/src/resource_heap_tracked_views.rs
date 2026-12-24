@@ -66,6 +66,7 @@ pub(in crate::resource_heap_sync) fn refresh_tracked_views_heap(
         raw_uma_heap_buffers,
         image_sync,
         storage_companions,
+        heap_topology_epoch,
         ..
     } = dev;
     let (desired_valid, desired_nulls) = collect_tracked_view_slots(
@@ -91,6 +92,7 @@ pub(in crate::resource_heap_sync) fn refresh_tracked_views_heap(
         raw_uma_pool: raw_uma_heap_buffers,
         image_sync,
         companions: storage_companions,
+        heap_topology_epoch,
     };
     for slot_idx in stale_slots {
         ctx.clear_decoded_slot(slot_idx, false, false);

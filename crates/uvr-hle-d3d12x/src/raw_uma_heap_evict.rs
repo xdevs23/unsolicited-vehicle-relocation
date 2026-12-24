@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::HashSet;
+
 use uvr_gfx_core::BufferHandle;
 
-use super::{PooledSpan, RawUmaHeapBufferPool, SpanLocator};
+use super::{PooledSpan, RawUmaHeapBufferPool, RawUmaHeapSpan, SpanLocator};
 use crate::buffer_dirty_track::intersect_sorted_ranges;
 use crate::buffer_page_sync::{coalesce_page_ranges, subtract_page_ranges};
 use crate::queue_page_mappings::PageMappingEvent;
@@ -23,6 +25,14 @@ pub(crate) struct RawSpanActivity {
     pub(crate) created: u64,
     pub(crate) evicted_lru: u64,
     pub(crate) evicted_unmap: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EvictionCacheKey {
+    pub(crate) frame: u64,
+    pub(crate) span_epoch: u64,
+    pub(crate) eviction_state_epoch: u64,
+    pub(crate) heap_topology_epoch: u64,
 }
 
 impl PooledSpan {
@@ -74,7 +84,101 @@ impl RawUmaHeapBufferPool {
             )
     }
 
-    fn remove_bound_only(&mut self, locators: &[SpanLocator]) -> Vec<BufferHandle> {
+    pub(crate) fn note_heap_bound(&mut self, heap_handle: u64) -> bool {
+        let frame = self.frame;
+        let len_before = self.heap_bound_frames.len();
+        self.heap_bound_frames
+            .retain(|_, bound| frame.saturating_sub(*bound) < RECENT_FRAME_WINDOW);
+        let pruned = self.heap_bound_frames.len() != len_before;
+        let prev = self.heap_bound_frames.insert(heap_handle, frame);
+        pruned || prev != Some(frame)
+    }
+
+    #[must_use]
+    pub(crate) fn is_heap_recently_bound(&self, heap_handle: u64) -> bool {
+        self.heap_bound_frames
+            .get(&heap_handle)
+            .is_some_and(|&bound| self.frame.saturating_sub(bound) < RECENT_FRAME_WINDOW)
+    }
+
+    #[must_use]
+    pub(crate) fn largest_enclosing_span(&self, inner: &RawUmaHeapSpan) -> Option<RawUmaHeapSpan> {
+        let end = inner.base_va.saturating_add(inner.byte_size);
+        self.spans
+            .range(..=inner.base_va)
+            .next_back()
+            .map(|(_, pooled)| pooled)
+            .into_iter()
+            .chain(self.extra_spans_reaching(inner.base_va, end))
+            .filter(|pooled| {
+                pooled.covers(inner.base_va, end) && pooled.span.byte_size > inner.byte_size
+            })
+            .max_by_key(|pooled| (pooled.span.byte_size, pooled.insert_order))
+            .map(|pooled| pooled.span)
+    }
+
+    #[must_use]
+    pub(crate) fn is_fruitless_eviction_cached(&self, key: EvictionCacheKey) -> bool {
+        matches!(
+            self.fruitless_eviction,
+            Some((cached_key, blocked_submit))
+                if cached_key == key
+                    && blocked_submit.is_none_or(|blocked| self.submit_gen <= blocked)
+        )
+    }
+
+    pub(crate) fn record_fruitless_eviction(
+        &mut self,
+        key: EvictionCacheKey,
+        blocked_by_current_submit: bool,
+    ) {
+        let blocked = blocked_by_current_submit.then_some(self.submit_gen);
+        self.fruitless_eviction = Some((key, blocked));
+    }
+
+    pub(crate) fn evict_unreferenced_heap_spans(
+        &mut self,
+        referenced: &HashSet<BufferHandle>,
+        target_bytes: u64,
+        mut can_evict: impl FnMut(BufferHandle) -> bool,
+    ) -> (Vec<BufferHandle>, bool) {
+        let submit_gen = self.submit_gen;
+        let mut blocked_by_current_submit = false;
+        let mut victims: Vec<(u64, u64, u64, SpanLocator)> = Vec::new();
+        for (locator, pooled) in self.located_spans() {
+            if !pooled.in_resource_heap
+                || referenced.contains(&pooled.span.buffer)
+                || !can_evict(pooled.span.buffer)
+            {
+                continue;
+            }
+            if pooled.last_used_submit >= submit_gen {
+                blocked_by_current_submit = true;
+                continue;
+            }
+            victims.push((
+                pooled.last_used_submit,
+                pooled.insert_order,
+                pooled.span.byte_size,
+                locator,
+            ));
+        }
+        victims.sort_unstable_by_key(|&(used, order, ..)| (used, order));
+        let mut remaining = self.resident_bytes;
+        let mut evicted = Vec::new();
+        for (_, _, bytes, locator) in victims {
+            if remaining <= target_bytes {
+                break;
+            }
+            remaining = remaining.saturating_sub(bytes);
+            evicted.push(locator);
+        }
+        let removed = self.remove_spans(&evicted);
+        self.activity.evicted_lru += u64::try_from(removed.len()).unwrap_or(u64::MAX);
+        (removed, blocked_by_current_submit)
+    }
+
+    fn remove_spans(&mut self, locators: &[SpanLocator]) -> Vec<BufferHandle> {
         let mut removed = Vec::with_capacity(locators.len());
         let extra_before = self.extra_spans.len();
         for &locator in locators {
@@ -84,10 +188,16 @@ impl RawUmaHeapBufferPool {
             };
             if let Some(pooled) = pooled {
                 let bytes = pooled.span.byte_size;
-                self.bound_only_bytes = self.bound_only_bytes.saturating_sub(bytes);
+                if !pooled.in_resource_heap {
+                    self.bound_only_bytes = self.bound_only_bytes.saturating_sub(bytes);
+                }
                 self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
                 removed.push(pooled.span.buffer);
             }
+        }
+        if !removed.is_empty() {
+            self.span_epoch = self.span_epoch.wrapping_add(1);
+            self.fruitless_eviction = None;
         }
         if self.extra_spans.len() != extra_before {
             self.recompute_max_extra_span_bytes();
@@ -96,7 +206,7 @@ impl RawUmaHeapBufferPool {
     }
 
     pub(crate) fn note_remapped(&mut self, events: &[PageMappingEvent]) -> Vec<BufferHandle> {
-        if self.bound_only_bytes == 0 || events.is_empty() {
+        if self.is_empty() || events.is_empty() {
             return Vec::new();
         }
         for &event in events {
@@ -124,15 +234,19 @@ impl RawUmaHeapBufferPool {
         }
         let gone: Vec<SpanLocator> = self
             .located_spans()
-            .filter(|(_, pooled)| !pooled.in_resource_heap && pooled.is_fully_unmapped())
+            .filter(|(_, pooled)| pooled.is_fully_unmapped())
             .map(|(locator, _)| locator)
             .collect();
-        let removed = self.remove_bound_only(&gone);
+        let removed = self.remove_spans(&gone);
         self.activity.evicted_unmap += u64::try_from(removed.len()).unwrap_or(u64::MAX);
         removed
     }
 
-    pub(crate) fn evict_lru_bound_only(&mut self, cap: BoundSpanCap) -> Vec<BufferHandle> {
+    pub(crate) fn evict_lru_bound_only(
+        &mut self,
+        cap: BoundSpanCap,
+        mut can_evict: impl FnMut(BufferHandle) -> bool,
+    ) -> Vec<BufferHandle> {
         let (submit_gen, frame) = (self.submit_gen, self.frame);
         let min_target = match cap {
             BoundSpanCap::KeepRecentFrames {
@@ -146,7 +260,11 @@ impl RawUmaHeapBufferPool {
         }
         let mut victims: Vec<(bool, u64, u64, u64, SpanLocator)> = self
             .located_spans()
-            .filter(|(_, pooled)| !pooled.in_resource_heap && pooled.last_used_submit < submit_gen)
+            .filter(|(_, pooled)| {
+                !pooled.in_resource_heap
+                    && pooled.last_used_submit < submit_gen
+                    && can_evict(pooled.span.buffer)
+            })
             .map(|(locator, pooled)| {
                 (
                     pooled.is_recent(frame),
@@ -179,7 +297,7 @@ impl RawUmaHeapBufferPool {
                 evicted.push(locator);
             }
         }
-        let removed = self.remove_bound_only(&evicted);
+        let removed = self.remove_spans(&evicted);
         self.activity.evicted_lru += u64::try_from(removed.len()).unwrap_or(u64::MAX);
         removed
     }

@@ -202,7 +202,7 @@ pub(crate) fn ok_live(module: &D3D12XModule, obj: CreatedComObject, slot: u16, a
     assert_eq!(res.return_value, HRESULT_S_OK);
 }
 
-pub(super) fn new_guest_buf(len: usize) -> GuestBuffer {
+pub(crate) fn new_guest_buf(len: usize) -> GuestBuffer {
     match GuestBuffer::new_zeroed(len) {
         Ok(buf) => buf,
         Err(err) => panic!("guest buffer allocation failed: {err}"),
@@ -385,7 +385,7 @@ pub(super) fn write_buf_srv_live(
     );
 }
 
-pub(super) fn write_tex_srv_live(
+pub(crate) fn write_tex_srv_live(
     module: &D3D12XModule,
     dev: CreatedComObject,
     res: CreatedComObject,
@@ -395,7 +395,7 @@ pub(super) fn write_tex_srv_live(
     ok_live(module, dev, 18, &[ptr_u64(&raw const res_p), 0, dest_cpu]);
 }
 
-pub(super) fn write_tex_uav_live(
+pub(crate) fn write_tex_uav_live(
     module: &D3D12XModule,
     dev: CreatedComObject,
     res: CreatedComObject,

@@ -59,6 +59,7 @@ struct SlotScanCtx<'a> {
     raw_uma_pool: &'a mut RawUmaHeapBufferPool,
     image_sync: &'a HashMap<ImageHandle, ImageSyncState>,
     companions: &'a StorageCompanionMap,
+    heap_topology_epoch: &'a mut u64,
 }
 
 impl SlotScanCtx<'_> {
@@ -67,6 +68,7 @@ impl SlotScanCtx<'_> {
         slot_idx: u32,
         resource_handle: u64,
         access: ImageDescriptorAccess,
+        view: Option<uvr_gfx_core::ImageViewSpec>,
     ) {
         let res = self.resources.get(&resource_handle);
         let binds_storage = match access {
@@ -75,9 +77,21 @@ impl SlotScanCtx<'_> {
             ImageDescriptorAccess::RawTSharp => res.is_some_and(is_uav_only_raw_storage_resource),
         };
         if binds_storage {
+            let is_stencil = view.is_some_and(|spec| {
+                spec.format == uvr_gfx_core::PixelFormat::R8Uint
+                    || spec.format.is_stencil_plane_view()
+            });
             self.heap
                 .uav_image_slots
                 .extend([(slot_idx, resource_handle)]);
+            if is_stencil {
+                self.heap.uav_image_stencil_slots.extend([slot_idx]);
+            }
+            *self
+                .heap
+                .uav_image_target_counts
+                .entry((resource_handle, is_stencil))
+                .or_insert(0) += 1;
             self.heap.pending_storage_companion_slots.extend([slot_idx]);
         }
         let queue_uma = match access {
@@ -115,6 +129,7 @@ impl SlotScanCtx<'_> {
             }
         }
         clear_slot_secondary_indices(self.heap, slot_idx);
+        *self.heap_topology_epoch = self.heap_topology_epoch.wrapping_add(1);
         if let CbvSrvUavDescriptor::Buffer { is_uav: true, .. }
         | CbvSrvUavDescriptor::RawUmaBuffer { is_uav: true, .. } = desc
         {
@@ -143,8 +158,8 @@ impl SlotScanCtx<'_> {
             CbvSrvUavDescriptor::Image {
                 resource_handle,
                 access,
-                ..
-            } => self.track_image_slot(slot_idx, resource_handle, access),
+                view,
+            } => self.track_image_slot(slot_idx, resource_handle, access, view),
         }
         if let Some(res_h) = descriptor_resource_handle(desc) {
             self.reverse
@@ -169,6 +184,7 @@ impl SlotScanCtx<'_> {
                 remove_resource_reverse_ref(self.reverse, res_h, self.heap_handle, slot_idx);
             }
             clear_slot_secondary_indices(self.heap, slot_idx);
+            *self.heap_topology_epoch = self.heap_topology_epoch.wrapping_add(1);
         }
         let null_changed = if explicit_null {
             self.heap.explicit_null_slots.insert(slot_idx)
@@ -405,6 +421,7 @@ pub(super) fn refresh_live_guest_heap(
         image_sync,
         uma_dirty_tracker,
         storage_companions,
+        heap_topology_epoch,
         ..
     } = dev;
     let max_span = heap.cpu_end.saturating_sub(heap.cpu_start);
@@ -412,7 +429,12 @@ pub(super) fn refresh_live_guest_heap(
     let total_bytes_u64 = desc_span.min(max_span) & !31u64;
     let total_bytes = usize::try_from(total_bytes_u64).map_err(|_| D3D12XError::OutOfMemory)?;
     if total_bytes == 0 {
-        clear_all_decoded_slots(heap_handle, heap, resource_to_heap_slots);
+        clear_all_decoded_slots(
+            heap_handle,
+            heap,
+            resource_to_heap_slots,
+            heap_topology_epoch,
+        );
         return Ok(());
     }
     if !heap.raw_heap_shadow_initialized || heap.raw_heap_shadow.len() != total_bytes {
@@ -421,7 +443,12 @@ pub(super) fn refresh_live_guest_heap(
             .try_reserve_exact(total_bytes)
             .map_err(|_| D3D12XError::OutOfMemory)?;
         heap.raw_heap_shadow.resize(total_bytes, 0);
-        clear_all_decoded_slots(heap_handle, heap, resource_to_heap_slots);
+        clear_all_decoded_slots(
+            heap_handle,
+            heap,
+            resource_to_heap_slots,
+            heap_topology_epoch,
+        );
         heap.raw_heap_shadow_initialized = true;
     }
 
@@ -455,6 +482,7 @@ pub(super) fn refresh_live_guest_heap(
         raw_uma_pool: raw_uma_heap_buffers,
         image_sync,
         companions: storage_companions,
+        heap_topology_epoch,
     };
     ctx.scan_shadow_va_ranges(total_bytes, &scan_ranges)?;
     ctx.heap.raw_heap_wp_epoch = next_epoch;

@@ -29,6 +29,7 @@ use crate::tests::mock_gfx::{MockGpuHandle, MockGpuState, MockGraphicsBackend, T
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 use crate::tests_uma_image_sync_state::release_all;
+use crate::uma_image_stream::BackgroundImageReport;
 use crate::uma_upload_metrics::FlushAttribution;
 
 fn make_ticket(role: QueueRole, point: u64) -> SubmissionTicket {
@@ -156,6 +157,7 @@ fn commit_submitted_state_preserves_newer_same_role_and_added_role_pending_waits
             gpu_written_buffer_pages: Vec::new(),
             global_va_table_reservation: None,
             buffer_stride_table_reservation: None,
+            background_images: BackgroundImageReport::default(),
         },
     );
 
@@ -254,7 +256,9 @@ fn idle_execution() -> PreparedExecution {
         buffer_stride_table_reservation: None,
         obsolete_buffer_stride_buffer: None,
         deferred_draws: 0,
-        alias_undo: Vec::new(),
+        alias_undo: crate::queue_alias_sync::AliasPlanUndo::default(),
+        background_images: BackgroundImageReport::default(),
+        background_image_staged_bytes: 0,
         submission: None,
     }
 }

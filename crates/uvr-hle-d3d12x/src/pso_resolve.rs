@@ -323,7 +323,7 @@ fn apply_resolved_outcomes(
                     resolver.pipeline_sampler_table_slot_limits(outcome.handle);
                 let inline_samplers = resolver.pipeline_inline_samplers(outcome.handle);
                 let usage = ResolvedPipelineUsage::from_resolver(resolver, outcome.handle)
-                    .with_depth_writes(job.descriptor.depth_stencil.flags);
+                    .with_depth_stencil_writes(&job.descriptor.depth_stencil);
                 let workgroup_size = resolver.compute_workgroup_size(outcome.handle);
                 newly_resolved.push(ResolvedPipelineEntry {
                     key: (job.descriptor.pipeline_digest, job.variant.clone()),

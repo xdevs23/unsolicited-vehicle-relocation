@@ -7,10 +7,11 @@ use uvr_gfx_core::{ImageHandle, ImageUsageFlags};
 use super::{AdoptedImage, adopt_image_backing};
 use crate::abi::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 use crate::depth_color_alias::AliasAspect;
+use crate::image_binding_resolve::resolve_bound_image_with_overlay;
 use crate::release::remove_resource;
 use crate::resource_image::{BackingCreateOutcome, ImageCommitOutcome};
 use crate::resource_image_upgrade::{ImageUpgradeCommit, commit_image_upgrade};
-use crate::storage_companion::{ensure_storage_companion, resolve_bound_image};
+use crate::storage_companion::{CompanionPlane, ensure_storage_companion};
 use crate::tests::direct::DirectTables;
 use crate::tests::ptr_u64;
 use crate::tests::render_present_tests::tex2d_desc;
@@ -173,6 +174,7 @@ fn missing_old_holders_image_upgrade_inherits_prior_alias_version() {
             device_handle: rig.dev,
             old_image: old_color,
             old_content_version,
+            old_stencil_version: 0,
             required_usage: ImageUsageFlags::STORAGE,
             copied_gpu_contents: true,
         },
@@ -213,7 +215,12 @@ fn failed_companion_creation_drops_only_uav_binding_and_reverse_map_tracks_owner
     if let Some(res) = rig.dt.tables.resources.get_mut(&depth_res) {
         res.desc.flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     }
-    let companion = ensure_storage_companion(&rig.dt.services, &mut rig.dt.tables, depth_res);
+    let companion = ensure_storage_companion(
+        &rig.dt.services,
+        &mut rig.dt.tables,
+        depth_res,
+        CompanionPlane::Depth,
+    );
     let Some(companion_res) = companion else {
         panic!("companion creation must succeed for valid depth resource");
     };
@@ -225,7 +232,8 @@ fn failed_companion_creation_drops_only_uav_binding_and_reverse_map_tracks_owner
         Some(depth_res)
     );
     assert_eq!(
-        dev.storage_companions.companion_of(depth_res),
+        dev.storage_companions
+            .companion_of(depth_res, CompanionPlane::Depth),
         Some(companion_res)
     );
 
@@ -234,15 +242,20 @@ fn failed_companion_creation_drops_only_uav_binding_and_reverse_map_tracks_owner
         res.desc.width = 0;
     }
     assert_eq!(
-        ensure_storage_companion(&rig.dt.services, &mut rig.dt.tables, broken_res),
+        ensure_storage_companion(
+            &rig.dt.services,
+            &mut rig.dt.tables,
+            broken_res,
+            CompanionPlane::Depth
+        ),
         None
     );
     assert_eq!(
-        resolve_bound_image(&rig.dt.tables, broken_res, true, None),
+        resolve_bound_image_with_overlay(&rig.dt.tables, broken_res, true, None, None),
         None
     );
     assert_eq!(
-        resolve_bound_image(&rig.dt.tables, depth_res, false, None),
+        resolve_bound_image_with_overlay(&rig.dt.tables, depth_res, false, None, None),
         Some((depth_img, None))
     );
 }

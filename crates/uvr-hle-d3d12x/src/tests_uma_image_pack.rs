@@ -9,7 +9,8 @@ use uvr_runtime_core::{
 };
 
 use crate::abi::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12ResourceDesc, DxgiSampleDesc};
-use crate::uma_image_pack::{ImageSourceInput, UmaImageCandidate, pack_uma_image_candidates};
+use crate::tests_uma_image_background::pack_all;
+use crate::uma_image_sync::{ImageSourceInput, UmaImageCandidate};
 
 struct DeterministicXorDetiler {
     recorded_workers: ConsistentCell<Vec<(u32, usize)>>,
@@ -223,6 +224,7 @@ fn pack_tiled_balanced_array_parallelizes_across_subresources() {
         byte_size: must_u64(src.len()),
         cpu_image_dirty: true,
         from_resource_heap_only: false,
+        budget_admitted: None,
         dirty_generation: 7,
         last_digest: None,
         last_subresource_digests: None,
@@ -230,7 +232,7 @@ fn pack_tiled_balanced_array_parallelizes_across_subresources() {
     };
 
     let mut staged = Vec::new();
-    let packed = match pack_uma_image_candidates(&[candidate], Some(&calc), None, &mut staged) {
+    let packed = match pack_all(&[candidate], &calc, None, &mut staged) {
         Ok(p) => p,
         Err(err) => panic!("pack_uma_image_candidates failed: {err:?}"),
     };
@@ -262,6 +264,7 @@ fn pack_tiled_large_mip0_passes_inner_workers_to_band_detiler() {
         byte_size: must_u64(src.len()),
         cpu_image_dirty: true,
         from_resource_heap_only: false,
+        budget_admitted: None,
         dirty_generation: 11,
         last_digest: None,
         last_subresource_digests: None,
@@ -269,7 +272,7 @@ fn pack_tiled_large_mip0_passes_inner_workers_to_band_detiler() {
     };
 
     let mut staged = Vec::new();
-    let packed = match pack_uma_image_candidates(&[candidate], Some(&calc), None, &mut staged) {
+    let packed = match pack_all(&[candidate], &calc, None, &mut staged) {
         Ok(p) => p,
         Err(err) => panic!("pack_uma_image_candidates failed: {err:?}"),
     };
@@ -310,6 +313,7 @@ fn pack_tiled_skips_failing_subresource_without_corrupting_other_candidates() {
                 byte_size: must_u64(bad_src.len()),
                 cpu_image_dirty: true,
                 from_resource_heap_only: false,
+                budget_admitted: None,
                 dirty_generation: 3,
                 last_digest: None,
                 last_subresource_digests: None,
@@ -324,6 +328,7 @@ fn pack_tiled_skips_failing_subresource_without_corrupting_other_candidates() {
                 byte_size: must_u64(good_src.len()),
                 cpu_image_dirty: true,
                 from_resource_heap_only: false,
+                budget_admitted: None,
                 dirty_generation: 9,
                 last_digest: None,
                 last_subresource_digests: None,
@@ -332,7 +337,7 @@ fn pack_tiled_skips_failing_subresource_without_corrupting_other_candidates() {
         ];
 
         let mut staged = vec![0xCCu8; 32];
-        let packed = match pack_uma_image_candidates(&candidates, Some(&calc), None, &mut staged) {
+        let packed = match pack_all(&candidates, &calc, None, &mut staged) {
             Ok(p) => p,
             Err(err) => panic!("pack_uma_image_candidates failed: {err:?}"),
         };

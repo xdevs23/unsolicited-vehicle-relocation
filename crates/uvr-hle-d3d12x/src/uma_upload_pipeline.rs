@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use std::slice;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use uvr_actor::fork_join;
 use uvr_gfx_core::{
-    BufferHandle, GraphicsDevice, MemoryBudgetSnapshot, MemoryPressure, QueueRole, RecordedGpuOp,
-    SubmissionTicket,
+    BufferHandle, GraphicsDevice, ImageHandle, MemoryBudgetSnapshot, MemoryPressure, QueueRole,
+    RecordedGpuOp, SubmissionTicket,
 };
 use uvr_runtime_core::{SubmitStage, SurfaceLayoutCalculator, UmaUploadSource};
 
@@ -18,6 +20,8 @@ use crate::state::D3D12XInner;
 use crate::uma_image_chunks::preupload_overflow_uma_image_chunks;
 use crate::uma_image_layout::PreparedImageLayout;
 use crate::uma_image_pack::pack_uma_image_candidates_prepared;
+use crate::uma_image_source_read::ImagePackContext;
+use crate::uma_image_stream::{BackgroundImageBudget, BackgroundImageReport};
 use crate::uma_image_sync::{
     ImageDigestCommit, ImageUnreadableCommit, PendingImageUpload, UmaImageCandidate,
 };
@@ -33,6 +37,18 @@ pub(crate) struct UmaImagePreuploadResult {
     pub tickets: Vec<SubmissionTicket>,
     pub digest_commits: Vec<ImageDigestCommit>,
     pub unreadable_commits: Vec<ImageUnreadableCommit>,
+    pub background_images: BackgroundImageReport,
+}
+
+impl UmaImagePreuploadResult {
+    #[must_use]
+    pub(crate) fn uploaded_images(&self) -> Vec<ImageHandle> {
+        self.digest_commits
+            .iter()
+            .filter(|commit| commit.uploaded)
+            .map(|commit| commit.image)
+            .collect()
+    }
 }
 
 pub(crate) struct PreparedImageChunk {
@@ -46,6 +62,7 @@ struct PackedChunk {
     uploads: Vec<PendingImageUpload>,
     digest_commits: Vec<ImageDigestCommit>,
     unreadable_commits: Vec<ImageUnreadableCommit>,
+    background_staged_bytes: u64,
 }
 
 #[must_use]
@@ -92,8 +109,11 @@ fn pack_chunk(
         pack_uma_image_candidates_prepared(
             &chunk.candidates,
             &chunk.layouts,
-            req.layout_calc,
-            req.readability.page_store(),
+            &ImagePackContext {
+                layout_calc: req.layout_calc,
+                readability: req.readability,
+                background: req.background,
+            },
             &mut bytes,
         )
     })?;
@@ -107,6 +127,7 @@ fn pack_chunk(
         uploads: packed.uploads,
         digest_commits: packed.digest_commits,
         unreadable_commits: packed.unreadable_commits,
+        background_staged_bytes: packed.background_staged_bytes,
     })
 }
 
@@ -240,6 +261,7 @@ impl Drop for ChunkStagingPool<'_> {
 struct ChunkUploader<'a> {
     inner: &'a D3D12XInner,
     gpu_dev: &'a dyn GraphicsDevice,
+    background: &'a BackgroundImageBudget,
     staging_pool: ChunkStagingPool<'a>,
     slot_idx: usize,
     tickets: Vec<SubmissionTicket>,
@@ -254,6 +276,7 @@ impl ChunkUploader<'_> {
             self.unreadable_commits.extend(packed.unreadable_commits);
             return Ok(());
         }
+        let upload_started = (packed.background_staged_bytes > 0).then(Instant::now);
         let byte_len_u64 =
             u64::try_from(packed.bytes.len()).map_err(|_| D3D12XError::OutOfMemory)?;
         let staging = self
@@ -277,6 +300,16 @@ impl ChunkUploader<'_> {
             .gpu_dev
             .submit_ops(packed.upload_role, &copy_ops, waits)
             .map_err(D3D12XError::from)?;
+        if let Some(started) = upload_started {
+            let scaled = started
+                .elapsed()
+                .as_nanos()
+                .saturating_mul(u128::from(packed.background_staged_bytes.min(byte_len_u64)))
+                / u128::from(byte_len_u64.max(1));
+            self.background.add_elapsed(Duration::from_nanos(
+                u64::try_from(scaled).unwrap_or(u64::MAX),
+            ));
+        }
         self.staging_pool.record_in_flight(self.slot_idx, ticket);
         self.slot_idx ^= 1;
         self.tickets.push(ticket);
@@ -296,6 +329,7 @@ impl ChunkUploader<'_> {
             tickets: dedup_tickets_by_role(self.tickets),
             digest_commits: self.digest_commits,
             unreadable_commits: self.unreadable_commits,
+            background_images: BackgroundImageReport::default(),
         }
     }
 }
@@ -308,6 +342,7 @@ pub(crate) struct ChunkUploadRequest<'a> {
     pub budget: u64,
     pub layout_calc: Option<&'a dyn SurfaceLayoutCalculator>,
     pub readability: &'a LiveUmaReadabilityMap<'a>,
+    pub background: &'a BackgroundImageBudget,
 }
 
 pub(crate) fn run_pipelined_chunk_uploads(
@@ -322,6 +357,7 @@ pub(crate) fn run_pipelined_chunk_uploads(
     let mut uploader = ChunkUploader {
         inner: req.inner,
         gpu_dev: req.gpu_dev,
+        background: req.background,
         staging_pool,
         slot_idx: 0,
         tickets: Vec::with_capacity(chunks.len()),
@@ -380,9 +416,11 @@ fn run_uma_stage(
     let Some(mut snap) = uma_snapshot else {
         return Ok((UmaImagePreuploadResult::default(), None));
     };
-    let preupload =
+    let background = Arc::clone(&snap.background_images);
+    let mut preupload =
         preupload_overflow_uma_image_chunks(inner, dev_handle, role, &mut snap, readability)?;
     let uma_prep = pack_uma_staging(&inner.services, snap, readability)?;
+    preupload.background_images = background.report();
     Ok((preupload, uma_prep))
 }
 
@@ -432,4 +470,4 @@ pub(crate) fn prepare_uma_and_flushes(
 #[cfg(test)]
 #[forbid(unsafe_code)]
 #[path = "tests_uma_upload_pipeline.rs"]
-mod tests;
+pub(crate) mod tests;

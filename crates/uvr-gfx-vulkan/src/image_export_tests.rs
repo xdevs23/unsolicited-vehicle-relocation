@@ -172,3 +172,59 @@ fn incompatible_endpoints_are_rejected_with_the_violated_requirement() {
         assert_eq!(plan(&src, &dst), Err(reason));
     }
 }
+
+#[test]
+fn stencil_transfer_export_plans_both_directions_and_checks_transfer_usage() {
+    let stencil_depth = endpoint(
+        1,
+        vk::Format::D16_UNORM_S8_UINT,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST,
+    );
+    let r8 = endpoint(
+        2,
+        vk::Format::R8_UINT,
+        vk::ImageUsageFlags::STORAGE
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST,
+    );
+    let every_subresource = ImageSubresourceRange {
+        base_mip: 0,
+        mip_count: 3,
+        base_layer: 0,
+        layer_count: 2,
+    };
+    assert_eq!(
+        plan(&stencil_depth, &r8),
+        Ok(ImageExportPlan {
+            src_format: vk::Format::D16_UNORM_S8_UINT,
+            dst_format: vk::Format::R8_UINT,
+            subresource: every_subresource,
+        })
+    );
+    assert_eq!(
+        plan(&r8, &stencil_depth),
+        Ok(ImageExportPlan {
+            src_format: vk::Format::R8_UINT,
+            dst_format: vk::Format::D16_UNORM_S8_UINT,
+            subresource: every_subresource,
+        })
+    );
+    let no_src = ImageExportEndpoint {
+        usage: vk::ImageUsageFlags::TRANSFER_DST,
+        ..r8
+    };
+    assert_eq!(
+        plan(&no_src, &stencil_depth),
+        Err(ImageExportIncompatibility::SourceNotSampleable)
+    );
+    let no_dst = ImageExportEndpoint {
+        usage: vk::ImageUsageFlags::TRANSFER_SRC,
+        ..r8
+    };
+    assert_eq!(
+        plan(&stencil_depth, &no_dst),
+        Err(ImageExportIncompatibility::TargetNotRenderable)
+    );
+}

@@ -83,6 +83,8 @@ pub const fn decode_dxgi_format(raw: u32) -> PixelFormat {
         99 => PixelFormat::Bc7UnormSrgb,
         115 => PixelFormat::B4G4R4A4Unorm,
         118 => PixelFormat::D16UnormS8Uint,
+        119 => PixelFormat::R16UnormX8Typeless,
+        120 => PixelFormat::X16TypelessG8Uint,
         _ => PixelFormat::Unknown,
     }
 }
@@ -164,6 +166,8 @@ pub const fn encode_dxgi_format(format: PixelFormat) -> u32 {
         PixelFormat::Bc7UnormSrgb => 99,
         PixelFormat::B4G4R4A4Unorm => 115,
         PixelFormat::D16UnormS8Uint => 118,
+        PixelFormat::R16UnormX8Typeless => 119,
+        PixelFormat::X16TypelessG8Uint => 120,
     }
 }
 
@@ -330,6 +334,8 @@ mod tests {
             (22, PixelFormat::X32TypelessG8X24Uint),
             (46, PixelFormat::R24UnormX8Typeless),
             (47, PixelFormat::X24TypelessG8Uint),
+            (119, PixelFormat::R16UnormX8Typeless),
+            (120, PixelFormat::X16TypelessG8Uint),
             (65, PixelFormat::A8Unorm),
             (67, PixelFormat::Rgb9E5Ufloat),
             (71, PixelFormat::Bc1Unorm),
