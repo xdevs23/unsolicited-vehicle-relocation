@@ -9,6 +9,7 @@ use crate::lift::LiftContext;
 use crate::lift_bindings::ResourceChoices;
 use crate::lift_dispatch::{dispatch_bindings, dispatch_resource};
 use crate::lift_image::MimgArgs;
+use crate::lift_image_gather_level::{GatherLevelOperands, emit_mimg_gather_level};
 use crate::lift_mimg_operands::{
     read_address_operand, read_address_vector, write_image_channels, write_image_vector,
 };
@@ -19,7 +20,7 @@ pub enum SamplerChoices {
     Table(Vec<u32>),
 }
 
-fn dispatch_texture_and_sampler(
+pub(crate) fn dispatch_texture_and_sampler(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
     args: &MimgArgs<'_>,
@@ -214,6 +215,32 @@ fn resolve_sample_offsets(
     }
 }
 
+fn gathered_component(args: &MimgArgs<'_>) -> u32 {
+    if args.dmask == 0 {
+        0
+    } else {
+        args.dmask.trailing_zeros().min(3)
+    }
+}
+
+const fn gather_operands_are_supported(args: &MimgArgs<'_>, layout: &MimgAddressLayout) -> bool {
+    let is_cube = args.dim & 0x7 == 3;
+    let samples_level = args.op & 0x07 == 4;
+    if args.flags.unorm
+        || args.flags.tfe
+        || args.flags.lwe
+        || layout.bias.is_some()
+        || layout.gradients.is_some()
+    {
+        return false;
+    }
+    if samples_level {
+        layout.level.is_some() && layout.compare.is_none() && !is_cube
+    } else {
+        layout.level.is_none()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct GatherOperands {
     dim: ImageDim,
@@ -230,11 +257,6 @@ fn emit_mimg_gather(
     sampler_choices: &SamplerChoices,
     gather: GatherOperands,
 ) -> Result<(), ShaderError> {
-    let component = if args.dmask == 0 {
-        0
-    } else {
-        args.dmask.trailing_zeros().min(3)
-    };
     let vec4_f32 = IrType::Vector {
         lanes: 4,
         scalar: ScalarType::F32,
@@ -254,7 +276,7 @@ fn emit_mimg_gather(
                     sampler,
                     dim: gather.dim,
                     coords: gather.coords,
-                    component,
+                    component: gathered_component(args),
                     dref: gather.dref,
                     offset: gather.offset,
                 },
@@ -277,10 +299,13 @@ pub fn lift_mimg_sample_or_gather(
     let is_gather = args.op >= 0x40;
     let sub = args.op & 0x07;
     let gather_dim_ok = matches!(dim, ImageDim::D2 | ImageDim::D2Array | ImageDim::Cube);
-    if dim.is_msaa() || (is_gather && (matches!(sub, 1 | 5 | 6) || !gather_dim_ok)) {
+    if dim.is_msaa() || (is_gather && !gather_dim_ok) {
         return Err(args.unsupported(pc));
     }
     let layout = args.address_layout(dim, pc)?;
+    if is_gather && !gather_operands_are_supported(args, &layout) {
+        return Err(args.unsupported(pc));
+    }
     let (sample_offset, gather_offset) =
         resolve_sample_offsets(ctx, *cur_block, args, &layout, dim, is_gather, pc)?;
     let dref = layout.compare.map(|compare| {
@@ -288,6 +313,23 @@ pub fn lift_mimg_sample_or_gather(
     });
     let coords = read_address_vector(ctx, *cur_block, args.vaddrs, layout.coords, ScalarType::F32);
     if is_gather {
+        if let Some(level) = layout.level {
+            let level = read_address_operand(ctx, *cur_block, args.vaddrs, level, ScalarType::F32);
+            return emit_mimg_gather_level(
+                ctx,
+                cur_block,
+                args,
+                texture,
+                sampler_choices,
+                GatherLevelOperands {
+                    dim,
+                    coords,
+                    offset: gather_offset,
+                    level,
+                    component: gathered_component(args),
+                },
+            );
+        }
         return emit_mimg_gather(
             ctx,
             cur_block,

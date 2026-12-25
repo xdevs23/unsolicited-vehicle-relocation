@@ -23,6 +23,13 @@ use crate::mimg_operands::{
 };
 use crate::ssa::RegKey;
 
+#[derive(Clone, Copy)]
+pub struct MimgFlags {
+    pub unorm: bool,
+    pub tfe: bool,
+    pub lwe: bool,
+}
+
 pub struct MimgArgs<'a> {
     pub op: u8,
     pub dmask: u8,
@@ -32,6 +39,7 @@ pub struct MimgArgs<'a> {
     pub srsrc: u8,
     pub ssamp: u8,
     pub r128: bool,
+    pub flags: MimgFlags,
     pub cache: CacheControl,
     pub a16: bool,
     pub data: BufferFormatAccess,
@@ -49,11 +57,13 @@ impl<'a> MimgArgs<'a> {
             srsrc,
             ssamp,
             r128,
+            unorm,
+            tfe,
+            lwe,
             glc,
             dlc,
             a16,
             d16,
-            ..
         } = inst
         else {
             return None;
@@ -67,6 +77,11 @@ impl<'a> MimgArgs<'a> {
             srsrc: *srsrc,
             ssamp: *ssamp,
             r128: *r128,
+            flags: MimgFlags {
+                unorm: *unorm,
+                tfe: *tfe,
+                lwe: *lwe,
+            },
             cache: CacheControl {
                 glc: *glc,
                 dlc: *dlc,

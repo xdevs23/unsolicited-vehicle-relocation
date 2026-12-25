@@ -76,6 +76,39 @@ impl Emitter<'_> {
         }
     }
 
+    pub(crate) fn resolve_query_texture_for_dim(
+        &self,
+        texture_binding: u32,
+        dim: ImageDim,
+    ) -> Result<TextureTarget, ShaderError> {
+        let sampled = self
+            .resources
+            .sampled_textures
+            .get(&texture_binding)
+            .copied();
+        let storage = self
+            .resources
+            .storage_textures
+            .get(&texture_binding)
+            .copied();
+        if sampled.is_none() && storage.is_none() {
+            return Err(self.err(EmissionErrorKind::InvalidBindingIndex {
+                binding_index: texture_binding,
+            }));
+        }
+        match (
+            sampled.filter(|s| s.dim == dim),
+            storage.filter(|st| st.dim == dim),
+        ) {
+            (Some(s), _) => Ok(TextureTarget::Sampled(s)),
+            (None, Some(st)) => Ok(TextureTarget::Storage(st)),
+            (None, None) => Err(ShaderError::InvalidIr {
+                block: self.current_block,
+                reason: IrErrorKind::TypeMismatch,
+            }),
+        }
+    }
+
     fn unpack_u64_texel_to_uvec4(&mut self, raw_u64vec4: Word) -> Result<Word, ShaderError> {
         let u64_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U64);
         let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);

@@ -185,7 +185,7 @@ impl Emitter<'_> {
                 );
             }
         };
-        match self.resolve_texture_for_dim(texture_binding, op_dim)? {
+        match self.resolve_query_texture_for_dim(texture_binding, op_dim)? {
             TextureTarget::Sampled(SampledTextureVar {
                 var, image_ty, dim, ..
             }) => {

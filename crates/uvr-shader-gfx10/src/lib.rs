@@ -80,6 +80,7 @@ mod lift_eval;
 mod lift_exp;
 mod lift_global;
 mod lift_image;
+mod lift_image_gather_level;
 mod lift_image_sample;
 mod lift_index_stride;
 mod lift_lane_spill;
@@ -224,6 +225,8 @@ mod tests_image_descriptor_reaudit;
 mod tests_image_descriptor_words;
 #[cfg(test)]
 mod tests_image_dim;
+#[cfg(test)]
+mod tests_image_gather_level;
 #[cfg(test)]
 mod tests_image_run;
 #[cfg(test)]

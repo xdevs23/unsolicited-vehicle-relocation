@@ -54,7 +54,7 @@ pub fn mimg(op: u8, dmask: u8, dim: u8, vdata: u8, vaddr: u8, srsrc: u8, ssamp: 
     [w0, w1]
 }
 
-fn try_lift_words(stage: ShaderStage, words: &[u32]) -> Result<IrModule, ShaderError> {
+pub fn try_lift_words(stage: ShaderStage, words: &[u32]) -> Result<IrModule, ShaderError> {
     let container = DecodedContainer {
         stage,
         hw_stage: stage,

@@ -166,6 +166,8 @@ pub enum Gfx10InstKind {
         ssamp: u8,
         r128: bool,
         unorm: bool,
+        tfe: bool,
+        lwe: bool,
         glc: bool,
         dlc: bool,
         a16: bool,

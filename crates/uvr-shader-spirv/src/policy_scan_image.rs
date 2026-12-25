@@ -187,14 +187,26 @@ fn match_declared_texture_dim(
     }
 }
 
+#[derive(Clone, Copy)]
+enum AmbiguousTexturePolicy {
+    Reject,
+    PreferSampled,
+}
+
 fn record_fallback_loaded_texture(
     usage: &mut ModuleUsage,
     binding_idx: u32,
     block: BlockId,
     loaded_tex: TextureUsage,
+    ambiguous: AmbiguousTexturePolicy,
 ) -> Result<(), ShaderError> {
     match match_declared_texture_dim(usage, binding_idx, loaded_tex.dim) {
         DeclaredTextureMatch::Unique => Ok(()),
+        DeclaredTextureMatch::Ambiguous
+            if matches!(ambiguous, AmbiguousTexturePolicy::PreferSampled) =>
+        {
+            Ok(())
+        }
         DeclaredTextureMatch::Mismatch | DeclaredTextureMatch::Ambiguous => {
             Err(ShaderError::InvalidIr {
                 block,
@@ -223,6 +235,12 @@ pub(crate) struct HeapStorageWrite {
     pub(crate) key: ResourceHeapStorageKey,
 }
 
+pub(crate) struct HeapSampledUse {
+    pub(crate) index: ValueId,
+    pub(crate) const_val: Option<u64>,
+    pub(crate) dim: ImageDim,
+}
+
 pub(crate) struct HeapLoadedImage {
     pub(crate) index: ValueId,
     pub(crate) uniformity: IndexUniformity,
@@ -241,6 +259,7 @@ pub(crate) struct ImageScanScratch {
     loaded_textures: BTreeMap<u32, Vec<(TextureUsage, BlockId)>>,
     queried_textures: BTreeMap<u32, Vec<(ImageDim, BlockId)>>,
     pub(crate) heap_storage_writes: Vec<HeapStorageWrite>,
+    pub(crate) heap_sampled_uses: Vec<HeapSampledUse>,
     pub(crate) heap_loaded_images: Vec<HeapLoadedImage>,
     pub(crate) heap_queried_images: Vec<HeapQueriedImage>,
 }
@@ -251,6 +270,7 @@ impl ImageScanScratch {
             loaded_textures: BTreeMap::new(),
             queried_textures: BTreeMap::new(),
             heap_storage_writes: Vec::new(),
+            heap_sampled_uses: Vec::new(),
             heap_loaded_images: Vec::new(),
             heap_queried_images: Vec::new(),
         }
@@ -278,7 +298,7 @@ pub(crate) fn scan_image_op(
     op: &IrOp,
     result_type: IrType,
 ) -> Result<bool, ShaderError> {
-    if scan_sample_or_gather(ctx, usage, op, result_type)? {
+    if scan_sample_or_gather(ctx, usage, scratch, op, result_type)? {
         return Ok(true);
     }
     match *op {
@@ -356,7 +376,7 @@ pub(crate) fn scan_image_op(
             sampler,
             dim,
             coords,
-        } => scan_image_query_lod(ctx, usage, texture, sampler, dim, coords),
+        } => scan_image_query_lod(ctx, usage, scratch, texture, sampler, dim, coords),
         _ => scan_storage_image_op(ctx, usage, scratch, op),
     }
 }
@@ -369,7 +389,13 @@ pub(crate) fn finalize_image_usage(
 ) -> Result<(), ShaderError> {
     for (binding_idx, entries) in scratch.loaded_textures {
         for (loaded_tex, block) in entries {
-            record_fallback_loaded_texture(usage, binding_idx, block, loaded_tex)?;
+            record_fallback_loaded_texture(
+                usage,
+                binding_idx,
+                block,
+                loaded_tex,
+                AmbiguousTexturePolicy::Reject,
+            )?;
         }
     }
     for (binding_idx, entries) in scratch.queried_textures {
@@ -384,6 +410,7 @@ pub(crate) fn finalize_image_usage(
                     uses_dref: false,
                     is_atomic: false,
                 },
+                AmbiguousTexturePolicy::PreferSampled,
             )?;
         }
     }
@@ -392,6 +419,7 @@ pub(crate) fn finalize_image_usage(
         const_ints,
         usage,
         &scratch.heap_storage_writes,
+        &scratch.heap_sampled_uses,
         scratch.heap_loaded_images,
         scratch.heap_queried_images,
     );

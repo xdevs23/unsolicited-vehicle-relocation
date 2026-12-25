@@ -14,7 +14,7 @@ const DIM_2D: u8 = 1;
 const DIM_3D: u8 = 2;
 const DIM_2D_ARRAY: u8 = 5;
 
-const fn with_a16([w0, w1]: [u32; 2]) -> [u32; 2] {
+pub(crate) const fn with_a16([w0, w1]: [u32; 2]) -> [u32; 2] {
     [w0, w1 | (1 << 30)]
 }
 
@@ -332,6 +332,8 @@ fn d16_register_effects_cover_every_packed_register() {
         ssamp: 0,
         r128: false,
         unorm: false,
+        tfe: false,
+        lwe: false,
         glc: false,
         dlc: false,
         a16: false,

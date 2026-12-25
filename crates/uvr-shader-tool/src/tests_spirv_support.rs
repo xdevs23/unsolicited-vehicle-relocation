@@ -29,6 +29,9 @@ const SPIRV_DECORATION_NON_UNIFORM: u32 = 5300;
 
 pub const SPIRV_OP_IMAGE_QUERY_SIZE_LOD: u32 = 103;
 pub const SPIRV_OP_IMAGE_QUERY_SIZE: u32 = 104;
+pub const SPIRV_OP_IMAGE_QUERY_LEVELS: u32 = 106;
+pub const SPIRV_OP_IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
+pub const SPIRV_OP_IMAGE_GATHER: u32 = 96;
 pub const SPIRV_OP_SELECT: u32 = 169;
 pub const SPIRV_OP_ARRAY_LENGTH: u32 = 68;
 pub const SPIRV_OP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 345;
@@ -130,6 +133,16 @@ pub fn target_with_features(features: LoweringFeatureFlags) -> LoweringTarget {
 
 pub fn default_target() -> LoweringTarget {
     target_with_features(LoweringFeatureFlags::all())
+}
+
+pub fn targets_with_and_without_16bit() -> [LoweringTarget; 2] {
+    [
+        default_target(),
+        target_with_features(
+            LoweringFeatureFlags::all()
+                - (LoweringFeatureFlags::INT16 | LoweringFeatureFlags::FLOAT16),
+        ),
+    ]
 }
 
 pub fn validate_spirv(words: &[u32]) {

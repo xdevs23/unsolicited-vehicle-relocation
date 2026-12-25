@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use uvr_shader_core::{
-    DecodedContainer, IsaLifterSlot, LoweringFeatureFlags, RESOURCE_HEAP_SAMPLED_IMAGE_SET,
+    DecodedContainer, IsaLifterSlot, RESOURCE_HEAP_SAMPLED_IMAGE_SET,
     RESOURCE_HEAP_STORAGE_BUFFER_SET, RESOURCE_HEAP_STORAGE_IMAGE_SET, RegisterContract,
     ShaderStage, SpirvEmitterSlot, UserSgprContent, UserSgprLayout, UserSgprSlot, WaveSize,
 };
@@ -9,8 +9,8 @@ use uvr_shader_core::{
 use crate::tests_spirv_support::{
     SMEM_SOFFSET_NULL, SOP1_OP_MOV_B32, SOP2_OP_LSHL_B32, SOPP_OP_BRANCH, SOPP_OP_CBRANCH_SCC0,
     SOPP_OP_ENDPGM, SPIRV_OP_ARRAY_LENGTH, SPIRV_OP_IMAGE_QUERY_SIZE,
-    SPIRV_OP_IMAGE_QUERY_SIZE_LOD, count_spirv_opcode, decorated_descriptor_sets, default_target,
-    mubuf_store_dword, smem_soff, sop1, sop2, sopp, target_with_features, v_mov_b32_sgpr,
+    SPIRV_OP_IMAGE_QUERY_SIZE_LOD, count_spirv_opcode, decorated_descriptor_sets,
+    mubuf_store_dword, smem_soff, sop1, sop2, sopp, targets_with_and_without_16bit, v_mov_b32_sgpr,
     v_readfirstlane_b32, validate_spirv, words_to_bytes,
 };
 
@@ -85,16 +85,6 @@ fn container(content: UserSgprContent, words: &[u32]) -> DecodedContainer {
         },
         content_digest: [0x25; 32],
     }
-}
-
-fn targets_with_and_without_16bit() -> [uvr_shader_core::LoweringTarget; 2] {
-    [
-        default_target(),
-        target_with_features(
-            LoweringFeatureFlags::all()
-                - (LoweringFeatureFlags::INT16 | LoweringFeatureFlags::FLOAT16),
-        ),
-    ]
 }
 
 #[test]

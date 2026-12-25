@@ -10,7 +10,7 @@ use uvr_shader_core::{
     SpirvEmitterSlot, optimize_module,
 };
 
-use crate::tests_spirv_support::{default_target, validate_spirv};
+use crate::tests_spirv_support::{targets_with_and_without_16bit, validate_spirv_vulkan13};
 
 const DUMP_DIR_VAR: &str = "UVR_SHADER_DUMP_DIR";
 
@@ -103,10 +103,12 @@ fn check_dumped_compute_shader(path: &Path) -> bool {
         "{} lost too many conditional branches: {optimized_branches}/{lifted_branches}",
         path.display()
     );
-    for module in [&lifted, &optimized] {
-        match emitters[0].emit(module, &default_target()) {
-            Ok(spv) => validate_spirv(&spv.words),
-            Err(err) => panic!("{} did not emit: {err}", path.display()),
+    for target in targets_with_and_without_16bit() {
+        for module in [&lifted, &optimized] {
+            match emitters[0].emit(module, &target) {
+                Ok(spv) => validate_spirv_vulkan13(&spv.words),
+                Err(err) => panic!("{} did not emit: {err}", path.display()),
+            }
         }
     }
     true

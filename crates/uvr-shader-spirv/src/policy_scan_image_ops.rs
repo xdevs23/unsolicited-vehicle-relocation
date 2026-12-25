@@ -13,8 +13,8 @@ use crate::policy_scan::{
 };
 use crate::policy_scan_heap_uav::HeapUavIndex;
 use crate::policy_scan_image::{
-    HeapLoadedImage, HeapQueriedImage, HeapStorageWrite, ImageScanScratch, SampleCheck,
-    coord_lanes_from_type, mismatch, record_resource_heap_image, record_texture_usage,
+    HeapLoadedImage, HeapQueriedImage, HeapSampledUse, HeapStorageWrite, ImageScanScratch,
+    SampleCheck, coord_lanes_from_type, mismatch, record_resource_heap_image, record_texture_usage,
     sampled_scalar_from_type, validate_coord_and_sample,
 };
 
@@ -207,6 +207,7 @@ fn scan_sampler_ref(
 pub(crate) fn scan_image_query_lod(
     ctx: &ScanCtx<'_>,
     usage: &mut ModuleUsage,
+    scratch: &mut ImageScanScratch,
     texture: ResourceRef,
     sampler: SamplerRef,
     dim: ImageDim,
@@ -253,6 +254,11 @@ pub(crate) fn scan_image_query_lod(
                     uses_dref: false,
                 },
             )?;
+            scratch.heap_sampled_uses.push(HeapSampledUse {
+                index,
+                const_val: const_uint_value(ctx.const_ints, index),
+                dim,
+            });
         }
     }
     usage.image_caps.image_query = true;
@@ -263,6 +269,7 @@ pub(crate) fn scan_image_query_lod(
 pub(crate) fn scan_sample_or_gather(
     ctx: &ScanCtx<'_>,
     usage: &mut ModuleUsage,
+    scratch: &mut ImageScanScratch,
     op: &IrOp,
     result_type: IrType,
 ) -> Result<bool, ShaderError> {
@@ -314,6 +321,11 @@ pub(crate) fn scan_sample_or_gather(
                     uses_dref: dref.is_some(),
                 },
             )?;
+            scratch.heap_sampled_uses.push(HeapSampledUse {
+                index,
+                const_val: const_uint_value(ctx.const_ints, index),
+                dim,
+            });
         }
     }
     if let IrOp::ImageSample {
@@ -347,14 +359,23 @@ pub(crate) fn resolve_heap_image_reads(
     const_ints: &BTreeMap<ValueId, (ScalarType, u64)>,
     usage: &mut ModuleUsage,
     writes: &[HeapStorageWrite],
+    sampled_uses: &[HeapSampledUse],
     loaded_images: Vec<HeapLoadedImage>,
     queried_images: Vec<HeapQueriedImage>,
 ) {
     if loaded_images.is_empty() && queried_images.is_empty() {
         return;
     }
-    let uav_index = (!writes.is_empty())
-        .then(|| HeapUavIndex::build(module, const_ints, writes, &loaded_images, &queried_images));
+    let uav_index = (!writes.is_empty()).then(|| {
+        HeapUavIndex::build(
+            module,
+            const_ints,
+            writes,
+            sampled_uses,
+            &loaded_images,
+            &queried_images,
+        )
+    });
     for loaded in loaded_images {
         if let Some(storage_key) = uav_index.as_ref().and_then(|idx| {
             idx.find_matching_key(loaded.index, loaded.dim, Some(loaded.sampled_scalar))
@@ -384,9 +405,13 @@ pub(crate) fn resolve_heap_image_reads(
         }
     }
     for queried in queried_images {
-        if let Some(storage_key) = uav_index
+        let is_sampled = uav_index
             .as_ref()
-            .and_then(|idx| idx.find_matching_key(queried.index, queried.dim, None))
+            .is_some_and(|idx| idx.is_sampled(queried.index, queried.dim));
+        if !is_sampled
+            && let Some(storage_key) = uav_index
+                .as_ref()
+                .and_then(|idx| idx.find_matching_key(queried.index, queried.dim, None))
         {
             usage
                 .resource_heap_storage_images
