@@ -289,3 +289,31 @@ fn bogus_channel_swizzles_and_unswizzled_index_stride_are_rejected() {
         None
     );
 }
+
+#[test]
+fn console_cbv_descriptor_word3_with_stride_16_is_accepted() {
+    let live_cbv = [0x6E69_DC40, 16 << 16, 30, 0x0002_403C];
+    match unresolved(live_cbv) {
+        Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::RawUmaBuffer {
+            gpu_va,
+            size,
+            ..
+        })) => {
+            assert_eq!(gpu_va, 0x6E69_DC40);
+            assert_eq!(size, 480);
+        }
+        other => panic!("expected live CBV to decode, got {other:?}"),
+    }
+    assert!(resolved(live_cbv).is_some());
+
+    let max_cbv = [0x6E69_DC40, 16 << 16, 4096, 0x0002_403C];
+    assert!(unresolved(max_cbv).is_some());
+
+    let oversized_cbv = [0x6E69_DC40, 16 << 16, 4097, 0x0002_403C];
+    assert_eq!(unresolved(oversized_cbv), None);
+    assert_eq!(resolved(oversized_cbv), None);
+
+    let unaligned_cbv = [0x6E69_DC44, 16 << 16, 30, 0x0002_403C];
+    assert_eq!(unresolved(unaligned_cbv), None);
+    assert_eq!(resolved(unaligned_cbv), None);
+}

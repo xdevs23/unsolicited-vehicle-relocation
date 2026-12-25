@@ -22,6 +22,9 @@ const GFX10_BUF_OOB_SELECT_SHIFT: u32 = 28;
 const GFX10_BUF_TYPE_SHIFT: u32 = 30;
 const GFX10_BUF_RESERVED_MASK: u32 = (1 << 27) | (1 << 25) | (0x3 << 19);
 const GFX10_DST_SEL_IDENTITY: u32 = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+const GFX10_CBV_WORD3: u32 = 0x0002_403C;
+const GFX10_CBV_STRIDE_BYTES: u32 = 16;
+const GFX10_CBV_MAX_RECORDS: u32 = 4096;
 const MAX_STRUCTURED_ALIGN_BYTES: u32 = 16;
 
 const fn has_dxgi_numeric(layout: BufferFormatLayout, numeric: BufferNumericFormat) -> bool {
@@ -83,6 +86,11 @@ fn is_creatable_buffer_view(
 ) -> Option<u32> {
     let (layout, numeric) = format.parts()?;
     let texel = texel_bytes(layout);
+    if w3 == GFX10_CBV_WORD3 && stride == GFX10_CBV_STRIDE_BYTES {
+        return gpu_va
+            .is_multiple_of(u64::from(GFX10_CBV_STRIDE_BYTES))
+            .then_some(texel);
+    }
     if !has_dxgi_numeric(layout, numeric) || !has_valid_dst_swizzle(layout, w3) {
         return None;
     }
@@ -99,9 +107,19 @@ fn is_creatable_buffer_view(
     gpu_va.is_multiple_of(u64::from(align)).then_some(texel)
 }
 
-fn view_byte_size(oob_select: u32, num_records: u32, stride: u32, texel: u32) -> Option<u64> {
+fn view_byte_size(
+    oob_select: u32,
+    num_records: u32,
+    stride: u32,
+    texel: u32,
+    is_cbv: bool,
+) -> Option<u64> {
     if num_records == 0 {
         return None;
+    }
+    if is_cbv {
+        return (num_records <= GFX10_CBV_MAX_RECORDS)
+            .then(|| u64::from(num_records) * u64::from(stride));
     }
     let bytes = u64::from(num_records);
     match oob_select {
@@ -174,7 +192,8 @@ pub(super) fn decode_gfx10_buffer_descriptor(
             element,
         }));
     }
-    let byte_size = view_byte_size(oob_select, w2, stride, texel)?;
+    let is_cbv = w3 == GFX10_CBV_WORD3 && stride == GFX10_CBV_STRIDE_BYTES;
+    let byte_size = view_byte_size(oob_select, w2, stride, texel, is_cbv)?;
     let desc = match resolve_va(DescriptorVaQuery::buffer(gpu_va)) {
         Some(target) => CbvSrvUavDescriptor::Buffer {
             resource_handle: target.resource_handle,
