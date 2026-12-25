@@ -237,16 +237,20 @@ impl GatedDevice {
         self.submit_ops_step(&[copy], waits)
     }
 
-    fn submit_ops_step(
+    fn try_submit_ops_step(
         &mut self,
         ops: &[RecordedGpuOp],
         waits: &[SubmissionTicket],
-    ) -> QueueStep<SubmissionTicket> {
+    ) -> Result<QueueStep<SubmissionTicket>, VulkanError> {
         let ctx = self.ctx.allocator_context();
-        let staged_ops = must(
-            crate::depth_copy_stage::stage_cross_format_depth_copies(&ctx, &mut self.memory, ops),
-            "stage depth/stencil copies",
-        );
+        let staged_ops =
+            crate::depth_copy_stage::stage_cross_format_depth_copies(&ctx, &mut self.memory, ops)?;
+        let (staged_ops, compare_commit) = crate::compare_mirror_stage::stage_compare_mirrors(
+            &ctx,
+            &mut self.memory,
+            &self.pipelines,
+            staged_ops,
+        )?;
         let mut resources = SubmitResources {
             allocator: &mut self.memory.allocator,
             buffers: &mut self.memory.buffers,
@@ -256,17 +260,27 @@ impl GatedDevice {
             resource_heaps: &mut self.memory.resource_heaps,
             mesh_shader: None,
             stencil_export_scratch: self.memory.depth_copy_scratch.map(|(handle, _)| handle),
+            compare_mirror_scratch: self.memory.compare_mirror_scratch.map(|(handle, _)| handle),
         };
-        must(
-            self.memory.commands.submit_ops(
-                &ctx,
-                &mut resources,
-                QueueRole::Graphics,
-                staged_ops.as_ref(),
-                waits,
-            ),
-            "submit ops",
-        )
+        let step = self.memory.commands.submit_ops(
+            &ctx,
+            &mut resources,
+            QueueRole::Graphics,
+            staged_ops.as_ref(),
+            waits,
+        )?;
+        if matches!(step, QueueStep::Done(_)) {
+            compare_commit.apply(&mut self.memory.images);
+        }
+        Ok(step)
+    }
+
+    fn submit_ops_step(
+        &mut self,
+        ops: &[RecordedGpuOp],
+        waits: &[SubmissionTicket],
+    ) -> QueueStep<SubmissionTicket> {
+        must(self.try_submit_ops_step(ops, waits), "submit ops")
     }
 
     fn is_completed(&self, ticket: SubmissionTicket) -> bool {
@@ -300,6 +314,12 @@ impl Drop for GatedDevice {
             eprintln!("device_wait_idle failed: {err}");
         }
         self.memory.commands.destroy(device);
+        self.memory.resource_heaps.destroy_all(
+            device,
+            &mut self.memory.buffers,
+            &mut self.memory.images,
+            &mut self.memory.allocator,
+        );
         self.memory
             .images
             .destroy_all(device, &mut self.memory.allocator);

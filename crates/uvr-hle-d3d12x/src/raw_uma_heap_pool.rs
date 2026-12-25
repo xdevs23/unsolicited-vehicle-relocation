@@ -2,6 +2,8 @@
 
 #[path = "raw_uma_heap_evict.rs"]
 mod evict;
+#[path = "raw_uma_pending_copies.rs"]
+mod pending;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -10,6 +12,7 @@ use uvr_gfx_core::{BufferHandle, GpuCapabilities};
 pub(crate) use self::evict::{BoundSpanCap, EvictionCacheKey, RawSpanActivity};
 use crate::buffer_dirty_track::overlaps_sorted;
 use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_SIZE, coalesce_page_ranges};
+use crate::raw_uma_heap_buffers::PendingSpanCopy;
 use crate::uma_image_chunks::uma_image_chunk_budget_bytes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -19,8 +22,19 @@ pub(crate) struct RawUmaHeapSpan {
     pub buffer: BufferHandle,
 }
 
+#[derive(Clone)]
+pub(crate) struct OverlappingSpanMeta {
+    pub span: RawUmaHeapSpan,
+    pub insert_order: u64,
+    pub in_resource_heap: bool,
+    pub created_global_va_epoch: u64,
+    pub unmapped: Vec<(u64, u64)>,
+}
+
 struct PooledSpan {
     insert_order: u64,
+    gpu_write_seq: u64,
+    created_global_va_epoch: u64,
     last_used_submit: u64,
     last_used_frame: u64,
     in_resource_heap: bool,
@@ -35,6 +49,14 @@ impl PooledSpan {
 
     const fn covers(&self, start: u64, end: u64) -> bool {
         start >= self.span.base_va && end <= self.end()
+    }
+
+    const fn cover_rank(&self) -> (u64, u64) {
+        if self.gpu_write_seq > 0 {
+            (self.gpu_write_seq, self.insert_order)
+        } else {
+            (0, u64::MAX - self.insert_order)
+        }
     }
 }
 
@@ -60,12 +82,19 @@ pub(crate) struct RawUmaHeapBufferPool {
     span_epoch: u64,
     eviction_state_epoch: u64,
     fruitless_eviction: Option<(EvictionCacheKey, Option<u64>)>,
+    pending_span_copies: Vec<PendingSpanCopy>,
+    deferred_retired_buffers: Vec<BufferHandle>,
 }
 
 impl RawUmaHeapBufferPool {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.spans.is_empty() && self.extra_spans.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn has_overlapping_spans(&self) -> bool {
+        !self.extra_spans.is_empty()
     }
 
     #[must_use]
@@ -122,7 +151,7 @@ impl RawUmaHeapBufferPool {
             .range(..=gpu_va)
             .next_back()
             .filter(|(_, pooled)| pooled.covers(gpu_va, end))
-            .map(|(&k, pooled)| (pooled.insert_order, SpanLocator::Primary(k)));
+            .map(|(&k, pooled)| (pooled.cover_rank(), SpanLocator::Primary(k)));
         let max_bytes = self.max_extra_span_bytes;
         let extra = self
             .extra_spans
@@ -130,11 +159,11 @@ impl RawUmaHeapBufferPool {
             .rev()
             .take_while(|(_, pooled)| pooled.span.base_va.saturating_add(max_bytes) > gpu_va)
             .filter(|(_, pooled)| pooled.covers(gpu_va, end))
-            .map(|(&k, pooled)| (pooled.insert_order, SpanLocator::Extra(k)));
+            .map(|(&k, pooled)| (pooled.cover_rank(), SpanLocator::Extra(k)));
         primary
             .into_iter()
             .chain(extra)
-            .min_by_key(|&(order, _)| order)
+            .max_by_key(|&(rank, _)| rank)
             .map(|(_, loc)| loc)
     }
 
@@ -158,7 +187,7 @@ impl RawUmaHeapBufferPool {
             .into_iter()
             .chain(self.extra_spans_reaching(gpu_va, end))
             .filter(|pooled| pooled.covers(gpu_va, end))
-            .min_by_key(|pooled| pooled.insert_order)
+            .max_by_key(|pooled| pooled.cover_rank())
             .map(|pooled| pooled.span)
     }
 
@@ -222,6 +251,15 @@ impl RawUmaHeapBufferPool {
         span: RawUmaHeapSpan,
         in_resource_heap: bool,
     ) -> bool {
+        self.try_insert_with_kind_at_epoch(span, in_resource_heap, 0)
+    }
+
+    pub(crate) fn try_insert_with_kind_at_epoch(
+        &mut self,
+        span: RawUmaHeapSpan,
+        in_resource_heap: bool,
+        created_global_va_epoch: u64,
+    ) -> bool {
         if span.base_va == 0
             || !span.base_va.is_multiple_of(BUFFER_SYNC_PAGE_SIZE)
             || span.byte_size == 0
@@ -238,6 +276,8 @@ impl RawUmaHeapBufferPool {
         self.next_insert_order += 1;
         let pooled = PooledSpan {
             insert_order,
+            gpu_write_seq: 0,
+            created_global_va_epoch,
             last_used_submit: self.submit_gen,
             last_used_frame: self.frame,
             in_resource_heap,
@@ -332,10 +372,13 @@ impl RawUmaHeapBufferPool {
         self.span_epoch = self.span_epoch.wrapping_add(1);
         self.fruitless_eviction = None;
         self.by_buffer.clear();
+        self.pending_span_copies.clear();
+        let retired = std::mem::take(&mut self.deferred_retired_buffers);
         std::mem::take(&mut self.spans)
             .into_values()
             .chain(std::mem::take(&mut self.extra_spans).into_values())
             .map(|pooled| pooled.span.buffer)
+            .chain(retired)
             .collect()
     }
 }

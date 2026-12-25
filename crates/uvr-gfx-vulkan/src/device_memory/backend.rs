@@ -15,6 +15,7 @@ use super::{
 };
 use crate::allocator::AllocatorContext;
 use crate::command_pool::SubmitResources;
+use crate::compare_mirror_stage::stage_compare_mirrors;
 use crate::depth_copy_stage::stage_cross_format_depth_copies;
 use crate::error::VulkanError;
 use crate::pipeline_table::PipelineTable;
@@ -328,6 +329,8 @@ impl MemoryBackend for VulkanMemoryBackend {
     ) -> MemoryOpOutcome<SubmitStepOutcome> {
         self.run_with_pressure(|ctx, subsystem| {
             let staged_ops = stage_cross_format_depth_copies(ctx, subsystem, &ops)?;
+            let (staged_ops, compare_commit) =
+                stage_compare_mirrors(ctx, subsystem, pipelines, staged_ops)?;
             let mut resources = SubmitResources {
                 allocator: &mut subsystem.allocator,
                 buffers: &mut subsystem.buffers,
@@ -337,6 +340,7 @@ impl MemoryBackend for VulkanMemoryBackend {
                 resource_heaps: &mut subsystem.resource_heaps,
                 mesh_shader,
                 stencil_export_scratch: subsystem.depth_copy_scratch.map(|(handle, _)| handle),
+                compare_mirror_scratch: subsystem.compare_mirror_scratch.map(|(handle, _)| handle),
             };
             match subsystem.commands.submit_ops(
                 ctx,
@@ -345,7 +349,10 @@ impl MemoryBackend for VulkanMemoryBackend {
                 staged_ops.as_ref(),
                 &wait_tickets,
             )? {
-                QueueStep::Done(ticket) => Ok(SubmitStepOutcome::Done(ticket)),
+                QueueStep::Done(ticket) => {
+                    compare_commit.apply(&mut subsystem.images);
+                    Ok(SubmitStepOutcome::Done(ticket))
+                }
                 QueueStep::Wait(ticket) => Ok(SubmitStepOutcome::Wait {
                     ticket,
                     ops,
@@ -422,6 +429,7 @@ impl MemoryBackend for VulkanMemoryBackend {
                 }
             }
             subsystem.depth_copy_scratch = None;
+            subsystem.compare_mirror_scratch = None;
             subsystem.sampler_heaps.destroy_all(&self.context.device);
             subsystem.resource_heaps.destroy_all(
                 &self.context.device,
@@ -443,3 +451,7 @@ impl MemoryBackend for VulkanMemoryBackend {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "compare_rollback_hardware_tests.rs"]
+mod compare_rollback_hardware_tests;

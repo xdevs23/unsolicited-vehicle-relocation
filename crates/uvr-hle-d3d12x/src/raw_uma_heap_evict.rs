@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use uvr_gfx_core::BufferHandle;
 
-use super::{PooledSpan, RawUmaHeapBufferPool, RawUmaHeapSpan, SpanLocator};
+use super::{OverlappingSpanMeta, PooledSpan, RawUmaHeapBufferPool, RawUmaHeapSpan, SpanLocator};
 use crate::buffer_dirty_track::intersect_sorted_ranges;
 use crate::buffer_page_sync::{coalesce_page_ranges, subtract_page_ranges};
 use crate::queue_page_mappings::PageMappingEvent;
@@ -173,8 +173,9 @@ impl RawUmaHeapBufferPool {
             remaining = remaining.saturating_sub(bytes);
             evicted.push(locator);
         }
-        let removed = self.remove_spans(&evicted);
+        let mut removed = self.remove_spans(&evicted);
         self.activity.evicted_lru += u64::try_from(removed.len()).unwrap_or(u64::MAX);
+        removed.extend(self.prune_pending_copies_for(&removed));
         (removed, blocked_by_current_submit)
     }
 
@@ -238,8 +239,9 @@ impl RawUmaHeapBufferPool {
             .filter(|(_, pooled)| pooled.is_fully_unmapped())
             .map(|(locator, _)| locator)
             .collect();
-        let removed = self.remove_spans(&gone);
+        let mut removed = self.remove_spans(&gone);
         self.activity.evicted_unmap += u64::try_from(removed.len()).unwrap_or(u64::MAX);
+        removed.extend(self.prune_pending_copies_for(&removed));
         removed
     }
 
@@ -305,9 +307,107 @@ impl RawUmaHeapBufferPool {
                 evicted.push(locator);
             }
         }
-        let removed = self.remove_spans(&evicted);
+        let mut removed = self.remove_spans(&evicted);
         self.activity.evicted_lru += u64::try_from(removed.len()).unwrap_or(u64::MAX);
+        removed.extend(self.prune_pending_copies_for(&removed));
         removed
+    }
+
+    pub(crate) fn note_gpu_write_seq(&mut self, buffer: BufferHandle, write_seq: u64) {
+        if write_seq == 0 {
+            return;
+        }
+        let Some(span) = self.by_buffer.get(&buffer).copied() else {
+            return;
+        };
+        if let Some(pooled) = self.spans.get_mut(&span.base_va)
+            && pooled.span.buffer == buffer
+        {
+            pooled.gpu_write_seq = pooled.gpu_write_seq.max(write_seq);
+            return;
+        }
+        for (_, pooled) in self
+            .extra_spans
+            .range_mut((span.base_va, 0)..=(span.base_va, u64::MAX))
+        {
+            if pooled.span.buffer == buffer {
+                pooled.gpu_write_seq = pooled.gpu_write_seq.max(write_seq);
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn sync_gpu_write_seq(&mut self, buffer: BufferHandle, write_seq: u64) {
+        let Some(span) = self.by_buffer.get(&buffer).copied() else {
+            return;
+        };
+        if let Some(pooled) = self.spans.get_mut(&span.base_va)
+            && pooled.span.buffer == buffer
+        {
+            pooled.gpu_write_seq = write_seq;
+            return;
+        }
+        for (_, pooled) in self
+            .extra_spans
+            .range_mut((span.base_va, 0)..=(span.base_va, u64::MAX))
+        {
+            if pooled.span.buffer == buffer {
+                pooled.gpu_write_seq = write_seq;
+                return;
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn overlapping_meta(&self, start: u64, end: u64) -> Vec<OverlappingSpanMeta> {
+        if start >= end {
+            return Vec::new();
+        }
+        let to_meta = |pooled: &PooledSpan| OverlappingSpanMeta {
+            span: pooled.span,
+            insert_order: pooled.insert_order,
+            in_resource_heap: pooled.in_resource_heap,
+            created_global_va_epoch: pooled.created_global_va_epoch,
+            unmapped: pooled.unmapped.clone(),
+        };
+        let mut out = Vec::new();
+        if let Some((_, pooled)) = self.spans.range(..start).next_back()
+            && pooled.end() > start
+        {
+            out.push(to_meta(pooled));
+        }
+        for (_, pooled) in self.spans.range(start..end) {
+            out.push(to_meta(pooled));
+        }
+        for pooled in self.extra_spans_reaching(start, end) {
+            out.push(to_meta(pooled));
+        }
+        out
+    }
+
+    pub(crate) fn remove_by_buffers(&mut self, buffers: &[BufferHandle]) -> Vec<BufferHandle> {
+        let mut locators = Vec::with_capacity(buffers.len());
+        for &buffer in buffers {
+            let Some(span) = self.by_buffer.get(&buffer).copied() else {
+                continue;
+            };
+            if self
+                .spans
+                .get(&span.base_va)
+                .is_some_and(|pooled| pooled.span.buffer == buffer)
+            {
+                locators.push(SpanLocator::Primary(span.base_va));
+                continue;
+            }
+            if let Some((&key, _)) = self
+                .extra_spans
+                .range((span.base_va, 0)..=(span.base_va, u64::MAX))
+                .find(|(_, pooled)| pooled.span.buffer == buffer)
+            {
+                locators.push(SpanLocator::Extra(key));
+            }
+        }
+        self.remove_spans(&locators)
     }
 }
 

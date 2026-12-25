@@ -2,24 +2,24 @@
 
 #[path = "buffer_diverged_pages.rs"]
 mod diverged;
+#[path = "page_digest_table.rs"]
+mod page_digests;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use uvr_gfx_core::BufferHandle;
 
 pub(crate) use self::diverged::{
-    DivergedPageRange, intersect_diverged_with_ranges, merge_diverged_ranges,
+    DivergedPageRange, intersect_diverged_with_ranges, merge_diverged_batch, merge_diverged_ranges,
     snapshot_missing_guest_digests, subtract_diverged_ranges,
 };
+use self::page_digests::PageDigest;
+pub(crate) use self::page_digests::PageDigestTable;
 use crate::buffer_dirty_track::{
     ArmedPageSpan, RemappedPageSpan, is_page_remapped_since, overlaps_sorted,
     punch_out_armed_spans, update_remapped_spans,
 };
 use crate::buffer_page_sync::{BufferPageDigestCommit, coalesce_page_ranges, subtract_page_ranges};
-use crate::state::evict_map_key;
-
-type PageDigests = HashMap<u64, [u8; 32]>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BufferUnreadableCommit {
@@ -63,9 +63,11 @@ pub struct BufferSyncState {
     pub dirty_generation: u64,
     pub remap_seq: u64,
     pub remapped_runs: Vec<RemappedPageSpan>,
-    pub page_digests: Arc<PageDigests>,
+    pub page_digests: PageDigestTable,
     pub armed_runs: Arc<Vec<ArmedPageSpan>>,
     pub gpu_diverged_pages: Vec<DivergedPageRange>,
+    pub global_va_write_epoch: u64,
+    pub global_va_write_seq: u64,
     pub global_va_clean_epoch: u64,
     pub global_va_clean_pages: Vec<(u64, u64)>,
     pub unreadable: UnreadablePages,
@@ -74,35 +76,6 @@ pub struct BufferSyncState {
 fn forget_pages(pages: &mut Vec<(u64, u64)>, forgotten: &[(u64, u64)]) {
     if !pages.is_empty() && !forgotten.is_empty() {
         *pages = subtract_page_ranges(pages, forgotten);
-    }
-}
-
-fn evict_page_digests(digests: &mut Arc<PageDigests>, page_ranges: &[(u64, u64)]) {
-    if digests.is_empty() || page_ranges.is_empty() {
-        return;
-    }
-    let total_pages: u64 = page_ranges.iter().fold(0u64, |total, &(start, end)| {
-        total.saturating_add(end.saturating_sub(start))
-    });
-    let digest_count = u64::try_from(digests.len()).unwrap_or(u64::MAX);
-    let evicted: Vec<u64> = if total_pages <= digest_count {
-        page_ranges
-            .iter()
-            .flat_map(|&(start, end)| start..end)
-            .filter(|page| digests.contains_key(page))
-            .collect()
-    } else {
-        digests
-            .keys()
-            .copied()
-            .filter(|&page| overlaps_sorted(page_ranges, page, page.saturating_add(1)))
-            .collect()
-    };
-    if !evicted.is_empty() {
-        let digests = Arc::make_mut(digests);
-        for page in &evicted {
-            evict_map_key(digests, page);
-        }
     }
 }
 
@@ -141,9 +114,9 @@ impl BufferSyncState {
         } else {
             subtract_page_ranges(&remapped, &self.global_va_clean_pages)
         };
-        evict_page_digests(&mut self.page_digests, unmapped);
-        evict_page_digests(&mut self.page_digests, &diverged);
-        evict_page_digests(&mut self.page_digests, &global_va_diverged);
+        self.page_digests.evict_ranges(unmapped);
+        self.page_digests.evict_ranges(&diverged);
+        self.page_digests.evict_ranges(&global_va_diverged);
         subtract_diverged_ranges(&mut self.gpu_diverged_pages, &diverged);
         forget_pages(&mut self.global_va_clean_pages, unmapped);
         forget_pages(&mut self.unreadable.pages, &remapped);
@@ -162,23 +135,34 @@ impl BufferSyncState {
         &mut self,
         page_ranges: &[(u64, u64)],
         write_seq: u64,
-        missing_digests: &[(u64, [u8; 32])],
+        missing_digests: Vec<(u64, PageDigest)>,
     ) {
-        if !missing_digests.is_empty() {
-            Arc::make_mut(&mut self.page_digests).extend(missing_digests.iter().copied());
-        }
+        self.page_digests.extend(missing_digests);
         self.mark_diverged_at(page_ranges, write_seq, true);
         self.advance_remap_seq(page_ranges);
     }
 
-    pub(crate) fn commit_digest(&mut self, commit: &BufferPageDigestCommit) {
-        let overtaken = self.dirty_generation != commit.dirty_generation
-            || (self.remap_seq != commit.remap_seq
-                && is_page_remapped_since(&self.remapped_runs, commit.page_idx, commit.remap_seq));
-        if !overtaken {
-            Arc::make_mut(&mut self.page_digests).extend([(commit.page_idx, commit.digest)]);
-        } else if self.page_digests.contains_key(&commit.page_idx) {
-            evict_map_key(Arc::make_mut(&mut self.page_digests), &commit.page_idx);
+    pub(crate) fn commit_digests(&mut self, commits: &[BufferPageDigestCommit]) {
+        let Self {
+            dirty_generation,
+            remap_seq,
+            remapped_runs,
+            page_digests,
+            ..
+        } = self;
+        let is_overtaken = |commit: &BufferPageDigestCommit| {
+            *dirty_generation != commit.dirty_generation
+                || (*remap_seq != commit.remap_seq
+                    && is_page_remapped_since(remapped_runs, commit.page_idx, commit.remap_seq))
+        };
+        for same in commits.chunk_by(|prev, next| is_overtaken(prev) == is_overtaken(next)) {
+            if same.first().is_some_and(is_overtaken) {
+                for commit in same {
+                    page_digests.evict_page(commit.page_idx);
+                }
+            } else {
+                page_digests.extend(same.iter().map(|commit| (commit.page_idx, commit.digest)));
+            }
         }
     }
 
@@ -218,6 +202,21 @@ impl BufferSyncState {
             definite,
         );
         forget_pages(&mut self.global_va_clean_pages, page_ranges);
+    }
+
+    pub(crate) fn mark_diverged_batch(&mut self, incoming: &[DivergedPageRange]) {
+        if incoming.is_empty() {
+            return;
+        }
+        merge_diverged_batch(&mut self.gpu_diverged_pages, incoming);
+        if !self.global_va_clean_pages.is_empty() {
+            let mut ranges: Vec<(u64, u64)> = incoming
+                .iter()
+                .map(|r| (r.start_page, r.end_page))
+                .collect();
+            coalesce_page_ranges(&mut ranges);
+            forget_pages(&mut self.global_va_clean_pages, &ranges);
+        }
     }
 }
 

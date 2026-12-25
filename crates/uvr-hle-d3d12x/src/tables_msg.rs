@@ -174,6 +174,7 @@ pub(crate) enum MaterializeTablesMsg {
         recorded_ops: Arc<[RecordedCmdOp]>,
         live_guest_mem: bool,
         page_store: Option<Arc<dyn PhysicalPageStore>>,
+        mapped: Option<uvr_guest_mem::ReadableVmaMap>,
         reply: ReplySender<Result<UnmaterializedOps, D3D12XError>>,
     },
     Prepare {

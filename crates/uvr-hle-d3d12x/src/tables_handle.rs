@@ -317,6 +317,7 @@ impl D3D12TablesHandle {
         recorded_ops: Arc<[RecordedCmdOp]>,
         live_guest_mem: bool,
         page_store: Option<Arc<dyn PhysicalPageStore>>,
+        mapped: Option<uvr_guest_mem::ReadableVmaMap>,
     ) -> Result<UnmaterializedOps, D3D12XError> {
         self.ask(|reply| {
             TablesMsg::Materialize(MaterializeTablesMsg::CollectUnmaterializedOps {
@@ -324,6 +325,7 @@ impl D3D12TablesHandle {
                 recorded_ops,
                 live_guest_mem,
                 page_store,
+                mapped,
                 reply,
             })
         })?

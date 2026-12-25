@@ -7,7 +7,7 @@ use uvr_shader_core::{IrInst, IrModule, IrOp, IrType, ScalarType, ShaderError, V
 
 use crate::dense_val::DenseValSet;
 use crate::ssa_rewrite::map_uses_in_op;
-use crate::texel_scalar_infer::{ImageKey, infer_integer_images};
+use crate::texel_scalar_infer::{ImageKey, infer_integer_images, unfiltered_texel_source};
 use crate::texel_walk::is_packed_16bit_vector;
 
 const TEXEL_LANES: u8 = 4;
@@ -65,10 +65,7 @@ impl TexelRetyper {
             .iter()
             .flat_map(|block| &block.instructions)
             .filter_map(|inst| {
-                let IrOp::ImageLoad { texture, .. } = inst.op else {
-                    return None;
-                };
-                let integer = *self.scalars.get(&texture.into())?;
+                let integer = *self.scalars.get(&unfiltered_texel_source(&inst.op)?)?;
                 let scalar = integer_of_width(texel_scalar(inst.result_type)?, integer)?;
                 Some((inst.result?, scalar))
             })

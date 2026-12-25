@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "image_export_compare.rs"]
+mod compare;
 #[path = "image_export_stencil.rs"]
 mod stencil;
 
@@ -11,6 +13,12 @@ use uvr_gfx_core::{
     ImageSubresourceRange, MemoryBarrierOp,
 };
 
+pub(crate) use self::compare::{
+    compare_mirror_pixel_format, compare_mirror_source_format, required_compare_mirror_bytes,
+};
+use self::compare::{
+    plan_compare_mirror_export as plan_compare_export, record_compare_mirror_export,
+};
 pub(crate) use self::stencil::{is_stencil_export_pair, required_stencil_export_bytes};
 use self::stencil::{plan_stencil_export, record_stencil_export};
 
@@ -117,6 +125,43 @@ pub(crate) fn plan_image_export(
     src: &ImageExportEndpoint,
     dst: &ImageExportEndpoint,
     subresource: ImageSubresourceRange,
+    format_features: impl FnMut(vk::Format) -> vk::FormatFeatureFlags,
+) -> Result<ImageExportPlan, ImageExportIncompatibility> {
+    plan_export_between(
+        src,
+        dst,
+        subresource,
+        ExportPurpose::DepthAlias,
+        format_features,
+    )
+}
+
+fn plan_compare_mirror_export(
+    src: &ImageExportEndpoint,
+    dst: &ImageExportEndpoint,
+    subresource: ImageSubresourceRange,
+    format_features: impl FnMut(vk::Format) -> vk::FormatFeatureFlags,
+) -> Result<ImageExportPlan, ImageExportIncompatibility> {
+    plan_export_between(
+        src,
+        dst,
+        subresource,
+        ExportPurpose::CompareMirror,
+        format_features,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportPurpose {
+    DepthAlias,
+    CompareMirror,
+}
+
+fn plan_export_between(
+    src: &ImageExportEndpoint,
+    dst: &ImageExportEndpoint,
+    subresource: ImageSubresourceRange,
+    purpose: ExportPurpose,
     mut format_features: impl FnMut(vk::Format) -> vk::FormatFeatureFlags,
 ) -> Result<ImageExportPlan, ImageExportIncompatibility> {
     if src.handle == dst.handle {
@@ -146,6 +191,9 @@ pub(crate) fn plan_image_export(
     }
     if is_stencil_export_pair(src.vk_format, dst.vk_format) {
         return plan_stencil_export(src, dst, resolved);
+    }
+    if purpose == ExportPurpose::CompareMirror {
+        return plan_compare_export(src, dst, resolved, format_features);
     }
     let src_format = src
         .value_format(vk::FormatFeatureFlags::SAMPLED_IMAGE, &mut format_features)
@@ -281,20 +329,28 @@ fn draw_export_target(
 fn plan_recorded_export(
     rec: &mut RecordState<'_>,
     op: ExportImageOp,
-) -> Result<Option<ImageExportPlan>, VulkanError> {
-    let (src, src_pixel_format) = {
+) -> Result<Option<(ImageExportPlan, bool)>, VulkanError> {
+    let (src, src_pixel_format, is_compare_mirror) = {
         let img = rec.images.get(op.src)?;
-        (img.export_endpoint(op.src), img.pixel_format)
+        (
+            img.export_endpoint(op.src),
+            img.pixel_format,
+            img.compare_mirror_handle() == Some(op.dst),
+        )
     };
     let (dst, dst_pixel_format) = {
         let img = rec.images.get(op.dst)?;
         (img.export_endpoint(op.dst), img.pixel_format)
     };
     let alloc_ctx = rec.alloc_ctx;
-    match plan_image_export(&src, &dst, op.subresource, |format| {
-        rec.images.optimal_features(alloc_ctx, format)
-    }) {
-        Ok(plan) => Ok(Some(plan)),
+    let features = |format| rec.images.optimal_features(alloc_ctx, format);
+    let planned = if is_compare_mirror {
+        plan_compare_mirror_export(&src, &dst, op.subresource, features)
+    } else {
+        plan_image_export(&src, &dst, op.subresource, features)
+    };
+    match planned {
+        Ok(plan) => Ok(Some((plan, is_compare_mirror))),
         Err(reason) => {
             rec.images
                 .diagnostics
@@ -313,9 +369,12 @@ pub fn record_export_image(
     op: ExportImageOp,
 ) -> Result<(), VulkanError> {
     rec.close_render_pass();
-    let Some(plan) = plan_recorded_export(rec, op)? else {
+    let Some((plan, is_compare_mirror)) = plan_recorded_export(rec, op)? else {
         return Ok(());
     };
+    if is_compare_mirror {
+        return record_compare_mirror_export(rec, op, plan);
+    }
     if is_stencil_export_pair(plan.src_format, plan.dst_format) {
         return record_stencil_export(rec, op, plan);
     }

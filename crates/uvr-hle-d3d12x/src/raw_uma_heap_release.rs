@@ -82,22 +82,23 @@ fn referenced_heap_buffers(tables: &ObjectTables, dev_handle: u64) -> HashSet<Bu
         .collect()
 }
 
-fn slots_resolving_to(heap: &DescriptorHeapState, evicted: &[BufferHandle]) -> HashSet<u32> {
+fn synced_slots_for(heap: &DescriptorHeapState, evicted: &[BufferHandle]) -> Vec<u32> {
     evicted
         .iter()
         .filter_map(|buffer| heap.buffer_to_synced_slots.get(buffer))
         .flatten()
-        .chain(&heap.dirty_resource_slots)
         .copied()
         .collect()
 }
 
-fn requeue_slots(
+fn requeue_dirty_slots(
     heap: &mut DescriptorHeapState,
     pool: &mut RawUmaHeapBufferPool,
-    slots: &HashSet<u32>,
+    synced_slots: &[u32],
 ) {
-    for &slot_idx in slots {
+    heap.dirty_resource_slots
+        .extend(synced_slots.iter().copied());
+    for &slot_idx in &heap.dirty_resource_slots {
         let Some(&CbvSrvUavDescriptor::RawUmaBuffer { gpu_va, size, .. }) =
             heap.decoded_guest_slots.get(&slot_idx)
         else {
@@ -106,11 +107,10 @@ fn requeue_slots(
         if pool.mark_in_resource_heap(gpu_va, size).is_none() {
             heap.uncovered_raw_uma_slots.extend([slot_idx]);
         }
-        heap.dirty_resource_slots.extend([slot_idx]);
     }
 }
 
-pub(crate) fn release_evicted_raw_uma_buffers(
+pub(crate) fn release_raw_uma_spans_batch(
     tables: &mut ObjectTables,
     dev_handle: u64,
     evicted: &[BufferHandle],
@@ -118,11 +118,11 @@ pub(crate) fn release_evicted_raw_uma_buffers(
     if evicted.is_empty() {
         return;
     }
-    let affected: Vec<(u64, HashSet<u32>)> = tables
+    let affected: Vec<(u64, Vec<u32>)> = tables
         .descriptor_heaps
         .iter()
         .filter(|(_, heap)| heap.device_handle == dev_handle)
-        .map(|(&heap_handle, heap)| (heap_handle, slots_resolving_to(heap, evicted)))
+        .map(|(&heap_handle, heap)| (heap_handle, synced_slots_for(heap, evicted)))
         .collect();
     if let Some(gpu_dev) = tables
         .devices
@@ -139,9 +139,9 @@ pub(crate) fn release_evicted_raw_uma_buffers(
     let Some(dev) = devices.get_mut(&dev_handle) else {
         return;
     };
-    for (heap_handle, slots) in &affected {
+    for (heap_handle, synced_slots) in &affected {
         if let Some(heap) = descriptor_heaps.get_mut(heap_handle) {
-            requeue_slots(heap, &mut dev.raw_uma_heap_buffers, slots);
+            requeue_dirty_slots(heap, &mut dev.raw_uma_heap_buffers, synced_slots);
         }
     }
     for buffer in evicted {
@@ -149,6 +149,37 @@ pub(crate) fn release_evicted_raw_uma_buffers(
         evict_map_key(&mut dev.buffer_sync, buffer);
         dev.evict_buffer_bda(*buffer);
     }
+}
+
+pub(crate) fn filter_global_va_deferred(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    buffers: Vec<BufferHandle>,
+) -> Vec<BufferHandle> {
+    if buffers.is_empty() {
+        return buffers;
+    }
+    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
+        return buffers;
+    };
+    let Some(gpu_dev) = dev.gpu_device.as_ref().map(Arc::clone) else {
+        return buffers;
+    };
+    buffers
+        .into_iter()
+        .filter(|&buf| {
+            !dev.global_va_table
+                .maybe_defer_destroy(gpu_dev.as_ref(), buf)
+        })
+        .collect()
+}
+
+pub(crate) fn release_evicted_raw_uma_buffers(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    evicted: &[BufferHandle],
+) {
+    release_raw_uma_spans_batch(tables, dev_handle, evicted);
 }
 
 pub(crate) fn evict_heap_spans_for(

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tests_vsharp_garbage.rs"]
+mod vsharp_garbage_tests;
 #[path = "tests_vsharp_validation.rs"]
 mod vsharp_validation_tests;
 
@@ -39,7 +41,7 @@ fn encode_vsharp_bytes(gpu_va: u64, stride: u32, num_records: u32, word3: u32) -
 #[test]
 fn decode_gfx10_buffer_descriptor_honors_oob_select_resource_level_and_add_tid() {
     let va = 0x0000_3456_789A_0000u64;
-    let base_w3 = 0x0002_403Cu32 | (1u32 << 24) | (1u32 << 23);
+    let base_w3 = 0x0002_4FACu32 | (1u32 << 24) | (1u32 << 23);
 
     let oob0 = encode_vsharp_bytes(va, 16, 10, base_w3);
     assert_eq!(
@@ -124,7 +126,7 @@ fn mapped_start_with_huge_unmapped_tail_returns_none_without_oom() {
         mapped_head.addr(),
         64,
         u32::MAX,
-        0x0002_403Cu32 | (1u32 << 24) | (1u32 << 28),
+        0x0002_4FACu32 | (1u32 << 24) | (1u32 << 28),
     );
     assert!(heap_mem.write_at(0, &huge_vsharp));
 

@@ -1,5 +1,17 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "compare_sampling_hardware_tests.rs"]
+mod compare_sampling;
+#[path = "compare_sampling_audit_tests.rs"]
+mod compare_sampling_audit;
+#[path = "compare_sampling_audit_shaders.rs"]
+mod compare_sampling_audit_shaders;
+#[path = "compare_sampling_regression_tests.rs"]
+mod compare_sampling_regressions;
+#[path = "compare_sampling_writer_shaders.rs"]
+mod compare_sampling_writer_shaders;
+#[path = "compare_sampling_writers_tests.rs"]
+mod compare_sampling_writers;
 #[path = "image_reinterpret_hardware_tests.rs"]
 mod reinterpret;
 #[path = "image_export_hardware_rig.rs"]

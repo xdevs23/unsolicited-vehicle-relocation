@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use uvr_bridge_abi::ComInterfaceId;
-use uvr_gfx_core::{GfxError, GraphicsDevice, OwnedBufferUploadSlice, QueueRole, SubmissionTicket};
+use uvr_gfx_core::{
+    BufferHandle, GfxError, GraphicsDevice, OwnedBufferUploadSlice, QueueRole, SubmissionTicket,
+};
 use uvr_guest_mem::{arg_u32_at, read_com_proxy_handle, read_u64};
 use uvr_runtime_core::{ComCallOutcome, SubmitStage};
 
@@ -32,16 +34,20 @@ use crate::queue_flush::{
 };
 use crate::queue_op::{QueueOp, submit_queue_op};
 use crate::queue_submit_diag::map_submit_ops_error;
-use crate::queue_submit_prepare::PreparedExecution;
+use crate::queue_submit_prepare::{
+    PreparedExecution, destroy_obsolete_raw_uma_buffers, take_obsolete_raw_uma_buffers,
+};
 use crate::queue_submit_stages::{
     GpuWorkInflightGuard, SubmitRequest, prepare_execution_submission,
 };
 use crate::queue_write_value::{PendingValueWrite, ValueWriteBatch};
+use crate::raw_uma_heap_buffers::filter_global_va_deferred;
 use crate::state::{D3D12XInner, ObjectTables};
 use crate::submit_detail::submit_to_gpu;
 use crate::submit_profile::SubmitProfile;
 use crate::tables_msg::{CollectedCommandLists, SubmitCommitInput};
 use crate::uma_image_chunks::uma_image_chunk_budget_bytes;
+use crate::uma_image_stream::BackgroundImagePacer;
 use crate::uma_image_sync::{
     commit_gpu_written_images, commit_uma_image_digests, commit_uma_unreadable_images,
 };
@@ -82,7 +88,7 @@ fn read_command_list_handles(num_lists: u32, lists_ptr: u64) -> Result<Vec<u64>,
 pub(crate) fn commit_submitted_state_on_tables(
     tables: &mut ObjectTables,
     input: &SubmitCommitInput,
-) {
+) -> Vec<BufferHandle> {
     if let Some(queue) = tables.command_queues.get_mut(&input.queue_handle) {
         queue.last_ticket = Some(input.ticket);
         queue.last_tickets =
@@ -136,10 +142,17 @@ pub(crate) fn commit_submitted_state_on_tables(
     if let Some(dev) = tables.devices.get_mut(&input.dev_handle)
         && let Some(gpu_dev) = dev.gpu_device.as_ref()
     {
-        let max_bytes = uma_image_chunk_budget_bytes(gpu_dev.capabilities());
+        let max_bytes = BackgroundImagePacer::ceiling_bytes(uma_image_chunk_budget_bytes(
+            gpu_dev.capabilities(),
+        ));
         dev.background_images
             .note_submit(input.background_images, max_bytes);
     }
+    let destroy_raw_uma_now = filter_global_va_deferred(
+        tables,
+        input.dev_handle,
+        input.retired_raw_uma_buffers.clone(),
+    );
     if !input.global_va_table_reservations.is_empty()
         && let Some(dev) = tables.devices.get_mut(&input.dev_handle)
     {
@@ -154,6 +167,7 @@ pub(crate) fn commit_submitted_state_on_tables(
         dev.buffer_stride_table
             .commit_reservation(reservation, input.ticket);
     }
+    destroy_raw_uma_now
 }
 
 fn commit_submitted_state(
@@ -162,8 +176,9 @@ fn commit_submitted_state(
     dev_handle: u64,
     ticket: SubmissionTicket,
     consumed_waits: Vec<SubmissionTicket>,
+    retired_raw_uma_buffers: Vec<BufferHandle>,
     prepared: &mut PreparedExecution,
-) -> Result<(), D3D12XError> {
+) -> Result<Vec<BufferHandle>, D3D12XError> {
     inner.tables.commit_submitted_state(SubmitCommitInput {
         queue_handle,
         dev_handle,
@@ -179,6 +194,7 @@ fn commit_submitted_state(
         gpu_written_buffer_pages: std::mem::take(&mut prepared.gpu_written_buffer_pages),
         global_va_table_reservations: std::mem::take(&mut prepared.global_va_table_reservations),
         buffer_stride_table_reservation: prepared.buffer_stride_table_reservation.take(),
+        retired_raw_uma_buffers,
         background_images: prepared.background_images,
         page_store: inner.physical_page_store(),
     })
@@ -321,20 +337,24 @@ fn execute_prepared_submission(
             };
         let ticket = submit_to_gpu(inner, profile, &sub, &submit_waits)
             .map_err(|e| map_submit_ops_error(inner, dev_handle, sub.role, &sub.gpu_ops, e))?;
+        let (obsolete_gdev, retired_raw_uma) =
+            take_obsolete_raw_uma_buffers(prepared.obsolete_raw_uma_buffers.take());
         submitted = Some(SubmittedGpuWork {
             gpu_dev: sub.gpu_dev,
             ticket,
         });
-        profile.time(SubmitStage::Commit, || {
+        let destroy_raw_uma_now = profile.time(SubmitStage::Commit, || {
             commit_submitted_state(
                 inner,
                 queue_handle,
                 dev_handle,
                 ticket,
                 sub.waits,
+                retired_raw_uma,
                 &mut prepared,
             )
         })?;
+        destroy_obsolete_raw_uma_buffers(obsolete_gdev, destroy_raw_uma_now);
         staging_guard.disarm();
         va_table_guard.disarm();
         stride_table_guard.disarm();

@@ -209,7 +209,9 @@ fn ensure_depth_copy_scratch(
     }
     let desc = BufferDesc {
         size: required_bytes,
-        usage: BufferUsageFlags::TRANSFER_SRC | BufferUsageFlags::TRANSFER_DST,
+        usage: BufferUsageFlags::STORAGE
+            | BufferUsageFlags::TRANSFER_SRC
+            | BufferUsageFlags::TRANSFER_DST,
         role: MemoryRole::GpuOnly,
     };
     let handle = subsystem

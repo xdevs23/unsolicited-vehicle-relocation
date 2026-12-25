@@ -17,7 +17,7 @@ use crate::tests_resource_heap_sync::{
     setup_module_with_backend, submit_list_live, write_tex_srv_live, write_tex_uav_live,
 };
 use crate::tests_uma_image_sync_state::{create_placed_tex, placed_tex_desc};
-use crate::uma_image_stream::BackgroundImageBudget;
+use crate::uma_image_stream::{BackgroundImageBudget, BackgroundImagePacer};
 use crate::uma_image_sync::snapshot_uma_image_candidates;
 use crate::uma_upload_pipeline::tests::CapsOverrideBackend;
 
@@ -245,12 +245,31 @@ fn cpu_backed_deferred_heap_textures_are_not_copied_before_admission() {
 }
 
 #[test]
-fn streaming_heap_textures_ramps_pacer_above_floor() {
-    let side = 256u32;
-    let len = 4 * 256 * 256usize;
+fn streaming_heap_textures_never_upload_less_than_the_floor_while_more_wait() {
+    let side = 1024u32;
+    let len = 4 * 1024 * 1024usize;
     let desc = placed_tex_desc(u64::from(side), side, RGBA8, LINEAR, 0);
     let (module, mock, dev) = setup_module();
-    let count = 64usize;
+    let Ok(initial_bytes) = usize::try_from(BackgroundImagePacer::default().limit_bytes()) else {
+        panic!("initial budget must fit usize");
+    };
+    let initial_batch = initial_bytes / len;
+    let mut floor_pacer = BackgroundImagePacer::default();
+    floor_pacer.note_submit(
+        crate::uma_image_stream::BackgroundImageReport {
+            usage: crate::uma_image_stream::BackgroundImageUsage {
+                admitted_bytes: 1,
+                has_deferred: true,
+            },
+            elapsed: std::time::Duration::from_secs(60),
+        },
+        u64::MAX,
+    );
+    let Ok(min_bytes) = usize::try_from(floor_pacer.limit_bytes()) else {
+        panic!("floor must fit usize");
+    };
+    let floor_batch = (min_bytes / len).max(1);
+    let count = 2 * initial_batch + 1;
     let Ok(slot_count) = u32::try_from(count) else {
         panic!("slot count must fit u32");
     };
@@ -291,9 +310,13 @@ fn streaming_heap_textures_ramps_pacer_above_floor() {
         per_submit.push(batch);
     }
     assert!(uploaded.values().all(|&c| c == 1));
+    let Some((_, waiting)) = per_submit.split_last() else {
+        panic!("textures must upload");
+    };
+    assert_eq!(per_submit[0], initial_batch);
     assert!(
-        per_submit.iter().copied().max().unwrap_or(0) > per_submit[0],
-        "pacer must ramp uploads per submit above initial floor batch: {per_submit:?}"
+        waiting.iter().all(|&batch| batch >= floor_batch),
+        "every submit must spend at least the floor while textures wait: {per_submit:?}"
     );
     for (_, tex) in &textures {
         module.release_com(tex.iface_id, tex.handle);

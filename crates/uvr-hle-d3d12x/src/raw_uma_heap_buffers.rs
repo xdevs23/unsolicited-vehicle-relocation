@@ -6,6 +6,12 @@ mod create;
 mod pool;
 #[path = "raw_uma_heap_release.rs"]
 mod release;
+#[path = "raw_uma_span_replace.rs"]
+mod replace;
+#[path = "raw_uma_span_sync.rs"]
+mod sync;
+#[path = "raw_uma_span_union.rs"]
+mod union;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -19,8 +25,14 @@ pub(crate) use self::pool::{
     BoundSpanCap, EvictionCacheKey, RawUmaHeapBufferPool, RawUmaHeapSpan, align_slice_to_pages,
     plan_raw_uma_heap_spans, raw_uma_span_limits,
 };
-pub(crate) use self::release::{HeapSpanRoom, release_evicted_raw_uma_buffers};
+pub(crate) use self::release::{
+    HeapSpanRoom, filter_global_va_deferred, release_evicted_raw_uma_buffers,
+};
 use self::release::{buffer_has_gpu_only_contents, evict_heap_spans_for};
+pub(crate) use self::replace::{PendingSpanCopy, emit_pending_span_copies};
+use self::replace::{commit_span_with_replacement, finalize_retired_spans_batch};
+pub(crate) use self::sync::sync_overlapping_bound_spans;
+use self::union::{collect_overlap_context, expand_planned_partial_overlaps};
 
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -86,6 +98,8 @@ pub(crate) struct RawUmaHeapSpanPrep {
     pub(crate) uncovered_slices: BTreeSet<(u64, u64)>,
     pub(crate) bound_slices: Vec<(u64, u64)>,
     pub(crate) existing_intervals: Vec<(u64, u64)>,
+    pub(crate) overlap_spans: Vec<(u64, u64)>,
+    pub(crate) va_map_obstacles: Vec<(u64, u64)>,
     pub(crate) bound_only_bytes: u64,
     pub(crate) has_staging_only_slices: bool,
 }
@@ -137,12 +151,21 @@ pub(crate) fn prepare_raw_uma_heap_spans_on_tables(
         return None;
     }
     let existing_intervals = dev.raw_uma_heap_buffers.existing_intervals();
+    let overlap = collect_overlap_context(
+        &dev.raw_uma_heap_buffers,
+        &dev.va_map,
+        &uncovered_slices,
+        &bound_slices,
+        max_buffer_size,
+    );
     let bound_only_bytes = dev.raw_uma_heap_buffers.bound_only_bytes();
     Some(RawUmaHeapSpanPrep {
         gpu_device,
         uncovered_slices,
         bound_slices,
         existing_intervals,
+        overlap_spans: overlap.overlap_spans,
+        va_map_obstacles: overlap.va_map_obstacles,
         bound_only_bytes,
         has_staging_only_slices,
     })
@@ -153,27 +176,35 @@ pub(crate) fn commit_raw_uma_heap_spans_on_tables(
     dev_handle: u64,
     commit: RawUmaHeapSpanCommit,
 ) -> Vec<BufferHandle> {
-    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
+    if !tables.devices.contains_key(&dev_handle) {
         return commit
             .spans
             .into_iter()
             .map(|(span, _)| span.buffer)
             .collect();
-    };
+    }
     let mut redundant = Vec::new();
+    let mut all_retired = Vec::new();
     let mut newly_inserted = RawUmaHeapBufferPool::default();
     for (span, in_resource_heap) in commit.spans {
-        if dev
-            .raw_uma_heap_buffers
-            .try_insert_with_kind(span, in_resource_heap)
-        {
-            dev.buffer_refcounts.extend([(span.buffer, 1)]);
-            let inserted = newly_inserted.try_insert_with_kind(span, in_resource_heap);
-            debug_assert!(inserted);
-        } else {
-            redundant.push(span.buffer);
-        }
+        let outcome = commit_span_with_replacement(
+            tables,
+            dev_handle,
+            span,
+            in_resource_heap,
+            &mut newly_inserted,
+        );
+        redundant.extend(outcome.redundant);
+        all_retired.extend(outcome.retired);
     }
+    redundant.extend(finalize_retired_spans_batch(
+        tables,
+        dev_handle,
+        &all_retired,
+    ));
+    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
+        return redundant;
+    };
     if !newly_inserted.is_empty() {
         for heap in tables.descriptor_heaps.values_mut() {
             let shader_visible = (heap.desc.flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0;
@@ -212,10 +243,11 @@ pub(crate) fn commit_raw_uma_heap_spans_on_tables(
             .raw_uma_heap_buffers
             .evict_lru_bound_only(cap, |buf| buffer_has_gpu_only_contents(buffer_sync, buf));
         release_evicted_raw_uma_buffers(tables, dev_handle, &evicted);
-        redundant.extend(evicted);
+        redundant.extend(filter_global_va_deferred(tables, dev_handle, evicted));
     }
     if let Some(room) = commit.heap_span_room {
-        redundant.extend(evict_heap_spans_for(tables, dev_handle, room));
+        let evicted = evict_heap_spans_for(tables, dev_handle, room);
+        redundant.extend(filter_global_va_deferred(tables, dev_handle, evicted));
     }
     redundant
 }
@@ -331,6 +363,7 @@ fn plan_raw_uma_spans(
         UncoveredHeapStaging::Skip
     };
     let (max_span_bytes, max_buffer_size) = raw_uma_span_limits(prep.gpu_device.capabilities());
+    readability.limit_host_views(max_span_bytes);
     let heap_readable =
         filter_and_probe_page_ranges(&prep.uncovered_slices, max_buffer_size, readability)?;
     let mut bound_readable = if prep.bound_slices.is_empty() {
@@ -376,6 +409,14 @@ fn plan_raw_uma_spans(
     let mut planned = Vec::with_capacity(heap_planned.len() + bound_planned.len());
     planned.extend(heap_planned.into_iter().map(|(b, s)| (b, s, true)));
     planned.extend(bound_planned.into_iter().map(|(b, s)| (b, s, false)));
+    expand_planned_partial_overlaps(
+        &mut planned,
+        &prep.overlap_spans,
+        &prep.va_map_obstacles,
+        max_buffer_size,
+        max_span_bytes,
+        readability,
+    )?;
     let incoming_bytes = planned
         .iter()
         .fold(0u64, |total, &(_, size, _)| total.saturating_add(size));

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use uvr_gfx_core::BufferHandle;
@@ -35,8 +34,8 @@ pub(crate) fn commit_uma_buffer_digests(
         let mut uploaded = Vec::new();
         let mut uploaded_epoch = u64::MAX;
         let mut baseline = Vec::new();
+        sync.commit_digests(buffer_commits);
         for commit in buffer_commits {
-            sync.commit_digest(commit);
             if commit.uploaded {
                 uploaded_epoch = uploaded_epoch.min(commit.global_va_write_epoch);
                 push_page(&mut uploaded, commit.page_idx);
@@ -50,6 +49,78 @@ pub(crate) fn commit_uma_buffer_digests(
             sync.mark_uploaded(&uploaded, uploaded_epoch);
         }
         sync.mark_diverged(&baseline);
+        let max_seq = sync
+            .gpu_diverged_pages
+            .iter()
+            .map(|r| r.write_seq)
+            .max()
+            .unwrap_or(0);
+        if was_diverged {
+            dev.raw_uma_heap_buffers.sync_gpu_write_seq(buffer, max_seq);
+        }
+        if was_diverged && sync.gpu_diverged_pages.is_empty() {
+            dev.raw_uma_heap_buffers.note_eviction_state_changed();
+        }
+        if !uploaded.is_empty()
+            && dev.raw_uma_heap_buffers.has_overlapping_spans()
+            && let Some(src_span) = dev.raw_uma_heap_buffers.span_by_buffer(buffer)
+        {
+            clear_overlapping_uploaded_pages(dev, src_span, &uploaded, uploaded_epoch);
+        }
+    }
+}
+
+fn clear_overlapping_uploaded_pages(
+    dev: &mut crate::state::DeviceState,
+    src_span: crate::raw_uma_heap_buffers::RawUmaHeapSpan,
+    uploaded: &[(u64, u64)],
+    uploaded_epoch: u64,
+) {
+    let src_end = src_span.base_va.saturating_add(src_span.byte_size);
+    let mut others = Vec::new();
+    dev.raw_uma_heap_buffers
+        .for_each_overlapping(src_span.base_va, src_end, |other| {
+            if other.buffer != src_span.buffer {
+                others.push(*other);
+            }
+        });
+    for other in others {
+        let other_end = other.base_va.saturating_add(other.byte_size);
+        let mut other_pages = Vec::new();
+        for &(p_start, p_end) in uploaded {
+            let va_s = src_span
+                .base_va
+                .saturating_add(p_start.saturating_mul(super::BUFFER_SYNC_PAGE_SIZE))
+                .max(other.base_va);
+            let va_e = src_span
+                .base_va
+                .saturating_add(p_end.saturating_mul(super::BUFFER_SYNC_PAGE_SIZE))
+                .min(src_end)
+                .min(other_end);
+            if va_e > va_s {
+                other_pages.push((
+                    (va_s - other.base_va) / super::BUFFER_SYNC_PAGE_SIZE,
+                    (va_e - other.base_va).div_ceil(super::BUFFER_SYNC_PAGE_SIZE),
+                ));
+            }
+        }
+        if other_pages.is_empty() {
+            continue;
+        }
+        coalesce_page_ranges(&mut other_pages);
+        let sync = dev.buffer_sync.entry(other.buffer).or_default();
+        let was_diverged = !sync.gpu_diverged_pages.is_empty();
+        sync.mark_uploaded(&other_pages, uploaded_epoch);
+        let max_seq = sync
+            .gpu_diverged_pages
+            .iter()
+            .map(|r| r.write_seq)
+            .max()
+            .unwrap_or(0);
+        if was_diverged {
+            dev.raw_uma_heap_buffers
+                .sync_gpu_write_seq(other.buffer, max_seq);
+        }
         if was_diverged && sync.gpu_diverged_pages.is_empty() {
             dev.raw_uma_heap_buffers.note_eviction_state_changed();
         }
@@ -114,11 +185,7 @@ pub(crate) fn commit_uma_buffer_sync_with_store(
             if !dev.buffer_refcounts.contains_key(buffer) {
                 return None;
             }
-            let empty = HashMap::new();
-            let existing = dev
-                .buffer_sync
-                .get(buffer)
-                .map_or(&empty, |sync| sync.page_digests.as_ref());
+            let existing = dev.buffer_sync.get(buffer).map(|sync| &sync.page_digests);
             let missing = snapshot_missing_guest_digests(
                 tables,
                 dev_handle,
@@ -135,6 +202,8 @@ pub(crate) fn commit_uma_buffer_sync_with_store(
     };
     if commits.used_global_va_table {
         dev.global_va_write_epoch = dev.global_va_write_epoch.saturating_add(1);
+        dev.gpu_write_seq = dev.gpu_write_seq.saturating_add(1);
+        dev.global_va_write_seq = dev.gpu_write_seq;
     }
     for ((buffer, page_ranges), (_, missing)) in commits
         .possibly_gpu_written
@@ -145,10 +214,9 @@ pub(crate) fn commit_uma_buffer_sync_with_store(
         dev.gpu_write_seq = dev.gpu_write_seq.saturating_add(1);
         let seq = dev.gpu_write_seq;
         let sync = dev.buffer_sync.entry(*buffer).or_default();
-        if !missing.is_empty() {
-            Arc::make_mut(&mut sync.page_digests).extend(missing);
-        }
+        sync.page_digests.extend(missing);
         sync.mark_diverged_at(page_ranges, seq, false);
+        dev.raw_uma_heap_buffers.note_gpu_write_seq(*buffer, seq);
     }
     for commit in &commits.armed {
         if !dev.buffer_refcounts.contains_key(&commit.buffer) {
@@ -187,12 +255,11 @@ pub(crate) fn record_gpu_written_buffer_pages_with_store(
         return;
     }
     let missing_digests = {
-        let empty = HashMap::new();
         let existing = tables
             .devices
             .get(&dev_handle)
             .and_then(|dev| dev.buffer_sync.get(&buf))
-            .map_or(&empty, |sync| sync.page_digests.as_ref());
+            .map(|sync| &sync.page_digests);
         snapshot_missing_guest_digests(tables, dev_handle, buf, page_ranges, existing, page_store)
     };
     let Some(dev) = tables.devices.get_mut(&dev_handle) else {
@@ -203,7 +270,8 @@ pub(crate) fn record_gpu_written_buffer_pages_with_store(
     dev.buffer_sync
         .entry(buf)
         .or_default()
-        .record_gpu_written_pages(page_ranges, seq, &missing_digests);
+        .record_gpu_written_pages(page_ranges, seq, missing_digests);
+    dev.raw_uma_heap_buffers.note_gpu_write_seq(buf, seq);
 }
 
 pub(crate) fn bump_buffer_dirty_generation(

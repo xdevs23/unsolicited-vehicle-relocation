@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use uvr_gfx_core::{BufferHandle, ImageHandle, RecordedGpuOp};
 
@@ -26,22 +26,29 @@ pub(crate) struct TranslatedOps {
     pub deferred_draws: u64,
 }
 
-#[derive(Default)]
-struct BufferPageSet(Vec<(BufferHandle, Vec<(u64, u64)>)>);
+fn touched_pages(offset: u64, size: u64) -> Option<(u64, u64)> {
+    (size > 0).then(|| {
+        (
+            offset / BUFFER_SYNC_PAGE_SIZE,
+            offset.saturating_add(size).div_ceil(BUFFER_SYNC_PAGE_SIZE),
+        )
+    })
+}
 
-impl BufferPageSet {
+#[derive(Default)]
+struct StreamOrderedWrites(Vec<(BufferHandle, Vec<(u64, u64)>)>);
+
+impl StreamOrderedWrites {
     fn push_bytes(&mut self, buf: BufferHandle, offset: u64, size: u64) {
-        if size == 0 {
+        let Some(pages) = touched_pages(offset, size) else {
             return;
-        }
-        let start_page = offset / BUFFER_SYNC_PAGE_SIZE;
-        let end_page = offset.saturating_add(size).div_ceil(BUFFER_SYNC_PAGE_SIZE);
+        };
         if let Some((last_buf, ranges)) = self.0.last_mut()
             && *last_buf == buf
         {
-            ranges.push((start_page, end_page));
+            ranges.push(pages);
         } else {
-            self.0.push((buf, vec![(start_page, end_page)]));
+            self.0.push((buf, vec![pages]));
         }
     }
 
@@ -54,13 +61,122 @@ impl BufferPageSet {
 }
 
 #[derive(Default)]
+struct CoveredPages {
+    end_by_start: BTreeMap<u64, u64>,
+}
+
+impl CoveredPages {
+    fn insert(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let mut merged = (start, end);
+        if let Some((&prev_start, &prev_end)) = self.end_by_start.range(..=start).next_back()
+            && prev_end >= start
+        {
+            if prev_end >= end {
+                return;
+            }
+            merged.0 = prev_start;
+        }
+        while let Some((&next_start, _)) = self
+            .end_by_start
+            .range(merged.0.saturating_add(1)..=merged.1)
+            .next()
+        {
+            if let Some(next_end) = self.end_by_start.remove(&next_start) {
+                merged.1 = merged.1.max(next_end);
+            }
+        }
+        self.end_by_start.extend([merged]);
+    }
+
+    fn take_uncovered_and_insert(&mut self, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut uncovered = Vec::new();
+        for &(start, end) in ranges {
+            if start >= end {
+                continue;
+            }
+            let mut cursor = self
+                .end_by_start
+                .range(..=start)
+                .next_back()
+                .map_or(start, |(_, &run_end)| run_end.max(start));
+            if cursor >= end {
+                continue;
+            }
+            for (&run_start, &run_end) in self.end_by_start.range(cursor..end) {
+                if run_start > cursor {
+                    uncovered.push((cursor, run_start));
+                }
+                cursor = run_end;
+            }
+            if cursor < end {
+                uncovered.push((cursor, end));
+            }
+        }
+        for &(start, end) in &uncovered {
+            self.insert(start, end);
+        }
+        uncovered
+    }
+}
+
+#[derive(Default)]
+struct PossibleWrites {
+    runs: Vec<(BufferHandle, Vec<(u64, u64)>)>,
+}
+
+impl PossibleWrites {
+    fn push_bytes(&mut self, buf: BufferHandle, offset: u64, size: u64) {
+        let Some(pages) = touched_pages(offset, size) else {
+            return;
+        };
+        if let Some((last_buf, ranges)) = self.runs.last_mut()
+            && *last_buf == buf
+        {
+            ranges.push(pages);
+        } else {
+            self.runs.push((buf, vec![pages]));
+        }
+    }
+
+    fn into_merged(self) -> Vec<(BufferHandle, Vec<(u64, u64)>)> {
+        let mut seen: HashMap<BufferHandle, CoveredPages> = HashMap::new();
+        let mut kept_rev: Vec<(BufferHandle, Vec<(u64, u64)>)> = Vec::new();
+        for (buf, mut ranges) in self.runs.into_iter().rev() {
+            coalesce_page_ranges(&mut ranges);
+            let uncovered = seen
+                .entry(buf)
+                .or_default()
+                .take_uncovered_and_insert(&ranges);
+            if uncovered.is_empty() {
+                continue;
+            }
+            if let Some((last_buf, last_ranges)) = kept_rev.last_mut()
+                && *last_buf == buf
+            {
+                last_ranges.extend(uncovered);
+            } else {
+                kept_rev.push((buf, uncovered));
+            }
+        }
+        kept_rev.reverse();
+        for (_, ranges) in &mut kept_rev {
+            coalesce_page_ranges(ranges);
+        }
+        kept_rev
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct WrittenResources {
     seen_images: HashSet<ImageHandle>,
     images: Vec<ImageHandle>,
     definite_image_order: HashMap<ImageHandle, u64>,
     next_definite_seq: u64,
-    buffer_pages: BufferPageSet,
-    possible_buffer_pages: BufferPageSet,
+    buffer_pages: StreamOrderedWrites,
+    possible_buffer_pages: PossibleWrites,
     query_value_writes: Vec<(usize, PendingValueWrite)>,
     used_resource_heaps: HashSet<u64>,
     write_overlay: ImageWriteOverlay,
@@ -180,11 +296,17 @@ impl WrittenResources {
         tables: &ObjectTables,
         dev_handle: u64,
     ) {
-        for heap_h in std::mem::take(&mut self.used_resource_heaps) {
+        let mut used_heaps: Vec<u64> = std::mem::take(&mut self.used_resource_heaps)
+            .into_iter()
+            .collect();
+        used_heaps.sort_unstable();
+        for heap_h in used_heaps {
             if let Some(heap) = tables.descriptor_heaps.get(&heap_h)
                 && heap.device_handle == dev_handle
             {
-                for slot_idx in &heap.uav_buffer_slots {
+                let mut slots: Vec<u32> = heap.uav_buffer_slots.iter().copied().collect();
+                slots.sort_unstable();
+                for slot_idx in &slots {
                     match heap.decoded_guest_slots.get(slot_idx) {
                         Some(&CbvSrvUavDescriptor::Buffer {
                             resource_handle,
@@ -234,7 +356,7 @@ impl WrittenResources {
             written_images: self.images,
             definite_written_images,
             written_buffer_pages: self.buffer_pages.into_coalesced(),
-            possibly_written_buffer_pages: self.possible_buffer_pages.into_coalesced(),
+            possibly_written_buffer_pages: self.possible_buffer_pages.into_merged(),
             used_global_va_table,
             query_value_writes: self.query_value_writes,
             deferred_draws,
@@ -257,8 +379,17 @@ pub(crate) fn collect_uav_writes(
         }
         match view.source {
             RootViewSource::RawUma { gpu_va } => {
-                if let Some((buf, offset, range)) = pooled_raw_uma.resolve_root_view(gpu_va) {
-                    written.push_buffer_range(buf, offset, range);
+                if let Some(write) = pooled_raw_uma.resolve_root_write(gpu_va) {
+                    written.push_buffer_range(write.buffer, write.offset, write.window_bytes);
+                    if let Some(tail_bytes) = write.reachable_bytes.checked_sub(write.window_bytes)
+                        && tail_bytes > 0
+                    {
+                        written.push_possible_buffer_range(
+                            write.buffer,
+                            write.offset.saturating_add(write.window_bytes),
+                            tail_bytes,
+                        );
+                    }
                 }
             }
             RootViewSource::Resource { handle, offset } => {
@@ -339,3 +470,7 @@ pub(crate) fn collect_draw_written_resources(
         written,
     );
 }
+
+#[cfg(test)]
+#[path = "tests_possible_buffer_writes.rs"]
+mod possible_write_tests;

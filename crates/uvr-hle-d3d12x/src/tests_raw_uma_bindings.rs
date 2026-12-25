@@ -8,8 +8,8 @@ use std::num::NonZeroU64;
 
 use uvr_bridge_abi::ComInterfaceId;
 use uvr_gfx_core::{
-    BufferUsageFlags, DescriptorResourceRef, QueueRole, RecordedGpuOp, SubmissionTicket,
-    TimelinePoint,
+    BufferHandle, BufferUsageFlags, DescriptorResourceRef, QueueRole, RecordedGpuOp,
+    SubmissionTicket, TimelinePoint,
 };
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::ComDispatcher;

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tests_texel_gather.rs"]
+mod gather;
+
 use uvr_shader_core::{
     IrModule, IrOp, IrType, ResourceRef, ScalarType, ShaderStage, WaveSize, verify_module,
 };

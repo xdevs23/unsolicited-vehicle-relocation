@@ -11,7 +11,6 @@ use uvr_runtime_core::{ComDispatcher, PhysicalPageStore, SurfaceLayoutCalculator
 
 use crate::buffer_page_sync::BUFFER_SYNC_PAGE_SIZE;
 use crate::error::D3D12XError;
-use crate::parallel_work::worker_count;
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests_live_uma_fixture::{UniformPageStore, with_readability};
 use crate::tests_resource_heap_sync::{
@@ -20,7 +19,7 @@ use crate::tests_resource_heap_sync::{
 };
 use crate::tests_uma_image_sync_state::{create_placed_tex, placed_tex_desc};
 use crate::uma_image_source_read::ImagePackContext;
-use crate::uma_image_stream::BackgroundImageBudget;
+use crate::uma_image_stream::{BackgroundImageBudget, BackgroundImagePacer};
 use crate::uma_image_sync::{
     ImageSourceInput, PackedUmaImages, UmaImageCandidate, pack_uma_image_candidates,
 };
@@ -185,7 +184,10 @@ fn all_zero_images_share_one_staging_region() {
 fn newly_bound_heap_textures_stream_in_over_several_submits_exactly_once() {
     let (module, mock, dev) = setup_module();
     let texture_len = 4 * 512 * 512;
-    let first_submit_max = (worker_count().get() * 64 * 1024 / texture_len).max(1);
+    let Ok(first_limit) = usize::try_from(BackgroundImagePacer::default().limit_bytes()) else {
+        panic!("first submit limit must fit usize");
+    };
+    let first_submit_max = (first_limit / texture_len).max(1);
     let texture_count = 2 * first_submit_max + 3;
     let Ok(slot_count) = u32::try_from(texture_count) else {
         panic!("slot count must fit u32");

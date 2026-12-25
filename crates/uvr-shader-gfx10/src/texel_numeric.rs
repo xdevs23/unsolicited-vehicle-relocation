@@ -75,7 +75,7 @@ pub(crate) fn unary_evidence(op: UnaryOp, scalar: ScalarType) -> Option<Evidence
     );
     Some(Evidence {
         numeric,
-        conclusive: scans_bits,
+        conclusive: scans_bits || numeric == NumericUse::Float,
     })
 }
 

@@ -202,9 +202,10 @@ impl D3D12TablesActor {
                 }
             }
             SubmitTablesMsg::CommitSubmittedState { input, reply } => {
-                commit_submitted_state_on_tables(&mut self.tables, &input);
+                let destroy_raw_uma_now =
+                    commit_submitted_state_on_tables(&mut self.tables, &input);
                 record_raw_span_activity(&self.services, &mut self.tables, input.dev_handle);
-                reply.send(());
+                reply.send(destroy_raw_uma_now);
             }
             SubmitTablesMsg::TakeUmaChunkStagingSlots { dev_handle, reply } => {
                 reply.send(take_uma_chunk_staging_slots(&mut self.tables, dev_handle));
@@ -295,17 +296,17 @@ impl D3D12TablesActor {
                 recorded_ops,
                 live_guest_mem,
                 uncovered_heap_staging,
-                map_version,
+                title_memory,
                 reply,
             } => {
                 reply.send(snapshot_submit_prep_on_tables(
                     &self.services,
-                    &self.tables,
+                    &mut self.tables,
                     dev_handle,
                     &recorded_ops,
                     live_guest_mem,
                     uncovered_heap_staging,
-                    map_version,
+                    title_memory.as_ref(),
                 ));
             }
             SubmitTablesMsg::SelectUmaStagingAlloc {

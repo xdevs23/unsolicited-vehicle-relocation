@@ -8,9 +8,9 @@ use uvr_guest_mem::{read_com_proxy_handle, read_unaligned};
 use uvr_runtime_core::ComCallOutcome;
 
 use crate::abi::{
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12ConsoleSamplerDesc, D3D12ConstantBufferViewDesc,
-    D3D12DsvDescRaw, D3D12RtvDescRaw, D3D12SamplerDesc, decode_dsv_subresource,
-    decode_rtv_subresource,
+    D3D12_REQ_CONSTANT_BUFFER_BYTES, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12ConsoleSamplerDesc,
+    D3D12ConstantBufferViewDesc, D3D12DsvDescRaw, D3D12RtvDescRaw, D3D12SamplerDesc,
+    decode_dsv_subresource, decode_rtv_subresource,
 };
 use crate::descriptor_mem::{write_guest_descriptor, write_guest_sampler_descriptor};
 use crate::error::{HRESULT_E_INVALIDARG, HRESULT_S_OK};
@@ -171,7 +171,7 @@ pub fn handle_create_cbv(
                 dev,
                 desc.buffer_location,
                 u64::from(desc.size_in_bytes),
-                u64::from(desc.size_in_bytes),
+                u64::from(desc.size_in_bytes).min(D3D12_REQ_CONSTANT_BUFFER_BYTES),
             )
         });
         dev.set_cbv_srv_uav_view(dest_cpu_handle, view, true);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 
 use ash::vk;
@@ -11,6 +11,7 @@ use uvr_gfx_core::{
 };
 
 use crate::allocator::{AllocatorContext, VulkanAllocator};
+use crate::compare_mirror_stage::CompareMirrorState;
 use crate::error::VulkanError;
 use crate::image_create::{
     BoundImageCommit, allocate_image_backing, bind_image_and_create_views,
@@ -56,10 +57,16 @@ pub struct ImageRecord {
     pub resource_heap_sampled_refs: u32,
     pub resource_heap_storage_refs: u32,
     pub tickets: QueueTicketSet,
+    pub(crate) content_version: u64,
+    pub(crate) compare_mirror: Option<CompareMirrorState>,
     custom_views: HashMap<ResolvedImageViewKey, vk::ImageView>,
 }
 
 impl ImageRecord {
+    #[must_use]
+    pub(crate) fn compare_mirror_handle(&self) -> Option<ImageHandle> {
+        self.compare_mirror.as_ref().map(|state| state.mirror)
+    }
     #[must_use]
     pub const fn heap_target_layout(&self) -> vk::ImageLayout {
         image_heap_target_layout(self.usage, self.aspect)
@@ -113,12 +120,8 @@ impl ImageRecord {
         expected_component: Option<ImageComponentType>,
         expected_view_kind: Option<ImageViewKind>,
     ) -> Result<ImageViewPlan, GfxError> {
-        plan_custom_sampled_view(
-            &self.custom_view_source(handle),
-            view_spec,
-            expected_component,
-            expected_view_kind,
-        )
+        let src = self.custom_view_source(handle);
+        plan_custom_sampled_view(&src, view_spec, expected_component, expected_view_kind)
     }
 
     pub(crate) fn plan_storage_view(
@@ -128,12 +131,8 @@ impl ImageRecord {
         expected_component: Option<ImageComponentType>,
         expected_view_kind: Option<ImageViewKind>,
     ) -> Result<ImageViewPlan, GfxError> {
-        plan_custom_storage_view(
-            &self.custom_view_source(handle),
-            view_spec,
-            expected_component,
-            expected_view_kind,
-        )
+        let src = self.custom_view_source(handle);
+        plan_custom_storage_view(&src, view_spec, expected_component, expected_view_kind)
     }
 
     pub(crate) fn export_endpoint(&self, handle: ImageHandle) -> ImageExportEndpoint {
@@ -206,17 +205,16 @@ impl ImageRecord {
         subresource: ImageSubresourceRange,
     ) -> Result<(vk::ImageView, bool, u32), VulkanError> {
         let src = self.custom_view_source(handle);
-        let (key, uses_alt_format, layer_count) =
+        let (key, uses_alt, layers) =
             plan_custom_attachment_view(&src, requested_format, true, subresource)?;
-        let default_view = if uses_alt_format {
+        let default = if uses_alt {
             self.alt_color_view
-                .map_or_else(|| self.attachment_view(), |(_, view)| view)
+                .map_or_else(|| self.attachment_view(), |(_, v)| v)
         } else {
             self.attachment_view()
         };
-        let view =
-            get_or_create_custom_view(device, &mut self.custom_views, default_view, &src, key)?;
-        Ok((view, uses_alt_format, layer_count))
+        let view = get_or_create_custom_view(device, &mut self.custom_views, default, &src, key)?;
+        Ok((view, uses_alt, layers))
     }
 
     pub fn get_or_create_depth_attachment_view(
@@ -227,12 +225,11 @@ impl ImageRecord {
         subresource: ImageSubresourceRange,
     ) -> Result<(vk::ImageView, u32), VulkanError> {
         let src = self.custom_view_source(handle);
-        let (key, _, layer_count) =
+        let (key, _, layers) =
             plan_custom_attachment_view(&src, requested_format, false, subresource)?;
-        let default_view = self.attachment_view();
-        let view =
-            get_or_create_custom_view(device, &mut self.custom_views, default_view, &src, key)?;
-        Ok((view, layer_count))
+        let default = self.attachment_view();
+        let view = get_or_create_custom_view(device, &mut self.custom_views, default, &src, key)?;
+        Ok((view, layers))
     }
 
     pub fn get_or_create_sampled_view(
@@ -243,18 +240,14 @@ impl ImageRecord {
         expected_component: Option<ImageComponentType>,
         expected_view_kind: Option<ImageViewKind>,
     ) -> Result<Option<vk::ImageView>, VulkanError> {
-        let default_view = self.sampling_view();
+        let default = self.sampling_view();
         let src = self.custom_view_source(handle);
         match plan_custom_sampled_view(&src, spec, expected_component, expected_view_kind)? {
-            ImageViewPlan::Default => Ok(Some(default_view)),
-            ImageViewPlan::Custom(key) => get_or_create_custom_view(
-                device,
-                &mut self.custom_views,
-                default_view,
-                &src,
-                Some(key),
-            )
-            .map(Some),
+            ImageViewPlan::Default => Ok(Some(default)),
+            ImageViewPlan::Custom(key) => {
+                get_or_create_custom_view(device, &mut self.custom_views, default, &src, Some(key))
+                    .map(Some)
+            }
             ImageViewPlan::Incompatible(_) => Ok(None),
         }
     }
@@ -267,19 +260,14 @@ impl ImageRecord {
         expected_component: Option<ImageComponentType>,
         expected_view_kind: Option<ImageViewKind>,
     ) -> Result<Option<(vk::ImageView, vk::Format)>, VulkanError> {
-        let default_view = self.view;
-        let default_format = self.vk_format;
+        let (default, default_format) = (self.view, self.vk_format);
         let src = self.custom_view_source(handle);
         match plan_custom_storage_view(&src, spec, expected_component, expected_view_kind)? {
-            ImageViewPlan::Default => Ok(Some((default_view, default_format))),
-            ImageViewPlan::Custom(key) => get_or_create_custom_view(
-                device,
-                &mut self.custom_views,
-                default_view,
-                &src,
-                Some(key),
-            )
-            .map(|view| Some((view, key.format))),
+            ImageViewPlan::Default => Ok(Some((default, default_format))),
+            ImageViewPlan::Custom(key) => {
+                get_or_create_custom_view(device, &mut self.custom_views, default, &src, Some(key))
+                    .map(|view| Some((view, key.format)))
+            }
             ImageViewPlan::Incompatible(_) => Ok(None),
         }
     }
@@ -299,6 +287,7 @@ impl ImageRecord {
 pub struct ImageTable {
     images: HashMap<ImageHandle, ImageRecord>,
     format_features: HashMap<vk::Format, vk::FormatFeatureFlags>,
+    mirrored_sources: HashSet<ImageHandle>,
     next_id: Option<NonZeroU64>,
     pub(crate) diagnostics: ImageDiagnostics,
 }
@@ -309,9 +298,24 @@ impl ImageTable {
         Self {
             images: HashMap::new(),
             format_features: HashMap::new(),
+            mirrored_sources: HashSet::new(),
             next_id: Some(NonZeroU64::MIN),
             diagnostics: ImageDiagnostics::default(),
         }
+    }
+
+    pub(crate) fn mirrored_sources(&self) -> impl Iterator<Item = &ImageHandle> {
+        self.mirrored_sources.iter()
+    }
+
+    pub(crate) fn set_compare_mirror(
+        &mut self,
+        source: ImageHandle,
+        mirror: ImageHandle,
+    ) -> Result<(), VulkanError> {
+        self.get_mut(source)?.compare_mirror = Some(CompareMirrorState::new(mirror));
+        self.mirrored_sources.extend([source]);
+        Ok(())
     }
 
     pub(crate) fn optimal_features(
@@ -377,6 +381,8 @@ impl ImageTable {
             resource_heap_sampled_refs: 0,
             resource_heap_storage_refs: 0,
             tickets: QueueTicketSet::default(),
+            content_version: 1,
+            compare_mirror: None,
             custom_views: HashMap::new(),
         };
         self.images.extend([(handle, record)]);
@@ -438,7 +444,11 @@ impl ImageTable {
         } else {
             allocator.retire_image(handles, record.allocation, retire_after);
         }
-        Ok(())
+        self.mirrored_sources.retain(|&h| h != handle);
+        match record.compare_mirror {
+            Some(state) => self.destroy(ctx, allocator, state.mirror),
+            None => Ok(()),
+        }
     }
 
     pub fn get(&self, handle: ImageHandle) -> Result<&ImageRecord, VulkanError> {
@@ -466,6 +476,7 @@ impl ImageTable {
     }
 
     pub fn destroy_all(&mut self, device: &ash::Device, allocator: &mut VulkanAllocator) {
+        self.mirrored_sources.clear();
         for (_, mut record) in self.images.drain() {
             destroy_image_handles(device, record.take_handles());
             allocator.free_allocation_on_shutdown(device, record.allocation);

@@ -5,10 +5,11 @@ use std::mem::size_of;
 use uvr_gfx_core::{
     BUFFER_ELEMENT_FORMAT_BITS, BUFFER_ELEMENT_STRIDE_BITS, BufferElement, SamplerDesc,
 };
-use uvr_gfx10_desc::{decode_gfx10_buffer_descriptor_format, decode_gfx10_sampler_descriptor};
+use uvr_gfx10_desc::decode_gfx10_sampler_descriptor;
 
 use super::tsharp::decode_gfx10_image_descriptor;
 use super::va_target::{DescriptorVaQuery, ResolvedVaTarget};
+use super::vsharp::decode_gfx10_buffer_descriptor;
 use crate::srv_decode::{pack_image_view_fields, unpack_image_view_fields};
 use crate::state::{CbvSrvUavDescriptor, ImageDescriptorAccess};
 
@@ -27,15 +28,7 @@ const KIND_RAW_UMA_BUFFER_UAV: u32 = 9;
 const KIND_IMAGE_RAW: u32 = 10;
 const KIND_IMAGE_RAW_VIEW: u32 = 11;
 pub(super) const MIN_GFX10_BUFFER_VA: u64 = 0x1_0000;
-const GFX10_VA_HI_MASK: u32 = 0xFFFF;
-const GFX10_BUF_VA_NONCANONICAL_BIT: u32 = 0x8000;
-const GFX10_STRIDE_SHIFT: u32 = 16;
-const GFX10_STRIDE_MASK: u32 = 0x3FFF;
 pub(super) const GFX10_RSRC_TYPE_SHIFT: u32 = 28;
-const GFX10_BUF_FORMAT_FIELD: u32 = 0x7F << 12;
-const GFX10_BUF_OOB_SELECT_SHIFT: u32 = 28;
-const GFX10_BUF_TYPE_SHIFT: u32 = 30;
-const GFX10_BUF_RESERVED_MASK: u32 = (1 << 27) | (0x3 << 19);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DescriptorSlotState {
@@ -205,85 +198,6 @@ impl TaggedGuestDescriptor {
 
 pub(super) const fn le_u32(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-}
-
-fn has_valid_gfx10_dst_sels(w3: u32) -> bool {
-    [0u32, 3, 6, 9]
-        .into_iter()
-        .all(|shift| !matches!((w3 >> shift) & 0x7, 2 | 3))
-}
-
-fn decode_gfx10_buffer_descriptor(
-    bytes: [u8; 32],
-    resolve_va: impl FnOnce(DescriptorVaQuery) -> Option<ResolvedVaTarget>,
-) -> Option<DescriptorSlotState> {
-    let [w0, w1, w2, w3] = [
-        le_u32(&bytes, 0),
-        le_u32(&bytes, 4),
-        le_u32(&bytes, 8),
-        le_u32(&bytes, 12),
-    ];
-    if w3 == 0
-        || (w1 & GFX10_BUF_VA_NONCANONICAL_BIT) != 0
-        || (w3 >> GFX10_BUF_TYPE_SHIFT) != 0
-        || (w3 & GFX10_BUF_RESERVED_MASK) != 0
-        || (w3 & GFX10_BUF_FORMAT_FIELD) == 0
-        || !has_valid_gfx10_dst_sels(w3)
-    {
-        return None;
-    }
-    let gpu_va = (u64::from(w1 & GFX10_VA_HI_MASK) << 32) | u64::from(w0);
-    if gpu_va < MIN_GFX10_BUFFER_VA {
-        return None;
-    }
-    let stride = (w1 >> GFX10_STRIDE_SHIFT) & GFX10_STRIDE_MASK;
-    let format = decode_gfx10_buffer_descriptor_format(w3)?;
-    let element = BufferElement::new(stride, format)?;
-    let oob_select = (w3 >> GFX10_BUF_OOB_SELECT_SHIFT) & 0x3;
-    if oob_select == 2 {
-        let target = resolve_va(DescriptorVaQuery::buffer(gpu_va))?;
-        if target.is_image {
-            return None;
-        }
-        let size = target.byte_size.saturating_sub(target.offset);
-        if size == 0 {
-            return None;
-        }
-        return Some(DescriptorSlotState::Valid(CbvSrvUavDescriptor::Buffer {
-            resource_handle: target.resource_handle,
-            offset: target.offset,
-            size,
-            is_uav: false,
-            element,
-        }));
-    }
-    if w2 == 0 {
-        return None;
-    }
-    let byte_size = match oob_select {
-        0 | 1 if stride > 0 => u64::from(w2).checked_mul(u64::from(stride))?,
-        0 | 1 | 3 => u64::from(w2),
-        _ => return None,
-    };
-    if byte_size == 0 {
-        return None;
-    }
-    let desc = match resolve_va(DescriptorVaQuery::buffer(gpu_va)) {
-        Some(target) => CbvSrvUavDescriptor::Buffer {
-            resource_handle: target.resource_handle,
-            offset: target.offset,
-            size: byte_size,
-            is_uav: false,
-            element,
-        },
-        None => CbvSrvUavDescriptor::RawUmaBuffer {
-            gpu_va,
-            size: byte_size,
-            is_uav: false,
-            element,
-        },
-    };
-    Some(DescriptorSlotState::Valid(desc))
 }
 
 pub(crate) fn decode_raw_descriptor_bytes_with_va(

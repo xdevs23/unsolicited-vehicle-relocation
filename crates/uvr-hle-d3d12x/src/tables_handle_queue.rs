@@ -22,6 +22,7 @@ use crate::tables_msg::{
     PreparedPresent, QueueDeviceLookup, QueueTablesMsg, SubmitCommitInput, SubmitSnapshotOutput,
     SubmitTablesMsg, SubmitTranslateInput, TablesMsg,
 };
+use crate::uma_readability::TitleMemorySnapshot;
 use crate::uma_staging_pool::UmaChunkStagingSlot;
 
 impl D3D12TablesHandle {
@@ -195,7 +196,7 @@ impl D3D12TablesHandle {
         recorded_ops: Arc<[RecordedCmdOp]>,
         live_guest_mem: bool,
         uncovered_heap_staging: UncoveredHeapStaging,
-        map_version: Option<u64>,
+        title_memory: Option<TitleMemorySnapshot>,
     ) -> Result<SubmitSnapshotOutput, D3D12XError> {
         self.ask(|reply| {
             TablesMsg::Submit(Box::new(SubmitTablesMsg::SnapshotSubmitPrep {
@@ -203,7 +204,7 @@ impl D3D12TablesHandle {
                 recorded_ops,
                 live_guest_mem,
                 uncovered_heap_staging,
-                map_version,
+                title_memory,
                 reply,
             }))
         })?
@@ -240,7 +241,7 @@ impl D3D12TablesHandle {
     pub(crate) fn commit_submitted_state(
         &self,
         input: SubmitCommitInput,
-    ) -> Result<(), D3D12XError> {
+    ) -> Result<Vec<BufferHandle>, D3D12XError> {
         self.ask(|reply| {
             TablesMsg::Submit(Box::new(SubmitTablesMsg::CommitSubmittedState {
                 input: Box::new(input),

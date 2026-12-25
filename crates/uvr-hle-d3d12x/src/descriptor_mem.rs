@@ -9,6 +9,9 @@ mod tsharp;
 #[path = "descriptor_mem_va_target.rs"]
 #[forbid(unsafe_code)]
 pub(crate) mod va_target;
+#[path = "descriptor_mem_vsharp.rs"]
+#[forbid(unsafe_code)]
+mod vsharp;
 
 use uvr_gfx_core::SamplerDesc;
 use uvr_gfx10_desc::encode_gfx10_sampler_descriptor;

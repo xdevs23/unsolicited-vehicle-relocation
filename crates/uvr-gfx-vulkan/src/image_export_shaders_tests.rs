@@ -5,6 +5,9 @@ use std::io::{ErrorKind, Write};
 use std::process::{Command, Stdio};
 
 use super::{ExportTarget, build_export_fragment_spirv, build_fullscreen_vertex_spirv};
+use crate::image_export_compare_shaders::{
+    CompareMirrorTarget, build_compare_mirror_compute_spirv,
+};
 
 fn validate_for_vulkan13(name: &str, words: &[u32]) {
     let explicit_bin = std::env::var_os("SPIRV_VAL_BIN");
@@ -51,6 +54,18 @@ fn every_export_shader_validates_for_vulkan_1_3() {
         (
             "color export fragment",
             build_export_fragment_spirv(ExportTarget::Color),
+        ),
+        (
+            "compare mirror d32 compute",
+            build_compare_mirror_compute_spirv(CompareMirrorTarget::D32Float),
+        ),
+        (
+            "compare mirror d32 clamped compute",
+            build_compare_mirror_compute_spirv(CompareMirrorTarget::D32FloatClamped),
+        ),
+        (
+            "compare mirror d16 compute",
+            build_compare_mirror_compute_spirv(CompareMirrorTarget::D16Unorm),
         ),
     ];
     for (name, assembled) in shaders {

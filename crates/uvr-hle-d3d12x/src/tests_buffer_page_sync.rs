@@ -440,7 +440,7 @@ fn commit_digests_updates_in_place_when_unshared_and_cow_when_snapshot_held() {
             .get(&dev_handle)
             .and_then(|d| d.buffer_sync.get(&gpu_buffer))
             .unwrap_or_else(|| panic!("missing sync state"));
-        Arc::clone(&sync.page_digests)
+        sync.page_digests.shared()
     };
     let make_commit = |page_idx, byte| [test_digest_commit(gpu_buffer, page_idx, byte)];
 
@@ -467,7 +467,7 @@ fn record_gpu_written_buffer_pages_preserves_dirty_gen_and_armed_runs() {
     let mut dev = DeviceState::new(None, None);
     dev.buffer_refcounts.extend([(gpu_buffer, 1)]);
     let sync = dev.buffer_sync.entry(gpu_buffer).or_default();
-    Arc::make_mut(&mut sync.page_digests).extend([(1, [0x11; 32]), (2, [0x22; 32])]);
+    sync.page_digests.extend([(1, [0x11; 32]), (2, [0x22; 32])]);
     Arc::make_mut(&mut sync.armed_runs).push(crate::buffer_dirty_track::ArmedPageSpan {
         start_page: 0,
         end_page: 4,
@@ -487,7 +487,7 @@ fn record_gpu_written_buffer_pages_preserves_dirty_gen_and_armed_runs() {
         panic!("missing sync");
     };
     assert_eq!((sync.dirty_generation, sync.armed_runs.len()), (0, 1));
-    assert_eq!(sync.page_digests.get(&1), None);
-    assert_eq!(sync.page_digests.get(&2), Some(&[0x22; 32]));
-    assert_eq!(sync.page_digests.get(&3), Some(&[0xBB; 32]));
+    assert_eq!(sync.page_digests.shared().get(&1), None);
+    assert_eq!(sync.page_digests.shared().get(&2), Some(&[0x22; 32]));
+    assert_eq!(sync.page_digests.shared().get(&3), Some(&[0xBB; 32]));
 }

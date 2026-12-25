@@ -25,7 +25,8 @@ use uvr_gfx_core::{
 pub use self::actor::MockGpuHandle;
 use self::actor::{MockExecutionMsg, MockGpuMsg, MockResourceMsg};
 pub use self::caps::BdaSupport;
-use self::caps::{mock_caps, mock_caps_with_bda};
+pub(crate) use self::caps::mock_caps;
+use self::caps::mock_caps_with_bda;
 use self::state::MockSwapchain;
 pub use self::state::{
     MockGpuState, MockPresentSurfaceProvider, MockResourceLifecycleEvent, TicketWaitMode,
@@ -414,4 +415,11 @@ impl GraphicsBackend for MockGraphicsBackend {
             state: self.state.clone(),
         }))
     }
+}
+
+pub(crate) fn open_mock_device_with_caps(
+    state: MockGpuHandle,
+    caps: GpuCapabilities,
+) -> Arc<dyn GraphicsDevice> {
+    Arc::new(MockGraphicsDevice { caps, state })
 }

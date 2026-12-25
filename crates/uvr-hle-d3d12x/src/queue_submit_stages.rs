@@ -102,7 +102,7 @@ pub(crate) fn prepare_execution_submission(
             Arc::clone(&recorded_ops),
             live_guest_mem,
             uncovered_heap_staging,
-            readability.map_version(),
+            readability.title_memory(),
         )
     })?;
     profile

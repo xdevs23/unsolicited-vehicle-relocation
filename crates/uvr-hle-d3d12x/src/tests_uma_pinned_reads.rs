@@ -222,7 +222,7 @@ fn remap_between_submit_snapshot_and_dirty_resolve_is_uploaded_on_next_submit() 
                 dirty_generation: sync.map_or(0, |s| s.dirty_generation),
                 remap_seq: sync.map_or(0, |s| s.remap_seq),
                 global_va_write_epoch: 0,
-                prev_digests: sync.map(|s| Arc::clone(&s.page_digests)),
+                prev_digests: sync.map(|s| s.page_digests.shared()),
                 armed_runs: sync.map(|s| Arc::clone(&s.armed_runs)),
                 diverged_pages: Vec::new(),
                 runs: vec![BufferPageRun {

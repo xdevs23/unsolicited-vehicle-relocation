@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use uvr_gfx_core::{BufferHandle, GraphicsDevice};
 
-use crate::buffer_dirty_track::overlaps_sorted;
 use crate::buffer_page_sync::{
     BUFFER_SYNC_PAGE_SIZE, BufferFlushCandidate, BufferPageRun, BufferRunData, FlushSourceKind,
     coalesce_page_ranges, subtract_page_ranges,
@@ -73,34 +72,7 @@ fn unbaselined_diverged_pages(
     if diverged.is_empty() || sync.page_digests.is_empty() {
         return diverged;
     }
-    let total_pages: u64 = diverged.iter().fold(0u64, |acc, &(start, end)| {
-        acc.saturating_add(end.saturating_sub(start))
-    });
-    let digest_count = u64::try_from(sync.page_digests.len()).unwrap_or(u64::MAX);
-    if total_pages <= digest_count {
-        let mut out = Vec::new();
-        for &(start, end) in &diverged {
-            for page in start..end {
-                if !sync.page_digests.contains_key(&page) {
-                    match out.last_mut() {
-                        Some((_, last_end)) if *last_end == page => *last_end += 1,
-                        _ => out.push((page, page + 1)),
-                    }
-                }
-            }
-        }
-        out
-    } else {
-        let mut baselined: Vec<(u64, u64)> = sync
-            .page_digests
-            .keys()
-            .copied()
-            .filter(|&page| overlaps_sorted(&diverged, page, page.saturating_add(1)))
-            .map(|page| (page, page + 1))
-            .collect();
-        coalesce_page_ranges(&mut baselined);
-        subtract_page_ranges(&diverged, &baselined)
-    }
+    sync.page_digests.undigested_within(&diverged)
 }
 
 pub(super) fn build_flush_candidates(
@@ -179,7 +151,7 @@ pub(super) fn build_flush_candidates(
                 dirty_generation: sync.map_or(0, |s| s.dirty_generation),
                 remap_seq: sync.map_or(0, |s| s.remap_seq),
                 global_va_write_epoch,
-                prev_digests: sync.map(|s| Arc::clone(&s.page_digests)),
+                prev_digests: sync.map(|s| s.page_digests.shared()),
                 armed_runs: sync.map(|s| Arc::clone(&s.armed_runs)),
                 diverged_pages,
                 runs,

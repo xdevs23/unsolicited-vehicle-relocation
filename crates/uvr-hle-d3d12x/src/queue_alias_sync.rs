@@ -468,8 +468,7 @@ pub(crate) fn insert_alias_exports(
         undo: AliasPlanUndo {
             depth: depth_undo,
             stencil: stencil_undo,
-            claimed_stencil_clears: Vec::new(),
-            reresolve_packed_float_resources: Vec::new(),
+            ..AliasPlanUndo::default()
         },
     }
 }

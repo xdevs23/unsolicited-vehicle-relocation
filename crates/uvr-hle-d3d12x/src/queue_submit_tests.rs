@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::Duration;
 
 use uvr_bridge_abi::{ComInterfaceId, clear_com_vtables};
 use uvr_gfx_core::{
@@ -29,7 +30,7 @@ use crate::tests::mock_gfx::{MockGpuHandle, MockGpuState, MockGraphicsBackend, T
 use crate::tests::render_present_tests::ok_slot;
 use crate::tests::{create_com_obj, create_device_with_iid, make_proxy, ptr_u64};
 use crate::tests_uma_image_sync_state::release_all;
-use crate::uma_image_stream::BackgroundImageReport;
+use crate::uma_image_stream::{BackgroundImageReport, BackgroundImageUsage};
 use crate::uma_upload_metrics::FlushAttribution;
 
 fn make_ticket(role: QueueRole, point: u64) -> SubmissionTicket {
@@ -140,7 +141,7 @@ fn commit_submitted_state_preserves_newer_same_role_and_added_role_pending_waits
     }
 
     let submitted_ticket = make_ticket(QueueRole::Graphics, 9);
-    commit_submitted_state_on_tables(
+    let destroyed = commit_submitted_state_on_tables(
         &mut tables,
         &SubmitCommitInput {
             queue_handle,
@@ -157,10 +158,12 @@ fn commit_submitted_state_preserves_newer_same_role_and_added_role_pending_waits
             gpu_written_buffer_pages: Vec::new(),
             global_va_table_reservations: Vec::new(),
             buffer_stride_table_reservation: None,
+            retired_raw_uma_buffers: Vec::new(),
             background_images: BackgroundImageReport::default(),
             page_store: None,
         },
     );
+    assert_eq!(destroyed, []);
 
     let Some(queue) = tables.command_queues.get(&queue_handle) else {
         panic!("missing queue after commit");
@@ -256,6 +259,7 @@ fn idle_execution() -> PreparedExecution {
         obsolete_global_va_buffers: None,
         buffer_stride_table_reservation: None,
         obsolete_buffer_stride_buffer: None,
+        obsolete_raw_uma_buffers: None,
         deferred_draws: 0,
         alias_undo: crate::queue_alias_sync::AliasPlanUndo::default(),
         background_images: BackgroundImageReport::default(),
@@ -411,4 +415,60 @@ fn execute_prepared_submission_merges_preupload_tickets_into_submit_waits() {
 
     release_all(&module, [q_gfx, dev]);
     module.shutdown();
+}
+
+#[test]
+fn a_fast_submit_raises_the_background_image_limit_of_the_next_one() {
+    let backend = MockGraphicsBackend {
+        state: MockGpuHandle::with_state(MockGpuState::new()),
+    };
+    let Ok(gpu_dev) = backend.open_device(&DeviceOpenRequest {
+        enable_presentation: false,
+        preferred_device_uuid: None,
+        run_pipeline_cache_probe: false,
+    }) else {
+        panic!("mock device must open");
+    };
+    let mut tables = ObjectTables::with_fast_views(crate::fast_views::FastTableViews::new());
+    let dev_handle = 7u64;
+    tables.devices.extend([(
+        dev_handle,
+        crate::state::DeviceState::new(Some(gpu_dev), None),
+    )]);
+    let first_limit = tables.devices[&dev_handle].background_images.limit_bytes();
+    let mut input = idle_commit_input(dev_handle);
+    input.background_images = BackgroundImageReport {
+        usage: BackgroundImageUsage {
+            admitted_bytes: first_limit,
+            has_deferred: true,
+        },
+        elapsed: Duration::from_micros(1),
+    };
+    assert_eq!(commit_submitted_state_on_tables(&mut tables, &input), []);
+    assert_eq!(
+        tables.devices[&dev_handle].background_images.limit_bytes(),
+        2 * first_limit
+    );
+}
+
+fn idle_commit_input(dev_handle: u64) -> SubmitCommitInput {
+    SubmitCommitInput {
+        queue_handle: 0,
+        dev_handle,
+        ticket: make_ticket(QueueRole::Graphics, 1),
+        consumed_waits: Vec::new(),
+        active_staging: None,
+        digest_commits: Vec::new(),
+        unreadable_image_commits: Vec::new(),
+        buffer_sync_commits: BufferSyncCommits::default(),
+        gpu_written_images: Vec::new(),
+        alias_written_images: Vec::new(),
+        alias_refreshed_images: Vec::new(),
+        gpu_written_buffer_pages: Vec::new(),
+        global_va_table_reservations: Vec::new(),
+        buffer_stride_table_reservation: None,
+        retired_raw_uma_buffers: Vec::new(),
+        background_images: BackgroundImageReport::default(),
+        page_store: None,
+    }
 }

@@ -31,7 +31,7 @@ const fn is_computed_float_op(op: &IrOp) -> bool {
             | IrOp::Fma { .. }
             | IrOp::Convert { .. }
             | IrOp::ImageSample { .. }
-            | IrOp::ImageGather { .. }
+            | IrOp::ImageGather { dref: Some(_), .. }
             | IrOp::ImageQueryLod { .. }
     ) || matches!(
         op,

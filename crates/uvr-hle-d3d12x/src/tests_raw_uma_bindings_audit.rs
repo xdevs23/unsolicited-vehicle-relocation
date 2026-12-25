@@ -1,5 +1,16 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "tests_raw_uma_deferred_retire.rs"]
+mod deferred_retire;
+#[path = "tests_raw_uma_overlap_sync.rs"]
+mod overlap_sync;
+#[path = "tests_raw_uma_replace_sync.rs"]
+mod replace_sync;
+#[path = "tests_raw_uma_single_owner.rs"]
+mod single_owner;
+#[path = "tests_raw_uma_view_extents.rs"]
+mod view_extents;
+
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -152,7 +163,10 @@ fn overlapping_raw_uav_and_srv_windows_across_tile_boundary_share_one_buffer_han
         is_uav: false,
         element: uvr_gfx_core::BufferElement::UNSPECIFIED,
     });
-    assert_eq!(bound.into_uncovered(&mut pool), vec![(va, 0x1_8000)]);
+    assert_eq!(
+        bound.into_uncovered(&mut pool, None, None),
+        vec![(va, 0x1_8000)]
+    );
 
     let mut descs = BTreeSet::from([
         (va, ROOT_VIEW_WINDOW_BYTES),

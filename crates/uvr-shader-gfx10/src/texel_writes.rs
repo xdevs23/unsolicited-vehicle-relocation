@@ -9,7 +9,7 @@ use crate::texel_float_flow::FloatFlow;
 use crate::texel_lane_paths::{TexelWrite, ValueOrigin, WrittenLanePaths};
 use crate::texel_numeric::{Evidence, NumericUse, assembles_half_float, is_float};
 use crate::texel_origin::classify_origin;
-use crate::texel_scalar_infer::ImageKey;
+use crate::texel_scalar_infer::{ImageKey, unfiltered_texel_source};
 use crate::texel_shared::{CellId, SharedCells};
 use crate::texel_walk::{
     Carrier, FlowPath, FlowQueue, RegisterBits, ValueDefs, converts_between_register_halves,
@@ -306,12 +306,12 @@ impl CellSummaryCache {
                 continue;
             }
             if let IrOp::Extract { vector, .. } = inst.op
-                && let Some(IrOp::ImageLoad { texture, .. }) =
-                    defs.inst(vector).map(|source| &source.op)
+                && let Some(img) = defs
+                    .inst(vector)
+                    .and_then(|source| unfiltered_texel_source(&source.op))
             {
                 if path != FlowPath::Overwritten {
                     summary.copies_texel = true;
-                    let img = ImageKey::from(*texture);
                     if !summary.copied_images.contains(&img) {
                         summary.copied_images.push(img);
                     }
@@ -478,10 +478,9 @@ pub(crate) fn visit_texel_origins(
             continue;
         }
         if let IrOp::Extract { vector, .. } = inst.op
-            && matches!(
-                defs.inst(vector).map(|source| &source.op),
-                Some(IrOp::ImageLoad { .. })
-            )
+            && defs
+                .inst(vector)
+                .is_some_and(|source| unfiltered_texel_source(&source.op).is_some())
         {
             copies_texel |= path != FlowPath::Overwritten;
             visit(TexelOrigin::LoadedTexel(vector), path);

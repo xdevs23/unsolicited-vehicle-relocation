@@ -13,7 +13,7 @@ pub enum BdaSupport {
     Disabled,
 }
 
-pub(super) fn mock_caps() -> GpuCapabilities {
+pub(crate) fn mock_caps() -> GpuCapabilities {
     mock_caps_with_bda(true)
 }
 

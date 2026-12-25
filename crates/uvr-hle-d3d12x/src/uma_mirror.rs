@@ -16,19 +16,20 @@ use crate::queue_ops_query::{
     QueryResolveCandidate, copy_memory_raw_uma_slice, overlapping_copy_memory_scratch_size,
 };
 use crate::raw_uma_bindings::{
-    PooledRawUmaBindings, ROOT_VIEW_WINDOW_BYTES, raw_descriptor_offset_align,
+    PooledRawUmaBindings, ROOT_VIEW_WINDOW_BYTES, raw_descriptor_offset_align, raw_draw_streams,
 };
 use crate::raw_uma_heap_buffers::{
     UncoveredHeapStaging, collect_uncovered_resource_heap_raw_uma_slices, raw_uma_span_limits,
 };
 use crate::rectlist::{RectlistCandidate, snapshot_rectlist_draws};
 use crate::state::{
-    BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp,
-    RecordedDrawState, RecordedIndirectTarget, RootBindingView, RootViewSource,
+    CbvSrvUavDescriptor, ObjectTables, RecordedCmdOp, RecordedDrawState, RecordedIndirectTarget,
+    RootBindingView, RootViewKind, RootViewSource,
 };
 use crate::state_services::D3D12XServices;
+use crate::uma_image_chunks::uma_image_chunk_budget_bytes;
 use crate::uma_image_layout::PreparedImageLayout;
-use crate::uma_image_stream::BackgroundImageBudget;
+use crate::uma_image_stream::{BackgroundImageBudget, BackgroundImagePacer};
 use crate::uma_image_sync::{
     ImageDigestCommit, ImageUnreadableCommit, PendingImageUpload, UmaImageCandidate,
     snapshot_uma_image_candidates,
@@ -36,8 +37,8 @@ use crate::uma_image_sync::{
 use crate::uma_upload_metrics::SubmitStagingBytes;
 
 const MIN_UMA_SLICE_ALIGN: usize = 16;
-const MAX_ROOT_VIEW_UMA_BYTES: usize = 4096 * 16;
-const _: () = assert!(MAX_ROOT_VIEW_UMA_BYTES as u64 == ROOT_VIEW_WINDOW_BYTES);
+const MAX_STAGED_ROOT_VIEW_BYTES: usize = 4096 * 16;
+const _: () = assert!(MAX_STAGED_ROOT_VIEW_BYTES as u64 == ROOT_VIEW_WINDOW_BYTES);
 
 #[derive(Clone, Copy)]
 pub(crate) struct UmaStagingView<'a> {
@@ -112,6 +113,7 @@ pub(crate) struct UmaStagingSnapshot {
 pub(crate) struct UmaSubmitSnapshot {
     pub(crate) staging: Option<UmaStagingSnapshot>,
     pub(crate) pooled: PooledRawUmaBindings,
+    pub(crate) unsized_root_view_vas: BTreeSet<u64>,
 }
 
 #[derive(Default)]
@@ -119,6 +121,7 @@ struct CollectedRawUmaSlices {
     raw_slices: BTreeSet<(u64, u64)>,
     vb_ib_raw_slices: BTreeSet<(u64, u64)>,
     root_view_vas: BTreeSet<u64>,
+    unsized_root_view_vas: BTreeSet<u64>,
     query_resolves: Vec<QueryResolveCandidate>,
     copy_scratch_bytes: u64,
 }
@@ -135,6 +138,9 @@ fn collect_table_raw_uma_slices(
             && gpu_va != 0
         {
             collected.root_view_vas.extend([gpu_va]);
+            if view.kind != RootViewKind::Cbv {
+                collected.unsized_root_view_vas.extend([gpu_va]);
+            }
         }
     }
     desc_cache.visit_resource_tables(tables, bindings, live_guest_mem, |desc| {
@@ -154,23 +160,7 @@ fn collect_draw_raw_uma_slices(
     desc_cache: &mut DescriptorTableCache,
     collected: &mut CollectedRawUmaSlices,
 ) {
-    for vb in state.vertex_buffers.iter().flatten() {
-        if let BufferSource::RawUma { gpu_va, size } = vb.source
-            && gpu_va != 0
-            && size > 0
-        {
-            collected.vb_ib_raw_slices.extend([(gpu_va, size)]);
-        }
-    }
-    if let Some(BoundIndexBuffer {
-        source: BufferSource::RawUma { gpu_va, size },
-        ..
-    }) = state.index_buffer
-        && gpu_va != 0
-        && size > 0
-    {
-        collected.vb_ib_raw_slices.extend([(gpu_va, size)]);
-    }
+    collected.vb_ib_raw_slices.extend(raw_draw_streams(state));
     collect_table_raw_uma_slices(
         tables,
         state.root_bindings(),
@@ -293,6 +283,7 @@ pub(crate) fn snapshot_uma_staging(
         return Ok(UmaSubmitSnapshot {
             staging: None,
             pooled: PooledRawUmaBindings::default(),
+            unsized_root_view_vas: BTreeSet::new(),
         });
     };
     let caps = gpu_device.capabilities();
@@ -333,10 +324,10 @@ pub(crate) fn snapshot_uma_staging(
     } else {
         snapshot_rectlist_draws(tables, recorded_ops, live_guest_mem)
     };
-    let background_limit = tables
-        .devices
-        .get(&dev_handle)
-        .map_or(0, |dev| dev.background_images.limit_bytes());
+    let background_cap = BackgroundImagePacer::ceiling_bytes(uma_image_chunk_budget_bytes(caps));
+    let background_limit = tables.devices.get(&dev_handle).map_or(0, |dev| {
+        dev.background_images.limit_bytes().min(background_cap)
+    });
     let background_images = Arc::new(BackgroundImageBudget::new(background_limit));
     let layout_calc = services.surface_layout_calculator();
     let image_candidates = snapshot_uma_image_candidates(
@@ -360,6 +351,7 @@ pub(crate) fn snapshot_uma_staging(
         return Ok(UmaSubmitSnapshot {
             staging: None,
             pooled,
+            unsized_root_view_vas: collected.unsized_root_view_vas,
         });
     }
     let staging = UmaStagingSnapshot {
@@ -380,6 +372,7 @@ pub(crate) fn snapshot_uma_staging(
     Ok(UmaSubmitSnapshot {
         staging: Some(staging),
         pooled,
+        unsized_root_view_vas: collected.unsized_root_view_vas,
     })
 }
 

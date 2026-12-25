@@ -326,6 +326,7 @@ pub(crate) fn collect_unmaterialized_ops_resources(
     recorded_ops: &[RecordedCmdOp],
     live_guest_mem: bool,
     page_store: Option<&dyn PhysicalPageStore>,
+    mapped: Option<&uvr_guest_mem::ReadableVmaMap>,
 ) -> Result<UnmaterializedOps, D3D12XError> {
     let descriptor_align = tables
         .gpu_device_for(dev_handle)
@@ -379,7 +380,9 @@ pub(crate) fn collect_unmaterialized_ops_resources(
     handles.sort_unstable();
     handles.dedup();
     let uncovered_raw_slices = match tables.devices.get_mut(&dev_handle) {
-        Some(dev) if live_guest_mem => raw_slices.into_uncovered(&mut dev.raw_uma_heap_buffers),
+        Some(dev) if live_guest_mem => {
+            raw_slices.into_uncovered(&mut dev.raw_uma_heap_buffers, mapped, Some(&dev.va_map))
+        }
         _ => Vec::new(),
     };
     Ok(UnmaterializedOps {
@@ -405,6 +408,7 @@ pub(crate) fn materialize_recorded_ops_resources(
             Arc::clone(&recorded_ops),
             live_guest_mem,
             readability.shared_page_store(inner),
+            readability.page_store_map().cloned(),
         )
     })?;
     detail.time(SubmitSubStage::MaterializeAllocBuffers, || {

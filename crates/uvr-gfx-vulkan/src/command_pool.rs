@@ -34,6 +34,7 @@ pub struct SubmitResources<'a> {
     pub resource_heaps: &'a mut ResourceHeapSetPool,
     pub mesh_shader: Option<&'a ash::ext::mesh_shader::Device>,
     pub stencil_export_scratch: Option<BufferHandle>,
+    pub compare_mirror_scratch: Option<BufferHandle>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +45,7 @@ pub struct CommandSubmitterConfig {
     pub buffer_descriptor_limits: BufferDescriptorLimits,
     pub sampler_caps: SamplerDeviceCaps,
     pub timestamp_query: TimestampQueryConfig,
+    pub depth_range_unrestricted: bool,
 }
 
 fn apply_submitted_outcome(
@@ -139,7 +141,7 @@ impl CommandSubmitter {
             transfer_pool,
             default_sampler,
             samplers: SamplerCache::new(),
-            image_exports: ImageExportPipelines::default(),
+            image_exports: ImageExportPipelines::new(config.depth_range_unrestricted),
             config,
             timestamps_enabled: false,
             completed_timestamps: Vec::new(),
@@ -270,6 +272,7 @@ impl CommandSubmitter {
             descriptor_arena: &mut slot.descriptor_arena,
             image_exports: &mut self.image_exports,
             stencil_export_scratch: resources.stencil_export_scratch,
+            compare_mirror_scratch: resources.compare_mirror_scratch,
             buffers: resources.buffers,
             images: resources.images,
             pipelines: resources.pipelines,

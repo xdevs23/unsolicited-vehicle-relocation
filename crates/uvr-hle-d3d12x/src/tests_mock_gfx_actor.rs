@@ -5,13 +5,14 @@ mod handle;
 #[path = "tests_mock_gfx_msg.rs"]
 mod msg;
 
+use std::collections::HashSet;
 use std::num::NonZeroU64;
 
 use uvr_actor::{Actor, Flow, ReplyReceiver, ReplySender, reply_channel};
 use uvr_gfx_core::{
     BufferDesc, BufferHandle, BufferUsageFlags, ColorSpacePreference, GfxError, GpuFeatureFlags,
-    ImageDesc, ImageHandle, PixelFormat, ResourceHeapSetHandle, SamplerHeapSetHandle,
-    StagingUploadResult, SubmissionTicket, TimelinePoint, UploadRoute,
+    ImageDesc, ImageHandle, PixelFormat, RecordedGpuOp, ResourceHeapSetHandle,
+    SamplerHeapSetHandle, StagingUploadResult, SubmissionTicket, TimelinePoint, UploadRoute,
 };
 
 pub use self::handle::MockGpuHandle;
@@ -28,6 +29,7 @@ enum MockWaiter {
 
 struct MockGpuActor {
     state: MockGpuState,
+    destroyed_buffers: HashSet<BufferHandle>,
     waiters: Vec<MockWaiter>,
 }
 
@@ -78,8 +80,10 @@ impl MockGpuActor {
     }
 
     fn new(state: MockGpuState) -> Self {
+        let destroyed_buffers = state.destroyed_buffer_handles.iter().copied().collect();
         Self {
             state,
+            destroyed_buffers,
             waiters: Vec::new(),
         }
     }
@@ -217,6 +221,7 @@ impl MockGpuActor {
             MockResourceMsg::DestroyBuffer(handle, reply) => {
                 self.state.destroyed_buffers += 1;
                 self.state.destroyed_buffer_handles.push(handle);
+                self.destroyed_buffers.extend([handle]);
                 self.state
                     .lifecycle_log
                     .push(MockResourceLifecycleEvent::DestroyBuffer(handle));
@@ -324,6 +329,37 @@ impl MockGpuActor {
             })
     }
 
+    fn handle_submit_ops(
+        &mut self,
+        role: uvr_gfx_core::QueueRole,
+        ops: Vec<RecordedGpuOp>,
+        waits: Vec<SubmissionTicket>,
+    ) -> Result<SubmissionTicket, GfxError> {
+        if self.state.fail_next_submit {
+            self.state.fail_next_submit = false;
+            return Err(GfxError::DeviceUnavailable);
+        }
+        for op in &ops {
+            if let RecordedGpuOp::CopyBuffer(copy) = op {
+                if self.destroyed_buffers.contains(&copy.src) {
+                    return Err(GfxError::InvalidBufferHandle { handle: copy.src });
+                }
+                if self.destroyed_buffers.contains(&copy.dst) {
+                    return Err(GfxError::InvalidBufferHandle { handle: copy.dst });
+                }
+            }
+        }
+        self.state.submitted_ops.extend(ops);
+        self.state.submitted_waits.push(waits);
+        self.state.next_point += 1;
+        NonZeroU64::new(self.state.next_point)
+            .ok_or(GfxError::HandleSpaceExhausted)
+            .map(|pt| SubmissionTicket {
+                role,
+                point: TimelinePoint::new(pt),
+            })
+    }
+
     fn handle_execution(&mut self, msg: MockExecutionMsg) {
         match msg {
             MockExecutionMsg::CreateSamplerHeap(descriptor_count, reply) => {
@@ -375,22 +411,7 @@ impl MockGpuActor {
                 reply.send(self.handle_upload_buffers(uploads));
             }
             MockExecutionMsg::SubmitOps(role, ops, waits, reply) => {
-                if self.state.fail_next_submit {
-                    self.state.fail_next_submit = false;
-                    reply.send(Err(GfxError::DeviceUnavailable));
-                    return;
-                }
-                self.state.submitted_ops.extend(ops);
-                self.state.submitted_waits.push(waits);
-                self.state.next_point += 1;
-                reply.send(
-                    NonZeroU64::new(self.state.next_point)
-                        .ok_or(GfxError::HandleSpaceExhausted)
-                        .map(|pt| SubmissionTicket {
-                            role,
-                            point: TimelinePoint::new(pt),
-                        }),
-                );
+                reply.send(self.handle_submit_ops(role, ops, waits));
             }
             MockExecutionMsg::IsTicketCompleted(ticket, reply) => {
                 reply.send(self.state.is_ticket_done(ticket));

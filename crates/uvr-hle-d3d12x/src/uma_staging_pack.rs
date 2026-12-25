@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use uvr_runtime_core::SubmitStage;
 
 use super::{
-    MAX_ROOT_VIEW_UMA_BYTES, MIN_UMA_SLICE_ALIGN, PackedUmaStaging, UmaStagingPrep,
+    MAX_STAGED_ROOT_VIEW_BYTES, MIN_UMA_SLICE_ALIGN, PackedUmaStaging, UmaStagingPrep,
     UmaStagingSnapshot,
 };
 use crate::error::D3D12XError;
 use crate::queue_ops_query::{compute_copy_scratch_slice, pack_query_resolve_candidates};
+use crate::raw_uma_heap_buffers::raw_uma_span_limits;
 use crate::rectlist::pack_rectlist_candidates;
 use crate::state_services::D3D12XServices;
 use crate::uma_image_layout::PreparedImageLayout;
@@ -37,6 +38,8 @@ pub(crate) fn pack_uma_staging(
     snapshot: UmaStagingSnapshot,
     readability: &LiveUmaReadabilityMap<'_>,
 ) -> Result<Option<UmaStagingPrep>, D3D12XError> {
+    let (max_span_bytes, _) = raw_uma_span_limits(snapshot.gpu_device.capabilities());
+    readability.limit_host_views(max_span_bytes);
     let mut bytes = Vec::new();
     let offsets = pack_raw_uma_slices(
         &snapshot.raw_slices,
@@ -63,7 +66,7 @@ fn pack_remaining_staging(
     let root_views_start = bytes.len();
     let packed_root_views = pack_bounded_uma_vas(
         &snapshot.root_view_vas,
-        MAX_ROOT_VIEW_UMA_BYTES,
+        MAX_STAGED_ROOT_VIEW_BYTES,
         snapshot.entry_align,
         snapshot.max_buffer_size,
         readability,
@@ -77,7 +80,7 @@ fn pack_remaining_staging(
     let root_views_end = bytes.len();
     let packed_global_vas = pack_bounded_uma_vas(
         &snapshot.global_va_raw_vas,
-        MAX_ROOT_VIEW_UMA_BYTES,
+        MAX_STAGED_ROOT_VIEW_BYTES,
         snapshot.entry_align,
         snapshot.max_buffer_size,
         readability,

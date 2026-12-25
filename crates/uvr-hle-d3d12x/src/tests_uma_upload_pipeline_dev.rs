@@ -23,6 +23,7 @@ pub(crate) type RecordedSubmit = (QueueRole, Vec<RecordedGpuOp>);
 pub(crate) struct CapsOverrideBackend {
     inner: Arc<dyn GraphicsBackend>,
     budget_bytes: u32,
+    max_buffer_size: Option<u64>,
     pressure_code: Arc<AtomicU8>,
     submit_tx: DrainSender<RecordedSubmit>,
 }
@@ -41,12 +42,18 @@ impl CapsOverrideBackend {
             Self {
                 inner,
                 budget_bytes,
+                max_buffer_size: None,
                 pressure_code: Arc::clone(&pressure_code),
                 submit_tx,
             },
             pressure_code,
             submit_rx,
         )
+    }
+
+    pub(crate) const fn with_max_buffer_size(mut self, max_buffer_size: u64) -> Self {
+        self.max_buffer_size = Some(max_buffer_size);
+        self
     }
 }
 
@@ -71,6 +78,7 @@ impl GraphicsBackend for CapsOverrideBackend {
         Ok(Arc::new(CapsOverrideDevice::new(
             dev,
             self.budget_bytes,
+            self.max_buffer_size,
             Arc::clone(&self.pressure_code),
             self.submit_tx.clone(),
         )))
@@ -88,11 +96,17 @@ impl CapsOverrideDevice {
     pub(super) fn new(
         inner: Arc<dyn GraphicsDevice>,
         budget_bytes: u32,
+        max_buffer_size: Option<u64>,
         pressure_code: Arc<AtomicU8>,
         submit_tx: DrainSender<RecordedSubmit>,
     ) -> Self {
         let mut caps = inner.capabilities().clone();
         caps.limits.max_storage_buffer_range = budget_bytes;
+        if let Some(limit) = max_buffer_size {
+            caps.limits.max_buffer_size = Some(limit);
+            caps.limits.max_memory_allocation_size =
+                caps.limits.max_memory_allocation_size.min(limit);
+        }
         caps.queue_families = vec![
             QueueFamilyInfo {
                 family_index: 0,

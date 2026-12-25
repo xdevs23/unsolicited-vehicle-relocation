@@ -54,6 +54,8 @@ fn record_bind_pipeline(
     rec.touched_pipelines.push(handle);
     if bind_point == vk::PipelineBindPoint::GRAPHICS {
         rec.bound_graphics_pipeline = Some(handle);
+    } else if bind_point == vk::PipelineBindPoint::COMPUTE {
+        rec.bound_compute_pipeline = Some(handle);
     }
     // SAFETY: `rec.cmd_buf` is recording and `bundle.pipeline` is a live pipeline matching `bind_point`.
     unsafe {
@@ -266,11 +268,13 @@ pub fn record_command_ops(
         descriptor_arena: args.descriptor_arena,
         image_exports: args.image_exports,
         stencil_export_scratch: args.stencil_export_scratch,
+        compare_mirror_scratch: args.compare_mirror_scratch,
         buffers: args.buffers,
         images: args.images,
         pipelines: args.pipelines,
         in_render_pass: false,
         bound_graphics_pipeline: None,
+        bound_compute_pipeline: None,
         all_waits: QueueTicketSet::from_slice(args.wait_tickets),
         touched_buffers: Vec::new(),
         touched_images: Vec::new(),

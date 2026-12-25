@@ -1,20 +1,34 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+#[path = "raw_uma_draw_streams.rs"]
+mod draw_streams;
+#[path = "raw_uma_pooled_bindings.rs"]
+mod pooled;
+#[path = "raw_uma_root_extent.rs"]
+mod root_extent;
 
-use uvr_gfx_core::{BufferHandle, GpuCapabilities};
+use std::collections::{BTreeSet, HashSet};
 
+use uvr_gfx_core::GpuCapabilities;
+use uvr_guest_mem::ReadableVmaMap;
+
+pub(crate) use self::draw_streams::raw_draw_streams;
+pub(crate) use self::pooled::PooledRawUmaBindings;
+pub(crate) use self::root_extent::{
+    MAX_ROOT_VIEW_EXTENT_BYTES, ROOT_VIEW_MIN_HEADROOM_BYTES, desired_root_view_bytes,
+    root_view_alloc_range, root_view_min_headroom_bytes,
+};
+use crate::abi::D3D12_REQ_CONSTANT_BUFFER_BYTES;
 use crate::buffer_page_sync::BUFFER_SYNC_PAGE_SIZE;
 use crate::error::D3D12XError;
-use crate::queue_ops_draw::DrawTranslateCtx;
 use crate::raw_uma_heap_buffers::{RawUmaHeapBufferPool, RawUmaHeapSpan, align_slice_to_pages};
 use crate::state::{
-    BoundIndexBuffer, BufferSource, CbvSrvUavDescriptor, RecordedDrawState, RootBindingView,
-    RootViewSource, evict_map_key,
+    CbvSrvUavDescriptor, RecordedDrawState, RootBindingView, RootViewKind, RootViewSource,
 };
 use crate::uma_readability::{LiveUmaReadabilityMap, probe_live_uma_ranges};
+use crate::va_map::GpuVaMap;
 
-pub(crate) const ROOT_VIEW_WINDOW_BYTES: u64 = 64 * 1024;
+pub(crate) const ROOT_VIEW_WINDOW_BYTES: u64 = D3D12_REQ_CONSTANT_BUFFER_BYTES;
 const TILE_BYTES: u64 = ROOT_VIEW_WINDOW_BYTES * 16;
 const MIN_DESCRIPTOR_OFFSET_ALIGN: u64 = 16;
 
@@ -95,6 +109,7 @@ fn span_satisfies_cluster_align(
 pub(crate) struct BoundRawUmaSlices {
     descriptor_align: u64,
     slices: Vec<BoundSliceEntry>,
+    unsized_root_vas: Vec<u64>,
 }
 
 impl BoundRawUmaSlices {
@@ -103,6 +118,7 @@ impl BoundRawUmaSlices {
         Self {
             descriptor_align,
             slices: Vec::new(),
+            unsized_root_vas: Vec::new(),
         }
     }
 
@@ -130,28 +146,39 @@ impl BoundRawUmaSlices {
                 && gpu_va.is_multiple_of(self.descriptor_align)
             {
                 self.push(gpu_va, ROOT_VIEW_WINDOW_BYTES, true);
+                if view.kind != RootViewKind::Cbv {
+                    self.unsized_root_vas.push(gpu_va);
+                }
             }
         }
     }
 
     pub(crate) fn push_draw_streams(&mut self, state: &RecordedDrawState) {
-        for vb in state.vertex_buffers.iter().flatten() {
-            if let BufferSource::RawUma { gpu_va, size } = vb.source {
-                self.push(gpu_va, size, false);
-            }
-        }
-        if let Some(BoundIndexBuffer {
-            source: BufferSource::RawUma { gpu_va, size },
-            ..
-        }) = state.index_buffer
-        {
+        for (gpu_va, size) in raw_draw_streams(state) {
             self.push(gpu_va, size, false);
         }
     }
 
     #[must_use]
-    pub(crate) fn into_uncovered(self, pool: &mut RawUmaHeapBufferPool) -> Vec<(u64, u64)> {
+    pub(crate) fn into_uncovered(
+        mut self,
+        pool: &mut RawUmaHeapBufferPool,
+        mapped: Option<&ReadableVmaMap>,
+        va_map: Option<&GpuVaMap>,
+    ) -> Vec<(u64, u64)> {
         pool.advance_submit_gen();
+        for gpu_va in std::mem::take(&mut self.unsized_root_vas) {
+            let min_headroom = root_view_min_headroom_bytes(gpu_va, mapped, va_map);
+            let reused = pool
+                .resolve_and_touch_span(gpu_va, min_headroom)
+                .is_some_and(|span| (gpu_va - span.base_va).is_multiple_of(self.descriptor_align));
+            if !reused {
+                let (span_start, span_len) = root_view_alloc_range(gpu_va, mapped, va_map);
+                if span_len > ROOT_VIEW_WINDOW_BYTES {
+                    self.push(span_start, span_len, true);
+                }
+            }
+        }
         if self.slices.is_empty() {
             return Vec::new();
         }
@@ -214,231 +241,6 @@ pub(crate) fn plan_bound_slice_page_ranges(
         .collect();
     let readable_exact = readable_page_ranges(exact, readability)?;
     Ok(readable_tiles.into_iter().chain(readable_exact).collect())
-}
-
-#[derive(Default)]
-pub(crate) struct PooledRawUmaBindings {
-    descriptors: HashMap<(u64, u64), RawUmaHeapSpan>,
-    streams: HashMap<(u64, u64), RawUmaHeapSpan>,
-    root_views: HashMap<u64, RawUmaHeapSpan>,
-}
-
-fn take_clustered<K>(
-    clusters: &[SliceCluster],
-    cluster_spans: &[Option<RawUmaHeapSpan>],
-    unresolved: &mut BTreeSet<K>,
-    slice_of: impl Fn(&K) -> Option<(u64, u64)>,
-) -> HashMap<K, RawUmaHeapSpan>
-where
-    K: Copy + Ord + std::hash::Hash,
-{
-    let mut covered = HashMap::new();
-    unresolved.retain(|key| {
-        let span = slice_of(key).and_then(|(gpu_va, _)| {
-            let idx = clusters
-                .partition_point(|c| c.start <= gpu_va)
-                .checked_sub(1)?;
-            cluster_spans.get(idx).copied().flatten()
-        });
-        covered.extend(span.map(|span| (*key, span)));
-        span.is_none()
-    });
-    covered
-}
-
-impl PooledRawUmaBindings {
-    #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.descriptors.is_empty() && self.streams.is_empty() && self.root_views.is_empty()
-    }
-
-    pub(crate) fn take_from(
-        pool: &RawUmaHeapBufferPool,
-        descriptor_align: u64,
-        descriptor_slices: &mut BTreeSet<(u64, u64)>,
-        stream_slices: &mut BTreeSet<(u64, u64)>,
-        root_view_vas: &mut BTreeSet<u64>,
-    ) -> Self {
-        if pool.is_empty() {
-            return Self::default();
-        }
-        let mut eligible =
-            Vec::with_capacity(descriptor_slices.len() + stream_slices.len() + root_view_vas.len());
-        for &(gpu_va, size) in descriptor_slices.iter() {
-            if gpu_va != 0 && size > 0 && gpu_va.is_multiple_of(descriptor_align) {
-                eligible.push(BoundSliceEntry {
-                    gpu_va,
-                    size,
-                    needs_descriptor_align: true,
-                });
-            }
-        }
-        for &(gpu_va, size) in stream_slices.iter() {
-            if gpu_va != 0 && size > 0 {
-                eligible.push(BoundSliceEntry {
-                    gpu_va,
-                    size,
-                    needs_descriptor_align: false,
-                });
-            }
-        }
-        for &gpu_va in root_view_vas.iter() {
-            if gpu_va != 0 && gpu_va.is_multiple_of(descriptor_align) {
-                eligible.push(BoundSliceEntry {
-                    gpu_va,
-                    size: ROOT_VIEW_WINDOW_BYTES,
-                    needs_descriptor_align: true,
-                });
-            }
-        }
-        let clusters = build_slice_clusters(&eligible);
-        if clusters.is_empty() {
-            return Self::default();
-        }
-        let cluster_spans: Vec<Option<RawUmaHeapSpan>> = clusters
-            .iter()
-            .map(|cluster| {
-                pool.resolve_span(cluster.start, cluster.end - cluster.start)
-                    .filter(|span| span_satisfies_cluster_align(span, cluster, descriptor_align))
-            })
-            .collect();
-        Self {
-            descriptors: take_clustered(
-                &clusters,
-                &cluster_spans,
-                descriptor_slices,
-                |&(gpu_va, size)| {
-                    (gpu_va != 0 && size > 0 && gpu_va.is_multiple_of(descriptor_align))
-                        .then_some((gpu_va, size))
-                },
-            ),
-            streams: take_clustered(
-                &clusters,
-                &cluster_spans,
-                stream_slices,
-                |&(gpu_va, size)| (gpu_va != 0 && size > 0).then_some((gpu_va, size)),
-            ),
-            root_views: take_clustered(&clusters, &cluster_spans, root_view_vas, |&gpu_va| {
-                (gpu_va != 0 && gpu_va.is_multiple_of(descriptor_align))
-                    .then_some((gpu_va, ROOT_VIEW_WINDOW_BYTES))
-            }),
-        }
-    }
-
-    pub(crate) fn retain_live_buffers(&mut self, is_live: impl Fn(BufferHandle) -> bool) {
-        self.descriptors.retain(|_, span| is_live(span.buffer));
-        self.streams.retain(|_, span| is_live(span.buffer));
-        self.root_views.retain(|_, span| is_live(span.buffer));
-    }
-
-    pub(crate) fn retain_readable(
-        &mut self,
-        readability: &LiveUmaReadabilityMap<'_>,
-    ) -> Result<(), D3D12XError> {
-        if self.is_empty() {
-            return Ok(());
-        }
-        let desc_keys: Vec<(u64, u64)> = self.descriptors.keys().copied().collect();
-        let stream_keys: Vec<(u64, u64)> = self.streams.keys().copied().collect();
-        let root_keys: Vec<u64> = self.root_views.keys().copied().collect();
-        let mut ranges = Vec::with_capacity(desc_keys.len() + stream_keys.len() + root_keys.len());
-        let to_len = |size: u64| usize::try_from(size).unwrap_or(0);
-        for &(va, size) in &desc_keys {
-            ranges.push((va, to_len(size)));
-        }
-        for &(va, size) in &stream_keys {
-            ranges.push((va, to_len(size)));
-        }
-        for &va in &root_keys {
-            ranges.push((va, to_len(ROOT_VIEW_WINDOW_BYTES)));
-        }
-        let readable = probe_live_uma_ranges(&ranges, readability, |&range| range)?;
-        let mut flags = readable.into_iter();
-        for key in desc_keys {
-            if !flags.next().unwrap_or(false) {
-                evict_map_key(&mut self.descriptors, &key);
-            }
-        }
-        for key in stream_keys {
-            if !flags.next().unwrap_or(false) {
-                evict_map_key(&mut self.streams, &key);
-            }
-        }
-        for key in root_keys {
-            if !flags.next().unwrap_or(false) {
-                evict_map_key(&mut self.root_views, &key);
-            }
-        }
-        Ok(())
-    }
-
-    #[must_use]
-    pub(crate) fn resolve_descriptor(&self, gpu_va: u64, size: u64) -> Option<(BufferHandle, u64)> {
-        self.descriptors
-            .get(&(gpu_va, size))
-            .map(|span| offset_in_span(span, gpu_va))
-    }
-
-    #[must_use]
-    pub(crate) fn resolve_root_view(&self, gpu_va: u64) -> Option<(BufferHandle, u64, u64)> {
-        self.root_views.get(&gpu_va).map(|span| {
-            let (buffer, offset) = offset_in_span(span, gpu_va);
-            (buffer, offset, ROOT_VIEW_WINDOW_BYTES)
-        })
-    }
-
-    pub(crate) fn buffer_slices(&self) -> impl Iterator<Item = (RawUmaHeapSpan, u64, u64)> {
-        self.descriptors
-            .iter()
-            .chain(&self.streams)
-            .map(|(&(gpu_va, size), &span)| (span, gpu_va, size))
-    }
-
-    pub(crate) fn root_view_slices(&self) -> impl Iterator<Item = (RawUmaHeapSpan, u64, u64)> {
-        self.root_views
-            .iter()
-            .map(|(&gpu_va, &span)| (span, gpu_va, ROOT_VIEW_WINDOW_BYTES))
-    }
-}
-
-fn offset_in_span(span: &RawUmaHeapSpan, gpu_va: u64) -> (BufferHandle, u64) {
-    (span.buffer, gpu_va - span.base_va)
-}
-
-impl DrawTranslateCtx<'_> {
-    #[must_use]
-    pub(crate) fn resolve_raw_descriptor(
-        &self,
-        gpu_va: u64,
-        size: u64,
-    ) -> Option<(BufferHandle, u64)> {
-        self.pooled_raw_uma
-            .descriptors
-            .get(&(gpu_va, size))
-            .map(|span| offset_in_span(span, gpu_va))
-            .or_else(|| self.uma_staging?.resolve(gpu_va, size))
-    }
-
-    #[must_use]
-    pub(crate) fn resolve_raw_stream(&self, gpu_va: u64, size: u64) -> Option<(BufferHandle, u64)> {
-        self.pooled_raw_uma
-            .streams
-            .get(&(gpu_va, size))
-            .map(|span| offset_in_span(span, gpu_va))
-            .or_else(|| self.uma_staging?.resolve(gpu_va, size))
-    }
-
-    #[must_use]
-    pub(crate) fn resolve_raw_root_view(&self, gpu_va: u64) -> Option<(BufferHandle, u64, u64)> {
-        self.pooled_raw_uma
-            .root_views
-            .get(&gpu_va)
-            .map(|span| {
-                let (buffer, offset) = offset_in_span(span, gpu_va);
-                (buffer, offset, ROOT_VIEW_WINDOW_BYTES)
-            })
-            .or_else(|| self.uma_staging?.resolve_root_view(gpu_va))
-    }
 }
 
 const _: () = assert!(TILE_BYTES.is_multiple_of(BUFFER_SYNC_PAGE_SIZE));

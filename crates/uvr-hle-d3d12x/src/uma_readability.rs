@@ -26,11 +26,18 @@ struct PageStoreSnapshot {
     pinned_store: Option<Arc<dyn PhysicalPageStore>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct TitleMemorySnapshot {
+    pub(crate) map_version: u64,
+    pub(crate) mapped: ReadableVmaMap,
+}
+
 pub(crate) struct LiveUmaReadabilityMap<'a> {
     page_store: Option<&'a dyn PhysicalPageStore>,
     profile: &'a SubmitProfile,
     page_store_snapshot: Option<PageStoreSnapshot>,
     host_vma_map: OnceInit<Option<ReadableVmaMap>>,
+    max_host_view_bytes: OnceInit<u64>,
 }
 
 impl<'a> LiveUmaReadabilityMap<'a> {
@@ -60,7 +67,13 @@ impl<'a> LiveUmaReadabilityMap<'a> {
             profile,
             page_store_snapshot,
             host_vma_map: OnceInit::new(),
+            max_host_view_bytes: OnceInit::new(),
         })
+    }
+
+    pub(crate) fn limit_host_views(&self, max_bytes: u64) {
+        let limit = self.max_host_view_bytes.get_or_init(|| max_bytes);
+        debug_assert_eq!(*limit, max_bytes);
     }
 
     #[must_use]
@@ -95,6 +108,16 @@ impl<'a> LiveUmaReadabilityMap<'a> {
         self.page_store_snapshot
             .as_ref()
             .map(|snapshot| snapshot.map_version)
+    }
+
+    #[must_use]
+    pub(crate) fn title_memory(&self) -> Option<TitleMemorySnapshot> {
+        self.page_store_snapshot
+            .as_ref()
+            .map(|snapshot| TitleMemorySnapshot {
+                map_version: snapshot.map_version,
+                mapped: snapshot.mapped.clone(),
+            })
     }
 
     #[must_use]
@@ -162,6 +185,12 @@ impl<'a> LiveUmaReadabilityMap<'a> {
         Ok(probe_live_uma_region(start, len, None)?.is_some())
     }
 
+    fn exceeds_host_view_limit(&self, len_u64: u64) -> bool {
+        self.max_host_view_bytes
+            .get()
+            .is_some_and(|&max| len_u64 > max)
+    }
+
     pub(crate) fn classify_range(
         &self,
         addr: u64,
@@ -185,12 +214,18 @@ impl<'a> LiveUmaReadabilityMap<'a> {
             {
                 return Ok(Some(LiveUmaSource::PageStore));
             }
+            if self.exceeds_host_view_limit(len_u64) {
+                return Ok(None);
+            }
             return Ok(self
                 .is_host_readable(addr, end)?
                 .then_some(LiveUmaSource::HostProcess));
         };
         if mapped.contains_range(addr, len_u64) {
             return Ok(Some(LiveUmaSource::PageStore));
+        }
+        if self.exceeds_host_view_limit(len_u64) {
+            return Ok(None);
         }
         Ok(self
             .is_host_readable(addr, end)?

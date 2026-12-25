@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::iter::Peekable;
+use std::ops::Bound;
 
 use uvr_gfx_core::BufferHandle;
 use uvr_runtime_core::{GPU_VA_40BIT_LIMIT, UMA_VA_LIMIT};
@@ -308,6 +309,37 @@ impl GpuVaMap {
                     .range((base_va, 0)..=(base_va, u64::MAX))
                     .map(|(_, entry)| (entry, false)),
             )
+    }
+
+    #[must_use]
+    pub(crate) fn next_base_after(&self, gpu_va: u64, limit: u64) -> Option<u64> {
+        if gpu_va >= limit {
+            return None;
+        }
+        let committed = self
+            .entries
+            .range((Bound::Excluded(gpu_va), Bound::Excluded(limit)))
+            .next()
+            .map(|(&base, _)| base);
+        let placed = self
+            .placed
+            .range((
+                Bound::Excluded((gpu_va, u64::MAX)),
+                Bound::Excluded((limit, 0)),
+            ))
+            .next()
+            .map(|(&(base, _), _)| base);
+        match (committed, placed) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn has_overlap(&self, start: u64, end: u64) -> bool {
+        let mut found = false;
+        self.for_each_overlapping(start, end, |_| found = true);
+        found
     }
 
     pub fn for_each_overlapping(&self, start: u64, end: u64, mut visit: impl FnMut(&GpuVaEntry)) {

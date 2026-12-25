@@ -2,9 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use uvr_shader_core::{
-    IrInst, IrModule, IrOp, IrType, ResourceRef, ScalarType, ShaderError, ValueId,
-};
+use uvr_shader_core::{IrModule, IrOp, IrType, ResourceRef, ScalarType, ShaderError, ValueId};
 
 use crate::dense_val::DenseValSet;
 use crate::ssa_graph::SsaGraph;
@@ -32,28 +30,84 @@ impl From<ResourceRef> for ImageKey {
 }
 
 #[derive(Clone, Copy, Default)]
+enum FloatBias {
+    #[default]
+    None,
+    Overwritten,
+    Tentative,
+    TentativeAndOverwritten,
+}
+
+impl FloatBias {
+    const fn with_overwritten(self) -> Self {
+        match self {
+            Self::None | Self::Overwritten => Self::Overwritten,
+            Self::Tentative | Self::TentativeAndOverwritten => Self::TentativeAndOverwritten,
+        }
+    }
+
+    const fn with_tentative(self) -> Self {
+        match self {
+            Self::None | Self::Tentative => Self::Tentative,
+            Self::Overwritten | Self::TentativeAndOverwritten => Self::TentativeAndOverwritten,
+        }
+    }
+
+    const fn is_tentative(self) -> bool {
+        matches!(self, Self::Tentative | Self::TentativeAndOverwritten)
+    }
+
+    const fn is_overwritten(self) -> bool {
+        matches!(self, Self::Overwritten | Self::TentativeAndOverwritten)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 struct ImageEvidence {
     current_uses: Option<NumericUse>,
     conclusive_integer: bool,
-    overwritten_float: bool,
+    has_load_or_store: bool,
+    float_bias: FloatBias,
 }
 
 impl ImageEvidence {
     fn record(&mut self, evidence: Evidence, path: FlowPath) {
         let float = evidence.numeric == NumericUse::Float;
         if path == FlowPath::Overwritten {
-            self.overwritten_float |= float;
+            if float {
+                self.float_bias = self.float_bias.with_overwritten();
+            }
             return;
         }
         self.current_uses = NumericUse::join(self.current_uses, Some(evidence.numeric));
         self.conclusive_integer |= !float && evidence.conclusive && path == FlowPath::Straight;
     }
 
+    fn record_read(&mut self, evidence: Evidence, path: FlowPath) {
+        if evidence.numeric == NumericUse::Float
+            && !evidence.conclusive
+            && path != FlowPath::Overwritten
+        {
+            self.float_bias = self.float_bias.with_tentative();
+        } else {
+            self.record(evidence, path);
+        }
+    }
+
+    const fn resolved_use(self) -> Option<NumericUse> {
+        if self.float_bias.is_tentative() && !self.conclusive_integer {
+            Some(NumericUse::Float)
+        } else {
+            self.current_uses
+        }
+    }
+
     const fn integer_scalar(self) -> Option<ScalarType> {
-        if self.overwritten_float && !self.conclusive_integer {
+        if (self.float_bias.is_overwritten() || !self.has_load_or_store) && !self.conclusive_integer
+        {
             return None;
         }
-        match self.current_uses {
+        match self.resolved_use() {
             None | Some(NumericUse::Float) => None,
             Some(NumericUse::Signed) => Some(ScalarType::I32),
             Some(NumericUse::Integer | NumericUse::Unsigned) => Some(ScalarType::U32),
@@ -81,7 +135,7 @@ impl ImageEvidenceMap {
         let evidence = self
             .images
             .get(&key)
-            .filter(|evidence| evidence.current_uses.is_some())?;
+            .filter(|evidence| evidence.resolved_use().is_some())?;
         Some(
             evidence
                 .integer_scalar()
@@ -128,9 +182,14 @@ impl ImageEvidenceMap {
     }
 }
 
-fn loaded_image(inst: &IrInst) -> Option<ImageKey> {
-    match inst.op {
-        IrOp::ImageLoad { texture, .. } => Some(texture.into()),
+pub(crate) fn unfiltered_texel_source(op: &IrOp) -> Option<ImageKey> {
+    match *op {
+        IrOp::ImageLoad { texture, .. }
+        | IrOp::ImageGather {
+            texture,
+            dref: None,
+            ..
+        } => Some(texture.into()),
         _ => None,
     }
 }
@@ -152,7 +211,13 @@ fn record_read_evidence(
                 users,
                 float_flow,
                 (same_type[0].0, &results),
-                &mut |evidence, path| images.record(key, evidence, path),
+                &mut |evidence, path| {
+                    images
+                        .images
+                        .entry(key)
+                        .or_default()
+                        .record_read(evidence, path);
+                },
             );
         }
     }
@@ -170,7 +235,9 @@ fn record_write_evidence(
         TexelOrigin::Evidence(evidence) => images.record(target, evidence, path),
         TexelOrigin::LoadedTexel(vector) => {
             if path != FlowPath::Overwritten
-                && let Some(source) = defs.inst(vector).and_then(loaded_image)
+                && let Some(source) = defs
+                    .inst(vector)
+                    .and_then(|inst| unfiltered_texel_source(&inst.op))
             {
                 images.copies.push(TexelCopy {
                     from: source,
@@ -206,7 +273,11 @@ pub(crate) fn infer_integer_images(
     for (block, inst) in located {
         match inst.op {
             IrOp::ImageSample { texture, .. }
-            | IrOp::ImageGather { texture, .. }
+            | IrOp::ImageGather {
+                texture,
+                dref: Some(_),
+                ..
+            }
             | IrOp::ImageQueryLod { texture, .. } => {
                 let filtered = NumericUse::Float.conclusive();
                 images.record(texture.into(), filtered, FlowPath::Straight);
@@ -217,22 +288,37 @@ pub(crate) fn infer_integer_images(
                 predicate,
                 ..
             } => {
+                let key = ImageKey::from(texture);
+                images.images.entry(key).or_default().has_load_or_store = true;
                 let write = TexelWrite {
                     block,
                     texel: value,
                     predicate,
                 };
-                stores.push((ImageKey::from(texture), write));
+                stores.push((key, write));
             }
             IrOp::ImageAtomic { texture, .. }
             | IrOp::ImageAtomicCompareExchange { texture, .. } => {
                 atomics.push(ImageKey::from(texture));
             }
             IrOp::ImageLoad { texture, .. } => {
+                let key = ImageKey::from(texture);
+                images.images.entry(key).or_default().has_load_or_store = true;
                 if let Some(result) = inst.result {
                     has_d16_loads |= RegisterBits::of_type(inst.result_type) == RegisterBits::Low;
-                    let texels = loads.entry(texture.into()).or_default();
-                    texels.push((inst.result_type, result));
+                    loads
+                        .entry(key)
+                        .or_default()
+                        .push((inst.result_type, result));
+                }
+            }
+            IrOp::ImageGather { texture, .. } => {
+                if let Some(result) = inst.result {
+                    has_d16_loads |= RegisterBits::of_type(inst.result_type) == RegisterBits::Low;
+                    loads
+                        .entry(texture.into())
+                        .or_default()
+                        .push((inst.result_type, result));
                 }
             }
             _ => {}

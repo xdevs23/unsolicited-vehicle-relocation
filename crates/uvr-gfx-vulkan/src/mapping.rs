@@ -53,6 +53,7 @@ bitflags! {
         const VERTEX_ATTRIBUTE_ROBUSTNESS = 1 << 20;
         const SHADER_IMAGE_ATOMIC_INT64 = 1 << 21;
         const DYNAMIC_RENDERING_UNUSED_ATTACHMENTS = 1 << 22;
+        const DEPTH_RANGE_UNRESTRICTED = 1 << 23;
     }
 }
 
@@ -143,6 +144,10 @@ impl DeviceExtensionSet {
             (
                 ash::ext::dynamic_rendering_unused_attachments::NAME,
                 Self::DYNAMIC_RENDERING_UNUSED_ATTACHMENTS,
+            ),
+            (
+                ash::ext::depth_range_unrestricted::NAME,
+                Self::DEPTH_RANGE_UNRESTRICTED,
             ),
         ];
         for (name, flag) in pairs {

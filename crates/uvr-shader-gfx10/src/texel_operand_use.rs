@@ -14,6 +14,7 @@ use crate::texel_numeric::{
     is_shifted_float_special, is_shifted_half_special, is_signed_zero, merges_float_field,
     ordered_use, shifts_float_field, unary_evidence,
 };
+use crate::texel_reads::ValueUsers;
 use crate::texel_walk::{Carrier, RegisterBits, ValueDefs, is_packed_16bit_vector, scalar_of};
 
 const fn atomic_evidence(op: AtomicOp) -> Option<Evidence> {
@@ -42,6 +43,7 @@ const fn reduce_evidence(op: SubgroupReduceOp, scalar: ScalarType) -> Option<Evi
         (SubgroupReduceOp::BitAnd | SubgroupReduceOp::BitOr, Some(numeric)) => {
             Some(numeric.conclusive())
         }
+        (_, Some(NumericUse::Float)) => Some(NumericUse::Float.conclusive()),
         (_, Some(numeric)) => Some(numeric.suggestive()),
         (_, None) => None,
     }
@@ -228,8 +230,31 @@ fn classify_field_extract(
     })
 }
 
+fn feeds_float_bit_add_sub(defs: &ValueDefs<'_>, users: &ValueUsers<'_>, mut val: ValueId) -> bool {
+    for _ in 0..8 {
+        let mut next_bitcast = None;
+        for &user in users.of_value(val) {
+            match user.op {
+                IrOp::Binary {
+                    op: op @ (BinaryOp::Add | BinaryOp::Sub),
+                    lhs,
+                    rhs,
+                } if is_float_bit_add_sub(defs, op, lhs, rhs) => return true,
+                IrOp::Bitcast { .. } => next_bitcast = user.result,
+                _ => {}
+            }
+        }
+        match next_bitcast {
+            Some(next) => val = next,
+            None => return false,
+        }
+    }
+    false
+}
+
 fn classify_binary_use(
     defs: &ValueDefs<'_>,
+    users: &ValueUsers<'_>,
     float_flow: &FloatFlow,
     inst: &IrInst,
     carrier: Carrier,
@@ -244,6 +269,26 @@ fn classify_binary_use(
     }
     if is_shift(bop) && carrier.value == rhs {
         return Some(NumericUse::Unsigned.conclusive());
+    }
+    let other = if carrier.value == lhs { rhs } else { lhs };
+    if texel != RegisterBits::Low {
+        if matches!(bop, BinaryOp::Add | BinaryOp::Sub) && is_float_bit_add_sub(defs, bop, lhs, rhs)
+        {
+            return Some(NumericUse::Float.conclusive());
+        }
+        let reads_float_field = if is_shift(bop) {
+            shifts_float_field(defs, other)
+                || (matches!(bop, BinaryOp::ShrLogical | BinaryOp::ShrArith)
+                    && defs.constant(other) == Some(1)
+                    && inst
+                        .result
+                        .is_some_and(|result| feeds_float_bit_add_sub(defs, users, result)))
+        } else {
+            is_bitwise(bop) && merges_float_field(defs, bop, other)
+        };
+        if reads_float_field {
+            return Some(NumericUse::Float.conclusive());
+        }
     }
     let tracks_float_bits = matches!(
         bop,
@@ -260,22 +305,10 @@ fn classify_binary_use(
             .result
             .is_some_and(|result| float_flow.feeds_float(result, texel))
     {
-        return Some(NumericUse::Float.conclusive());
+        return Some(NumericUse::Float.suggestive());
     }
-    let other = if carrier.value == lhs { rhs } else { lhs };
     if texel == RegisterBits::Low {
         return classify_half_operand_use(defs, bop, scalar, other, carrier.bits);
-    }
-    if matches!(bop, BinaryOp::Add | BinaryOp::Sub) && is_float_bit_add_sub(defs, bop, lhs, rhs) {
-        return Some(NumericUse::Float.conclusive());
-    }
-    let reads_float_field = if is_shift(bop) {
-        shifts_float_field(defs, other)
-    } else {
-        is_bitwise(bop) && merges_float_field(defs, bop, other)
-    };
-    if reads_float_field {
-        return Some(NumericUse::Float.conclusive());
     }
     integer_binary_evidence(defs, bop, scalar, other)
 }
@@ -330,6 +363,7 @@ fn classify_compare_use(
 
 pub(crate) fn classify_operand_use(
     defs: &ValueDefs<'_>,
+    users: &ValueUsers<'_>,
     float_flow: &FloatFlow,
     inst: &IrInst,
     carrier: Carrier,
@@ -347,7 +381,9 @@ pub(crate) fn classify_operand_use(
             Some(NumericUse::Unsigned.conclusive())
         }
         IrOp::Unary { op, .. } => unary_evidence(op, scalar),
-        IrOp::Binary { .. } => classify_binary_use(defs, float_flow, inst, carrier, scalar, texel),
+        IrOp::Binary { .. } => {
+            classify_binary_use(defs, users, float_flow, inst, carrier, scalar, texel)
+        }
         IrOp::Fma { .. } => ordered_use(scalar).map(NumericUse::conclusive),
         IrOp::Compare {
             predicate,

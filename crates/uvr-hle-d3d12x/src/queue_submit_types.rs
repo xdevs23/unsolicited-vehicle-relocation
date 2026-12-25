@@ -8,6 +8,7 @@ use uvr_gfx_core::{
 };
 use uvr_runtime_core::PhysicalPageStore;
 
+use crate::buffer_page_sync::BufferPageDigestCommit;
 use crate::buffer_stride_table::{BufferStrideTableReservation, BufferStrideTableSync};
 use crate::global_va_table::{
     GlobalVaTableReservation, GlobalVaTableSync, destroy_global_va_table_buffers,
@@ -18,11 +19,16 @@ use crate::queue_flush::{BufferSyncCommits, PersistentFlushJob, ResolvedSourceFl
 use crate::queue_ops::TranslatedOps;
 use crate::queue_ops_query::QueryStagingView;
 use crate::queue_write_value::PendingValueWrite;
+use crate::raw_uma_heap_buffers::{
+    PendingSpanCopy, destroy_raw_uma_heap_buffer, emit_pending_span_copies,
+};
 use crate::state::{ObjectTables, RecordedCmdOp};
 use crate::state_services::D3D12XServices;
+use crate::tables_msg::SubmitTranslateInput;
 use crate::uma_image_stream::BackgroundImageReport;
 use crate::uma_image_sync::{ImageDigestCommit, ImageUnreadableCommit};
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingView};
+use crate::uma_staging_pool::finalize_uma_staging_commits;
 use crate::uma_upload_pipeline::UmaImagePreuploadResult;
 
 pub(crate) struct GpuSubmission {
@@ -49,6 +55,7 @@ pub(crate) struct PreparedExecution {
     pub obsolete_global_va_buffers: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
     pub buffer_stride_table_reservation: Option<BufferStrideTableReservation>,
     pub obsolete_buffer_stride_buffer: Option<(Arc<dyn GraphicsDevice>, BufferHandle)>,
+    pub obsolete_raw_uma_buffers: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
     pub deferred_draws: u64,
     pub alias_undo: AliasPlanUndo,
     pub background_images: BackgroundImageReport,
@@ -120,9 +127,149 @@ pub(super) fn merge_alias_written_images(
     base
 }
 
+pub(super) fn collect_submit_uploaded_images(
+    preupload: &UmaImagePreuploadResult,
+    uma_prep: Option<&UmaStagingPrep>,
+) -> Vec<ImageHandle> {
+    let mut uploaded = preupload.uploaded_images();
+    if let Some(prep) = uma_prep {
+        uploaded.extend(
+            prep.packed
+                .image_digest_commits
+                .iter()
+                .filter(|c| c.uploaded)
+                .map(|c| c.image),
+        );
+    }
+    uploaded
+}
+
+pub(super) fn retain_live_submit_inputs(
+    dev: &crate::state::DeviceState,
+    input: &mut SubmitTranslateInput,
+) {
+    let live_img = |img: &ImageHandle| dev.image_refcounts.contains_key(img);
+    let live_buf = |buf: &BufferHandle| dev.buffer_refcounts.contains_key(buf);
+    if let Some(prep) = input.uma_prep.as_mut() {
+        let p = &mut prep.packed;
+        p.image_uploads.retain(|u| live_img(&u.image));
+        p.image_digest_commits.retain(|c| live_img(&c.image));
+        p.image_unreadable_commits.retain(|c| live_img(&c.image));
+    }
+    let pre = &mut input.preupload;
+    pre.digest_commits.retain(|c| live_img(&c.image));
+    pre.unreadable_commits.retain(|c| live_img(&c.image));
+    let flushes = &mut input.resolved_flushes;
+    flushes.flushes.retain(|(_, buf, ..)| live_buf(buf));
+    flushes.digest_commits.retain(|c| live_buf(&c.buffer));
+    flushes.armed_commits.retain(|c| live_buf(&c.buffer));
+    flushes.unreadable_commits.retain(|c| live_buf(&c.buffer));
+    input.pooled_raw_uma.retain_live_buffers(|b| live_buf(&b));
+}
+
+pub(super) struct EmittedRawUmaSpanCopies {
+    pub copies: Vec<PendingSpanCopy>,
+    pub retired: Vec<BufferHandle>,
+    pub obsolete: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
+}
+
+impl EmittedRawUmaSpanCopies {
+    pub(super) fn attach_undo(
+        self,
+        undo: &mut AliasPlanUndo,
+        claimed_stencil_clears: Vec<ImageHandle>,
+        reresolve_packed_float_resources: Vec<u64>,
+    ) -> Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)> {
+        undo.claimed_stencil_clears = claimed_stencil_clears;
+        undo.reresolve_packed_float_resources = reresolve_packed_float_resources;
+        undo.pending_raw_uma_span_copies = self.copies;
+        undo.deferred_retired_raw_uma_buffers = self.retired;
+        self.obsolete
+    }
+}
+
+pub(super) fn take_and_emit_raw_uma_span_copies(
+    tables: &mut ObjectTables,
+    dev_handle: u64,
+    digest_commits: &[BufferPageDigestCommit],
+    gpu_ops: &mut Vec<RecordedGpuOp>,
+) -> EmittedRawUmaSpanCopies {
+    let Some(dev) = tables.devices.get_mut(&dev_handle) else {
+        return EmittedRawUmaSpanCopies {
+            copies: Vec::new(),
+            retired: Vec::new(),
+            obsolete: None,
+        };
+    };
+    let (copies, retired) = dev.raw_uma_heap_buffers.take_pending_span_replacements();
+    emit_pending_span_copies(&copies, digest_commits, gpu_ops);
+    let obsolete = (!retired.is_empty())
+        .then(|| {
+            dev.gpu_device
+                .as_ref()
+                .map(|gdev| (Arc::clone(gdev), retired.clone()))
+        })
+        .flatten();
+    EmittedRawUmaSpanCopies {
+        copies,
+        retired,
+        obsolete,
+    }
+}
+
+pub(crate) fn take_obsolete_raw_uma_buffers(
+    obsolete: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
+) -> (Option<Arc<dyn GraphicsDevice>>, Vec<BufferHandle>) {
+    match obsolete {
+        Some((gdev, buffers)) => (Some(gdev), buffers),
+        None => (None, Vec::new()),
+    }
+}
+
+pub(crate) fn destroy_obsolete_raw_uma_buffers(
+    gdev: Option<Arc<dyn GraphicsDevice>>,
+    buffers: Vec<BufferHandle>,
+) {
+    if let Some(gdev) = gdev {
+        for buf in buffers {
+            destroy_raw_uma_heap_buffer(gdev.as_ref(), buf);
+        }
+    }
+}
+
+pub(super) struct FinalizedStagingCommits {
+    pub background_image_staged_bytes: u64,
+    pub preuploaded_images: Vec<ImageHandle>,
+    pub digest_commits: Vec<ImageDigestCommit>,
+    pub unreadable_image_commits: Vec<ImageUnreadableCommit>,
+}
+
+pub(super) fn finalize_staging_and_preupload(
+    uma_prep: Option<UmaStagingPrep>,
+    active_staging: Option<BufferHandle>,
+    preupload: &mut UmaImagePreuploadResult,
+    flushes: &mut Vec<PersistentFlushJob>,
+) -> FinalizedStagingCommits {
+    let background_image_staged_bytes = uma_prep
+        .as_ref()
+        .map_or(0, |p| p.packed.background_image_staged_bytes);
+    let (mut digest_commits, mut unreadable_image_commits) =
+        finalize_uma_staging_commits(uma_prep, active_staging, flushes);
+    let preuploaded_images = preupload.uploaded_images();
+    digest_commits.extend(std::mem::take(&mut preupload.digest_commits));
+    unreadable_image_commits.extend(std::mem::take(&mut preupload.unreadable_commits));
+    FinalizedStagingCommits {
+        background_image_staged_bytes,
+        preuploaded_images,
+        digest_commits,
+        unreadable_image_commits,
+    }
+}
+
 pub(super) struct AssemblePreparedArgs {
     pub active_staging: Option<BufferHandle>,
     pub obsolete_staging: Option<(Arc<dyn GraphicsDevice>, BufferHandle)>,
+    pub obsolete_raw_uma_buffers: Option<(Arc<dyn GraphicsDevice>, Vec<BufferHandle>)>,
     pub flushes: Vec<PersistentFlushJob>,
     pub resolved_flushes: ResolvedSourceFlushes,
     pub preupload: UmaImagePreuploadResult,
@@ -140,6 +287,7 @@ pub(super) fn assemble_prepared_execution(args: AssemblePreparedArgs) -> Prepare
     let AssemblePreparedArgs {
         active_staging,
         obsolete_staging,
+        obsolete_raw_uma_buffers,
         flushes,
         resolved_flushes,
         preupload,
@@ -178,6 +326,7 @@ pub(super) fn assemble_prepared_execution(args: AssemblePreparedArgs) -> Prepare
         obsolete_global_va_buffers: global_va_sync.retired_buffers,
         buffer_stride_table_reservation: stride_sync.reservation,
         obsolete_buffer_stride_buffer: stride_sync.retired_buffer,
+        obsolete_raw_uma_buffers,
         deferred_draws: translated.deferred_draws,
         alias_undo: alias_plan.undo,
         background_images: preupload.background_images,

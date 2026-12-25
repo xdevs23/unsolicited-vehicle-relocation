@@ -3,10 +3,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::abi::D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-use crate::parallel_work::worker_count;
-
-const SUBMIT_STREAM_TIME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+const SUBMIT_STREAM_TIME: Duration = Duration::from_millis(100);
+const MIN_SUBMIT_STREAM_BYTES: u64 = 4 << 20;
+const INITIAL_SUBMIT_STREAM_BYTES: u64 = 32 << 20;
+const MAX_SUBMIT_STREAM_BYTES: u64 = 256 << 20;
 
 #[derive(Debug)]
 pub(crate) struct BackgroundImageBudget {
@@ -104,16 +104,15 @@ pub(crate) struct BackgroundImagePacer {
 impl Default for BackgroundImagePacer {
     fn default() -> Self {
         Self {
-            limit_bytes: Self::floor_bytes(),
+            limit_bytes: INITIAL_SUBMIT_STREAM_BYTES,
         }
     }
 }
 
 impl BackgroundImagePacer {
-    fn floor_bytes() -> u64 {
-        u64::try_from(worker_count().get())
-            .unwrap_or(1)
-            .saturating_mul(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
+    #[must_use]
+    pub(crate) fn ceiling_bytes(chunk_budget_bytes: u64) -> u64 {
+        chunk_budget_bytes.min(MAX_SUBMIT_STREAM_BYTES)
     }
 
     #[must_use]
@@ -126,6 +125,8 @@ impl BackgroundImagePacer {
         if usage.admitted_bytes == 0 {
             return;
         }
+        let cap = max_bytes.min(MAX_SUBMIT_STREAM_BYTES);
+        let floor = MIN_SUBMIT_STREAM_BYTES.min(cap);
         let affordable = u128::from(usage.admitted_bytes)
             .saturating_mul(SUBMIT_STREAM_TIME.as_nanos())
             / elapsed.as_nanos().max(1);
@@ -139,7 +140,7 @@ impl BackgroundImagePacer {
         } else {
             self.limit_bytes
         };
-        self.limit_bytes = next.min(max_bytes).max(Self::floor_bytes());
+        self.limit_bytes = next.clamp(floor, cap);
     }
 }
 

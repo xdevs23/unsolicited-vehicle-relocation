@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use uvr_gfx_core::BufferHandle;
-use uvr_guest_mem::GuestBuffer;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use uvr_gfx_core::{BufferHandle, ContentDigest, DrawVariantKey};
+use uvr_guest_mem::{GuestBuffer, ReadableVmaMap};
+
+use super::super::spans::normalize_global_va_spans;
+use super::collect_staging_global_va_spans;
 use crate::buffer_dirty_track::BufferSyncCommits;
 use crate::buffer_page_sync::{
     BUFFER_SYNC_PAGE_SIZE, commit_uma_buffer_sync, record_gpu_written_buffer_pages,
@@ -11,9 +16,10 @@ use crate::buffer_page_sync::{
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::guest_address::tests::{HEAP, STRUCTURE_VA, TraceDevice, buffer_handle, lookup};
 use crate::queue_flush::snapshot_source_flushes;
-use crate::queue_ops::WrittenResources;
+use crate::queue_ops::{WrittenResources, collect_uav_writes};
 use crate::raw_uma_bindings::PooledRawUmaBindings;
-use crate::state::RecordedCmdOp;
+use crate::raw_uma_heap_buffers::{RawUmaHeapBufferPool, RawUmaHeapSpan};
+use crate::state::{BoundRootView, RecordedCmdOp, RootBindingView, RootViewKind, RootViewSource};
 use crate::tests_live_uma_fixture::with_readability;
 
 pub(super) const PAGE_BYTES: usize = 4096;
@@ -233,5 +239,200 @@ fn cpu_rewrite_after_gpu_write_on_unbaselined_unarmed_page_uploads_next_flush() 
     assert_eq!(
         fixture.device().buffer_sync[&span_buf].gpu_diverged_pages,
         []
+    );
+}
+
+#[test]
+fn root_uav_writes_past_64_kib_are_possible_and_preserve_unrelated_definite_buffers() {
+    let (span_a, span_b, span_c) = (buffer_handle(70), buffer_handle(71), buffer_handle(72));
+    let mut fixture = TraceDevice::new();
+    fixture.add_heap(HEAP, &[]);
+    let va_b = STRUCTURE_VA + 256 * BUFFER_SYNC_PAGE_SIZE;
+    let va_c = STRUCTURE_VA + 32 * BUFFER_SYNC_PAGE_SIZE;
+    fixture.add_bound_only_span(va_b, 16 * BUFFER_SYNC_PAGE_SIZE, span_b);
+    fixture.add_bound_only_span(va_c, 16 * BUFFER_SYNC_PAGE_SIZE, span_c);
+    fixture.add_bound_only_span(STRUCTURE_VA, 300 * BUFFER_SYNC_PAGE_SIZE, span_a);
+    let dev = fixture.dev_handle;
+
+    record_gpu_written_buffer_pages(&mut fixture.direct.tables, dev, span_b, &[(0, 16)]);
+    commit_uma_buffer_sync(
+        &mut fixture.direct.tables,
+        dev,
+        &BufferSyncCommits {
+            possibly_gpu_written: vec![(span_c, vec![(0, 16)])],
+            ..BufferSyncCommits::default()
+        },
+    );
+
+    let mut pool = RawUmaHeapBufferPool::default();
+    assert!(pool.try_insert_with_kind(
+        RawUmaHeapSpan {
+            base_va: STRUCTURE_VA,
+            byte_size: 300 * BUFFER_SYNC_PAGE_SIZE,
+            buffer: span_a,
+        },
+        false,
+    ));
+    let mut roots = BTreeSet::from([STRUCTURE_VA]);
+    let mut pooled = PooledRawUmaBindings::take_from(
+        &pool,
+        256,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+        &mut roots,
+    );
+    let mapped = ReadableVmaMap::from_coalesced(Arc::from([(
+        STRUCTURE_VA,
+        STRUCTURE_VA + 300 * BUFFER_SYNC_PAGE_SIZE,
+    )]));
+    pooled.extend_unsized_root_views(&BTreeSet::from([STRUCTURE_VA]), &mapped, None, None);
+
+    let root_views = [BoundRootView {
+        param_index: 0,
+        kind: RootViewKind::Uav,
+        source: RootViewSource::RawUma {
+            gpu_va: STRUCTURE_VA,
+        },
+    }];
+    let variant = DrawVariantKey::default();
+    let bindings = RootBindingView {
+        pipeline_digest: ContentDigest::from_bytes([9; 32]),
+        variant: &variant,
+        pso_root_layout: None,
+        root_views: &root_views,
+        root_tables: &[],
+        root_signature: None,
+        bound_resource_heap: None,
+    };
+    let mut desc_cache = DescriptorTableCache::new(&fixture.direct.tables, dev);
+    let mut written = WrittenResources::default();
+    collect_uav_writes(
+        &fixture.direct.tables,
+        dev,
+        &mut desc_cache,
+        &pooled,
+        bindings,
+        true,
+        &mut written,
+    );
+    let translated = written.into_translated(Vec::new(), 0, false);
+    for (buf, pages) in &translated.written_buffer_pages {
+        record_gpu_written_buffer_pages(&mut fixture.direct.tables, dev, *buf, pages);
+    }
+    commit_uma_buffer_sync(
+        &mut fixture.direct.tables,
+        dev,
+        &BufferSyncCommits {
+            possibly_gpu_written: translated.possibly_written_buffer_pages,
+            ..BufferSyncCommits::default()
+        },
+    );
+
+    let ops = [fixture.trace(HEAP)];
+    let entries = fixture.table_entries(&ops);
+    let host_a = fixture.host_address(span_a);
+    let host_b = fixture.host_address(span_b);
+    for page in [0u64, 15, 20, 32, 40, 50] {
+        let va = STRUCTURE_VA + page * BUFFER_SYNC_PAGE_SIZE;
+        assert_eq!(
+            lookup(&entries, va),
+            Some(host_a + page * BUFFER_SYNC_PAGE_SIZE),
+            "page {page} must map to newer root UAV span_a"
+        );
+    }
+    for page in [256u64, 260, 271] {
+        let va = STRUCTURE_VA + page * BUFFER_SYNC_PAGE_SIZE;
+        assert_eq!(
+            lookup(&entries, va),
+            Some(host_b + (page - 256) * BUFFER_SYNC_PAGE_SIZE),
+            "unrelated definite GPU-written span_b at X+1MiB (page {page}) must not be stolen by span_a"
+        );
+    }
+}
+
+#[test]
+fn bound_root_uav_outranks_unreferenced_older_resident_span_in_global_va_table() {
+    let (old_small, new_wide) = (buffer_handle(80), buffer_handle(81));
+    let mut fixture = TraceDevice::new();
+    fixture.add_heap(HEAP, &[]);
+    fixture.add_bound_only_span(STRUCTURE_VA, BUFFER_SYNC_PAGE_SIZE, old_small);
+    fixture.add_bound_only_span(STRUCTURE_VA, 64 * BUFFER_SYNC_PAGE_SIZE, new_wide);
+
+    let mut pool = RawUmaHeapBufferPool::default();
+    assert!(pool.try_insert_with_kind(
+        RawUmaHeapSpan {
+            base_va: STRUCTURE_VA,
+            byte_size: 64 * BUFFER_SYNC_PAGE_SIZE,
+            buffer: new_wide,
+        },
+        false,
+    ));
+    let mut roots = BTreeSet::from([STRUCTURE_VA]);
+    let mut pooled = PooledRawUmaBindings::take_from(
+        &pool,
+        256,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+        &mut roots,
+    );
+    let mapped = ReadableVmaMap::from_coalesced(Arc::from([(
+        STRUCTURE_VA,
+        STRUCTURE_VA + 64 * BUFFER_SYNC_PAGE_SIZE,
+    )]));
+    pooled.extend_unsized_root_views(&BTreeSet::from([STRUCTURE_VA]), &mapped, None, None);
+
+    let Some(gpu) = fixture.device().gpu_device.as_ref().map(Arc::clone) else {
+        panic!("mock gpu device must exist");
+    };
+    let spans =
+        collect_staging_global_va_spans(fixture.device(), gpu.as_ref(), None, None, &pooled);
+    let entries = normalize_global_va_spans(&spans);
+    let host_wide = fixture.host_address(new_wide);
+    assert_eq!(lookup(&entries, STRUCTURE_VA), Some(host_wide));
+    assert_eq!(
+        lookup(&entries, STRUCTURE_VA + 32 * BUFFER_SYNC_PAGE_SIZE),
+        Some(host_wide + 32 * BUFFER_SYNC_PAGE_SIZE)
+    );
+}
+
+#[test]
+fn global_va_table_includes_full_pooled_root_view_range_past_64_kib() {
+    const SPAN_BYTES: u64 = 5 << 20;
+    let span_buf = buffer_handle(72);
+    let mut fixture = TraceDevice::new();
+    fixture.add_heap(HEAP, &[]);
+    let host_addr = fixture.host_address(span_buf);
+
+    let mut pool = RawUmaHeapBufferPool::default();
+    assert!(pool.try_insert_with_kind(
+        RawUmaHeapSpan {
+            base_va: STRUCTURE_VA,
+            byte_size: SPAN_BYTES,
+            buffer: span_buf,
+        },
+        false,
+    ));
+    let mut roots = BTreeSet::from([STRUCTURE_VA]);
+    let mut pooled = PooledRawUmaBindings::take_from(
+        &pool,
+        256,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+        &mut roots,
+    );
+    let mapped =
+        ReadableVmaMap::from_coalesced(Arc::from([(STRUCTURE_VA, STRUCTURE_VA + SPAN_BYTES)]));
+    pooled.extend_unsized_root_views(&BTreeSet::from([STRUCTURE_VA]), &mapped, None, None);
+
+    let Some(gpu) = fixture.device().gpu_device.as_ref().map(Arc::clone) else {
+        panic!("mock gpu device must exist");
+    };
+    let spans =
+        collect_staging_global_va_spans(fixture.device(), gpu.as_ref(), None, None, &pooled);
+    let entries = normalize_global_va_spans(&spans);
+    let probe_offset = 2 << 20;
+    assert_eq!(
+        lookup(&entries, STRUCTURE_VA + probe_offset),
+        Some(host_addr + probe_offset)
     );
 }

@@ -130,7 +130,8 @@ pub(crate) fn visit_texel_uses(
     }
     while let Some((from, path)) = queue.pop() {
         for &inst in users.of_value(from.value) {
-            if let Some(evidence) = classify_operand_use(defs, float_flow, inst, from, bits) {
+            if let Some(evidence) = classify_operand_use(defs, users, float_flow, inst, from, bits)
+            {
                 visit(evidence, path);
             }
             if let Some(value) = inst.result

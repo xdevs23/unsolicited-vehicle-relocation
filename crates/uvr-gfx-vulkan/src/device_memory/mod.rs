@@ -45,6 +45,7 @@ pub struct MemorySubsystem {
     pub sampler_heaps: SamplerHeapSetPool,
     pub resource_heaps: ResourceHeapSetPool,
     pub depth_copy_scratch: Option<(BufferHandle, u64)>,
+    pub compare_mirror_scratch: Option<(BufferHandle, u64)>,
 }
 
 pub(crate) struct MemoryActorContext {

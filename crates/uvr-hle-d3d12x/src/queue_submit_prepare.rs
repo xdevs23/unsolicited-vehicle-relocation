@@ -13,8 +13,13 @@ use uvr_runtime_core::PhysicalPageStore;
 
 use self::types::{
     AssemblePreparedArgs, abort_global_va_sync, assemble_prepared_execution, build_staging_views,
+    collect_submit_uploaded_images, finalize_staging_and_preupload, retain_live_submit_inputs,
+    take_and_emit_raw_uma_span_copies,
 };
-pub(crate) use self::types::{ExecutionContext, GpuSubmission, PreparedExecution};
+pub(crate) use self::types::{
+    ExecutionContext, GpuSubmission, PreparedExecution, destroy_obsolete_raw_uma_buffers,
+    take_obsolete_raw_uma_buffers,
+};
 use crate::buffer_stride_table::{BufferStrideBatch, sync_buffer_stride_table};
 use crate::descriptor_table_cache::DescriptorTableCache;
 use crate::error::D3D12XError;
@@ -28,7 +33,7 @@ use crate::queue_ops::{TranslateOpsCtx, translate_recorded_ops};
 use crate::queue_ops_clear::clear_new_stencil_companions;
 use crate::queue_ops_query::QueryStagingView;
 use crate::raw_uma_bindings::PooledRawUmaBindings;
-use crate::raw_uma_heap_buffers::UncoveredHeapStaging;
+use crate::raw_uma_heap_buffers::{UncoveredHeapStaging, sync_overlapping_bound_spans};
 use crate::resource_heap_sync::{
     mark_slots_for_reresolve, retire_gpu_handle_from_resource_heaps, sync_bound_resource_heaps,
 };
@@ -39,7 +44,8 @@ use crate::submit_detail::SnapshotTiming;
 use crate::tables_msg::{SubmitSnapshotOutput, SubmitTranslateInput};
 use crate::uma_image_sync::emit_uma_image_upload_prefix;
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingView, UmaSubmitSnapshot, snapshot_uma_staging};
-use crate::uma_staging_pool::{finalize_uma_staging_commits, install_submit_uma_staging};
+use crate::uma_readability::TitleMemorySnapshot;
+use crate::uma_staging_pool::install_submit_uma_staging;
 use crate::uma_upload_pipeline::UmaImagePreuploadResult;
 
 #[derive(Clone, Copy)]
@@ -197,23 +203,6 @@ fn build_gpu_submission(
     (Some(submission), alias_plan)
 }
 
-fn collect_submit_uploaded_images(
-    preupload: &UmaImagePreuploadResult,
-    uma_prep: Option<&UmaStagingPrep>,
-) -> Vec<ImageHandle> {
-    let mut uploaded = preupload.uploaded_images();
-    if let Some(prep) = uma_prep {
-        uploaded.extend(
-            prep.packed
-                .image_digest_commits
-                .iter()
-                .filter(|c| c.uploaded)
-                .map(|c| c.image),
-        );
-    }
-    uploaded
-}
-
 #[derive(Clone, Copy)]
 struct HeapTableSyncArgs<'a> {
     uma_view: Option<UmaStagingView<'a>>,
@@ -284,7 +273,6 @@ fn translate_prepared_execution(
     if let Some(prep) = uma_prep.as_ref() {
         emit_uma_image_upload_prefix(active_staging, &prep.packed.image_uploads, &mut gpu_ops);
     }
-    let uma_prefix_op_count = gpu_ops.len();
     let uploaded_images = collect_submit_uploaded_images(&preupload, uma_prep.as_ref());
     let (global_va_sync, affected_packed_float) = sync_submit_tables_and_heaps(
         tables,
@@ -325,57 +313,63 @@ fn translate_prepared_execution(
                 return Err(err);
             }
         };
+    let emitted = take_and_emit_raw_uma_span_copies(
+        tables,
+        ctx.dev_handle,
+        &resolved_flushes.digest_commits,
+        &mut gpu_ops,
+    );
+    let uma_prefix_op_count = gpu_ops.len();
     gpu_ops.extend(std::mem::take(&mut translated.ops));
-    let background_image_staged_bytes = uma_prep
-        .as_ref()
-        .map_or(0, |prep| prep.packed.background_image_staged_bytes);
-    let (mut digest_commits, mut unreadable_image_commits) =
-        finalize_uma_staging_commits(uma_prep, active_staging, &mut flushes);
-    let preuploaded_images = preupload.uploaded_images();
-    digest_commits.extend(std::mem::take(&mut preupload.digest_commits));
-    unreadable_image_commits.extend(std::mem::take(&mut preupload.unreadable_commits));
+    let finalized =
+        finalize_staging_and_preupload(uma_prep, active_staging, &mut preupload, &mut flushes);
     let (submission, mut alias_plan) = build_gpu_submission(
         tables,
         ctx,
-        &preuploaded_images,
+        &finalized.preuploaded_images,
         uma_prefix_op_count,
         stencil_init_clear_count,
         gpu_ops,
         waits,
     );
-    alias_plan.undo.claimed_stencil_clears = claimed_stencil_clears;
-    alias_plan.undo.reresolve_packed_float_resources = affected_packed_float;
+    let obsolete_raw_uma_buffers = emitted.attach_undo(
+        &mut alias_plan.undo,
+        claimed_stencil_clears,
+        affected_packed_float,
+    );
     Ok(assemble_prepared_execution(AssemblePreparedArgs {
         active_staging,
         obsolete_staging,
+        obsolete_raw_uma_buffers,
         flushes,
         resolved_flushes,
         preupload,
-        digest_commits,
-        unreadable_image_commits,
+        digest_commits: finalized.digest_commits,
+        unreadable_image_commits: finalized.unreadable_image_commits,
         translated,
         global_va_sync,
         stride_sync,
         alias_plan,
-        background_image_staged_bytes,
+        background_image_staged_bytes: finalized.background_image_staged_bytes,
         submission,
     }))
 }
 
 pub(crate) fn snapshot_submit_prep_on_tables(
     services: &D3D12XServices,
-    tables: &ObjectTables,
+    tables: &mut ObjectTables,
     dev_handle: u64,
     recorded_ops: &[RecordedCmdOp],
     live_guest_mem: bool,
     uncovered_heap_staging: UncoveredHeapStaging,
-    map_version: Option<u64>,
+    title_memory: Option<&TitleMemorySnapshot>,
 ) -> Result<SubmitSnapshotOutput, D3D12XError> {
     let entered_actor_at = Instant::now();
     let mut desc_cache = DescriptorTableCache::new(tables, dev_handle);
     let UmaSubmitSnapshot {
         staging: uma_snapshot,
-        pooled: pooled_raw_uma,
+        pooled: mut pooled_raw_uma,
+        unsized_root_view_vas,
     } = snapshot_uma_staging(
         services,
         tables,
@@ -385,6 +379,23 @@ pub(crate) fn snapshot_submit_prep_on_tables(
         uncovered_heap_staging,
         &mut desc_cache,
     )?;
+    if let Some(title_memory) = title_memory {
+        let dev = tables.devices.get(&dev_handle);
+        let va_map = dev.map(|d| &d.va_map);
+        let pool_upgrade = dev.and_then(|d| {
+            let align = crate::raw_uma_bindings::raw_descriptor_offset_align(
+                d.gpu_device.as_ref()?.capabilities(),
+            );
+            Some((&d.raw_uma_heap_buffers, align))
+        });
+        pooled_raw_uma.extend_unsized_root_views(
+            &unsized_root_view_vas,
+            &title_memory.mapped,
+            va_map,
+            pool_upgrade,
+        );
+    }
+    sync_overlapping_bound_spans(tables, dev_handle, &pooled_raw_uma, recorded_ops);
     let staging_done_at = Instant::now();
     let flush_snapshot = snapshot_source_flushes(
         tables,
@@ -393,7 +404,7 @@ pub(crate) fn snapshot_submit_prep_on_tables(
         live_guest_mem,
         &pooled_raw_uma,
         &mut desc_cache,
-        map_version,
+        title_memory.map(|memory| memory.map_version),
     )?;
     Ok(SubmitSnapshotOutput {
         desc_cache,
@@ -431,23 +442,7 @@ pub(crate) fn translate_submit_execution_on_tables(
             handle: input.dev_handle,
         });
     };
-    let live_img = |img: &ImageHandle| dev.image_refcounts.contains_key(img);
-    let live_buf = |buf: &BufferHandle| dev.buffer_refcounts.contains_key(buf);
-    if let Some(prep) = input.uma_prep.as_mut() {
-        let p = &mut prep.packed;
-        p.image_uploads.retain(|u| live_img(&u.image));
-        p.image_digest_commits.retain(|c| live_img(&c.image));
-        p.image_unreadable_commits.retain(|c| live_img(&c.image));
-    }
-    let pre = &mut input.preupload;
-    pre.digest_commits.retain(|c| live_img(&c.image));
-    pre.unreadable_commits.retain(|c| live_img(&c.image));
-    let flushes = &mut input.resolved_flushes;
-    flushes.flushes.retain(|(_, buf, ..)| live_buf(buf));
-    flushes.digest_commits.retain(|c| live_buf(&c.buffer));
-    flushes.armed_commits.retain(|c| live_buf(&c.buffer));
-    flushes.unreadable_commits.retain(|c| live_buf(&c.buffer));
-    input.pooled_raw_uma.retain_live_buffers(|b| live_buf(&b));
+    retain_live_submit_inputs(dev, &mut input);
     let ctx = ExecutionContext {
         queue_handle: input.queue_handle,
         dev_handle: input.dev_handle,

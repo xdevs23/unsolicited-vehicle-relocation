@@ -113,7 +113,7 @@ pub(super) fn assert_direct_ring_buffer_page_digest_count(ring_mem: &GuestBuffer
         .devices
         .get(&dev.handle)
         .and_then(|d| d.buffer_sync.get(&gbuf))
-        .map_or(0, |s| s.page_digests.len());
+        .map_or(0, |s| s.page_digests.shared().len());
     assert!(page_digest_count <= 2);
     assert_eq!(page_digest_count, 2);
     for obj in [ring_res, cmd, alloc, pso, dev] {

@@ -214,7 +214,7 @@ impl PipelineResolverFactory for FixedSlotResolverFactory {
 #[test]
 fn decode_gfx10_vsharp_with_stride_zero_stride_and_vertex_rejection() {
     let va = 0x0000_1234_5678_9000u64;
-    let raw_strided = encode_vsharp(va, 16, 30, 0x0002_403C);
+    let raw_strided = encode_vsharp(va, 16, 30, 0x0002_4FAC);
 
     let mapped = decode_raw_descriptor_bytes_with_va(raw_strided, |query| {
         assert_eq!((query.gpu_va, query.image_shape), (va, None));
@@ -250,7 +250,7 @@ fn decode_gfx10_vsharp_with_stride_zero_stride_and_vertex_rejection() {
         decode_raw_descriptor_bytes_with_va(raw_strided, |_| None),
         uma_slot(va, 480, 16)
     );
-    let raw_unstrided = encode_vsharp(va, 0, 1024, 0x0002_403C);
+    let raw_unstrided = encode_vsharp(va, 0, 1024, 0x0002_4FAC);
     assert_eq!(
         decode_raw_descriptor_bytes_with_va(raw_unstrided, |_| None),
         uma_slot(va, 1024, 0)
@@ -270,9 +270,9 @@ fn decode_gfx10_vsharp_with_stride_zero_stride_and_vertex_rejection() {
         decode_raw_descriptor_bytes_with_va(bad_type, |_| None),
         None
     );
-    let low_va = encode_vsharp(0x4000, 16, 30, 0x0002_403C);
+    let low_va = encode_vsharp(0x4000, 16, 30, 0x0002_4FAC);
     assert_eq!(decode_raw_descriptor_bytes_with_va(low_va, |_| None), None);
-    let zero_records = encode_vsharp(va, 16, 0, 0x0002_403C);
+    let zero_records = encode_vsharp(va, 16, 0, 0x0002_4FAC);
     assert_eq!(
         decode_raw_descriptor_bytes_with_va(zero_records, |_| None),
         None
@@ -304,10 +304,10 @@ fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounde
 
     let srv_p = make_proxy(ComInterfaceId::D3D12Resource, srv_tex.handle);
     dt.ok_live(dev, 18, &[ptr_u64(&raw const srv_p), 0, ring_host + inc]);
-    let vsharp_mapped = encode_vsharp(mapped_va + 64, 16, 30, 0x0002_403C);
+    let vsharp_mapped = encode_vsharp(mapped_va + 64, 16, 30, 0x0002_4FAC);
     assert!(ring_mem.write_at(2 * inc_usize, &vsharp_mapped));
     assert!(ring_mem.write_at(3 * inc_usize, &vertex_like_bytes()));
-    let trailing_vsharp = encode_vsharp(mapped_va + 256, 0, 128, 0x0002_403C);
+    let trailing_vsharp = encode_vsharp(mapped_va + 256, 0, 128, 0x0002_4FAC);
     assert!(ring_mem.write_at(4 * inc_usize, &trailing_vsharp));
 
     let buf_entry = |offset, size, stride| CbvSrvUavDescriptor::Buffer {
@@ -344,7 +344,7 @@ fn mixed_table_bounded_scan_skips_zeroed_and_non_descriptor_slots_while_unbounde
     );
 
     let uma_va = 0x0000_7000_1234_0000u64;
-    assert!(ring_mem.write_at(2 * inc_usize, &encode_vsharp(uma_va, 16, 30, 0x0002_403C)));
+    assert!(ring_mem.write_at(2 * inc_usize, &encode_vsharp(uma_va, 16, 30, 0x0002_4FAC)));
     assert_eq!(
         DescriptorTableCache::new(&dt.tables, dev.handle)
             .get_or_scan(&dt.tables, ring_gpu, true, Some(3))
@@ -407,7 +407,7 @@ fn draw_uses_pipeline_slot_limit_to_bind_mixed_zeroed_uvrd_and_vsharp_uma_table(
     );
     assert!(ring_mem.write_at(
         2 * inc_usize,
-        &encode_vsharp(uma_buf.addr(), 16, 30, 0x0002_403C),
+        &encode_vsharp(uma_buf.addr(), 16, 30, 0x0002_4FAC),
     ));
     assert!(ring_mem.write_at(3 * inc_usize, &vertex_like_bytes()));
 

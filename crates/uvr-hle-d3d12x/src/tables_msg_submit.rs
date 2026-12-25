@@ -24,6 +24,7 @@ use crate::submit_detail::SnapshotTiming;
 use crate::uma_image_stream::BackgroundImageReport;
 use crate::uma_image_sync::{ImageDigestCommit, ImageUnreadableCommit};
 use crate::uma_mirror::{UmaStagingPrep, UmaStagingSnapshot};
+use crate::uma_readability::TitleMemorySnapshot;
 use crate::uma_staging_pool::UmaChunkStagingSlot;
 use crate::uma_upload_pipeline::UmaImagePreuploadResult;
 
@@ -74,6 +75,7 @@ pub(crate) struct SubmitCommitInput {
     pub(crate) gpu_written_buffer_pages: Vec<(BufferHandle, Vec<(u64, u64)>)>,
     pub(crate) global_va_table_reservations: Vec<GlobalVaTableReservation>,
     pub(crate) buffer_stride_table_reservation: Option<BufferStrideTableReservation>,
+    pub(crate) retired_raw_uma_buffers: Vec<BufferHandle>,
     pub(crate) background_images: BackgroundImageReport,
     pub(crate) page_store: Option<Arc<dyn PhysicalPageStore>>,
 }
@@ -96,7 +98,7 @@ pub(crate) enum SubmitTablesMsg {
         recorded_ops: Arc<[RecordedCmdOp]>,
         live_guest_mem: bool,
         uncovered_heap_staging: UncoveredHeapStaging,
-        map_version: Option<u64>,
+        title_memory: Option<TitleMemorySnapshot>,
         reply: ReplySender<Result<SubmitSnapshotOutput, D3D12XError>>,
     },
     SelectUmaStagingAlloc {
@@ -111,7 +113,7 @@ pub(crate) enum SubmitTablesMsg {
     },
     CommitSubmittedState {
         input: Box<SubmitCommitInput>,
-        reply: ReplySender<()>,
+        reply: ReplySender<Vec<BufferHandle>>,
     },
     TakeUmaChunkStagingSlots {
         dev_handle: u64,

@@ -218,6 +218,10 @@ fn build_submitter_config(
         },
         sampler_caps: probed.sampler_caps,
         timestamp_query,
+        depth_range_unrestricted: probed
+            .plan
+            .enabled_extensions
+            .contains(crate::mapping::DeviceExtensionSet::DEPTH_RANGE_UNRESTRICTED),
     }
 }
 
@@ -316,6 +320,7 @@ fn init_subsystems(
         sampler_heaps: SamplerHeapSetPool::new(),
         resource_heaps: ResourceHeapSetPool::new(),
         depth_copy_scratch: None,
+        compare_mirror_scratch: None,
     };
     Ok((completion, memory, pipelines))
 }

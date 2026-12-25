@@ -21,6 +21,8 @@ mod command_transfer;
 mod command_transfer_validate;
 mod command_viewport;
 #[forbid(unsafe_code)]
+mod compare_mirror_stage;
+#[forbid(unsafe_code)]
 mod depth_copy_stage;
 mod descriptor_arena;
 mod device;
@@ -45,6 +47,8 @@ mod image_create;
 #[forbid(unsafe_code)]
 mod image_diagnostics;
 mod image_export;
+#[forbid(unsafe_code)]
+mod image_export_compare_shaders;
 mod image_export_pipelines;
 #[forbid(unsafe_code)]
 mod image_export_shaders;

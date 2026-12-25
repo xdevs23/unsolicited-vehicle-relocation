@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 pub use crate::abi::rtv_dsv_decode::*;
+pub(crate) use crate::abi::view_limits::*;
 pub use crate::abi_cmd::*;
 
 #[path = "rtv_dsv_decode.rs"]
 pub mod rtv_dsv_decode;
+#[path = "abi_view_limits.rs"]
+mod view_limits;
 
 pub const D3D_ROOT_SIGNATURE_VERSION_1_0: u32 = 1;
 pub const D3D_ROOT_SIGNATURE_VERSION_1_1: u32 = 2;

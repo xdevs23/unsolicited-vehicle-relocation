@@ -38,7 +38,7 @@ fn gfx10_descriptor_type_dispatch_ignores_trailing_bytes_and_preserves_image_sub
     vsharp_with_trailing[0..4].copy_from_slice(&0x6789_0000u32.to_le_bytes());
     vsharp_with_trailing[4..8].copy_from_slice(&(0x2345u32 | (16u32 << 16)).to_le_bytes());
     vsharp_with_trailing[8..12].copy_from_slice(&4u32.to_le_bytes());
-    vsharp_with_trailing[12..16].copy_from_slice(&0x0002_403Cu32.to_le_bytes());
+    vsharp_with_trailing[12..16].copy_from_slice(&0x0002_4FACu32.to_le_bytes());
     vsharp_with_trailing[16..20].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
     assert_eq!(
         decode_raw_descriptor_bytes_with_va(vsharp_with_trailing, |_| None),

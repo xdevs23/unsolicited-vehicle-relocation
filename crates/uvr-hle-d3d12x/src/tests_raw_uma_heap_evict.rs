@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
 
 use uvr_gfx_core::BufferHandle;
 
@@ -170,7 +169,7 @@ impl UnmapFixture {
     fn upload_every_page(&mut self) {
         if let Some(dev) = self.tables.devices.get_mut(&Self::DEVICE) {
             let sync = dev.buffer_sync.entry(buffer(Self::BUFFER)).or_default();
-            Arc::make_mut(&mut sync.page_digests)
+            sync.page_digests
                 .extend((0..Self::PAGES).map(|page| (page, [7; 32])));
         }
     }
@@ -211,7 +210,7 @@ impl UnmapFixture {
             .get(&Self::DEVICE)?
             .buffer_sync
             .get(&buffer(Self::BUFFER))?;
-        let mut pages: Vec<u64> = sync.page_digests.keys().copied().collect();
+        let mut pages: Vec<u64> = sync.page_digests.shared().keys().copied().collect();
         pages.sort_unstable();
         Some(pages)
     }

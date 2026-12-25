@@ -7,6 +7,10 @@ use ash::vk;
 use uvr_gfx_core::GfxOperation;
 
 use crate::error::VulkanError;
+use crate::image_export_compare_shaders::{
+    COMPARE_MIRROR_DST_BINDING, COMPARE_MIRROR_PUSH_BYTES, COMPARE_MIRROR_SRC_BINDING,
+    CompareMirrorTarget, build_compare_mirror_compute_spirv,
+};
 use crate::image_export_shaders::{
     EXPORT_SOURCE_BINDING, ExportTarget, build_export_fragment_spirv, build_fullscreen_vertex_spirv,
 };
@@ -20,10 +24,19 @@ pub(crate) struct ImageExportLayouts {
     pub pipeline_layout: vk::PipelineLayout,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CompareMirrorLayouts {
+    pub set_layout: vk::DescriptorSetLayout,
+    pub pipeline_layout: vk::PipelineLayout,
+}
+
 #[derive(Default)]
 pub(crate) struct ImageExportPipelines {
     layouts: Option<ImageExportLayouts>,
     pipelines: HashMap<vk::Format, vk::Pipeline>,
+    compare_layouts: Option<CompareMirrorLayouts>,
+    compare_pipelines: HashMap<CompareMirrorTarget, vk::Pipeline>,
+    depth_range_unrestricted: bool,
 }
 
 fn create_layouts(device: &ash::Device) -> Result<ImageExportLayouts, VulkanError> {
@@ -131,7 +144,80 @@ fn create_export_pipeline(
     extract_single_pipeline(device, created, GfxOperation::CreateGraphicsPipeline)
 }
 
+fn create_compare_mirror_layouts(
+    device: &ash::Device,
+) -> Result<CompareMirrorLayouts, VulkanError> {
+    let bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(COMPARE_MIRROR_SRC_BINDING)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(COMPARE_MIRROR_DST_BINDING)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+    ];
+    let set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+    // SAFETY: Unavoidable Vulkan FFI (`vkCreateDescriptorSetLayout`); `device` is live and `bindings` outlives `set_info`.
+    let set_layout = unsafe { device.create_descriptor_set_layout(&set_info, None) }
+        .map_err(|err| VulkanError::driver(GfxOperation::CreateDescriptorSetLayout, err))?;
+    let push_range = vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .offset(0)
+        .size(COMPARE_MIRROR_PUSH_BYTES);
+    let layout_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(slice::from_ref(&set_layout))
+        .push_constant_ranges(slice::from_ref(&push_range));
+    // SAFETY: Unavoidable Vulkan FFI (`vkCreatePipelineLayout`); `set_layout` and `push_range` outlive `layout_info`.
+    match unsafe { device.create_pipeline_layout(&layout_info, None) } {
+        Ok(pipeline_layout) => Ok(CompareMirrorLayouts {
+            set_layout,
+            pipeline_layout,
+        }),
+        Err(err) => {
+            // SAFETY: Unavoidable Vulkan FFI (`vkDestroyDescriptorSetLayout`); `set_layout` never escaped this function.
+            unsafe { device.destroy_descriptor_set_layout(set_layout, None) };
+            Err(VulkanError::driver(GfxOperation::CreatePipelineLayout, err))
+        }
+    }
+}
+
+fn create_compare_mirror_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    target: CompareMirrorTarget,
+) -> Result<vk::Pipeline, VulkanError> {
+    let mut modules = ShaderModuleBatch::new(device);
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(modules.create(&build_compare_mirror_compute_spirv(target)?)?)
+        .name(c"main");
+    let info = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(layout);
+    // SAFETY: Unavoidable Vulkan FFI (`vkCreateComputePipelines`); `layout`, `modules`, and `info` outlive this call.
+    let created = unsafe {
+        device.create_compute_pipelines(vk::PipelineCache::null(), slice::from_ref(&info), None)
+    };
+    extract_single_pipeline(device, created, GfxOperation::CreateComputePipeline)
+}
+
 impl ImageExportPipelines {
+    #[must_use]
+    pub(crate) fn new(depth_range_unrestricted: bool) -> Self {
+        Self {
+            depth_range_unrestricted,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn depth_range_unrestricted(&self) -> bool {
+        self.depth_range_unrestricted
+    }
+
     pub(crate) fn get_or_create(
         &mut self,
         device: &ash::Device,
@@ -149,12 +235,42 @@ impl ImageExportPipelines {
         Ok((layouts, pipeline))
     }
 
+    pub(crate) fn get_or_create_compare_mirror(
+        &mut self,
+        device: &ash::Device,
+        target: CompareMirrorTarget,
+    ) -> Result<(CompareMirrorLayouts, vk::Pipeline), VulkanError> {
+        let layouts = match self.compare_layouts {
+            Some(layouts) => layouts,
+            None => *self
+                .compare_layouts
+                .insert(create_compare_mirror_layouts(device)?),
+        };
+        if let Some(&pipeline) = self.compare_pipelines.get(&target) {
+            return Ok((layouts, pipeline));
+        }
+        let pipeline = create_compare_mirror_pipeline(device, layouts.pipeline_layout, target)?;
+        self.compare_pipelines.extend([(target, pipeline)]);
+        Ok((layouts, pipeline))
+    }
+
     pub(crate) fn destroy(&mut self, device: &ash::Device) {
         for (_, pipeline) in self.pipelines.drain() {
             // SAFETY: Unavoidable Vulkan FFI (`vkDestroyPipeline`); `pipeline` was created by `device`, which is idle during shutdown.
             unsafe { device.destroy_pipeline(pipeline, None) };
         }
+        for (_, pipeline) in self.compare_pipelines.drain() {
+            // SAFETY: Unavoidable Vulkan FFI (`vkDestroyPipeline`); `pipeline` was created by `device`, which is idle during shutdown.
+            unsafe { device.destroy_pipeline(pipeline, None) };
+        }
         if let Some(layouts) = self.layouts.take() {
+            // SAFETY: Unavoidable Vulkan FFI; both layouts were created by `device`, every pipeline using them was destroyed above, and the device is idle.
+            unsafe {
+                device.destroy_pipeline_layout(layouts.pipeline_layout, None);
+                device.destroy_descriptor_set_layout(layouts.set_layout, None);
+            }
+        }
+        if let Some(layouts) = self.compare_layouts.take() {
             // SAFETY: Unavoidable Vulkan FFI; both layouts were created by `device`, every pipeline using them was destroyed above, and the device is idle.
             unsafe {
                 device.destroy_pipeline_layout(layouts.pipeline_layout, None);

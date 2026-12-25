@@ -296,7 +296,17 @@ pub(crate) fn invalidate_remapped_uma_resources_on_tables(
     if evicted.is_empty() {
         return None;
     }
-    tables
-        .gpu_device_for(dev_handle)
-        .map(|gpu_dev| (gpu_dev, evicted))
+    let gpu_dev = tables.gpu_device_for(dev_handle)?;
+    let destroy_now: Vec<BufferHandle> = if let Some(dev) = tables.devices.get_mut(&dev_handle) {
+        evicted
+            .into_iter()
+            .filter(|&buf| {
+                !dev.global_va_table
+                    .maybe_defer_destroy(gpu_dev.as_ref(), buf)
+            })
+            .collect()
+    } else {
+        evicted
+    };
+    (!destroy_now.is_empty()).then_some((gpu_dev, destroy_now))
 }

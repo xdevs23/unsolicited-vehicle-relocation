@@ -14,7 +14,7 @@ use uvr_runtime_core::{ComCallOutcome, DxMetricKind};
 
 use crate::abi::{
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-    D3D12IndexBufferView, D3D12VertexBufferView,
+    D3D12IndexBufferView, D3D12VertexBufferView, raw_vertex_stream_bytes,
 };
 use crate::cmdlist_apply_ops::apply_primitive_topology;
 use crate::cmdlist_com::require_open_cmd;
@@ -34,6 +34,7 @@ fn resolve_buffer_source(
     va_map: &GpuVaMap,
     buffer_location: u64,
     size_in_bytes: u32,
+    raw_view_bytes: Option<u64>,
 ) -> Option<BufferSource> {
     if buffer_location == 0 || size_in_bytes == 0 {
         return None;
@@ -44,9 +45,9 @@ fn resolve_buffer_source(
             offset,
         })
     } else {
-        Some(BufferSource::RawUma {
+        raw_view_bytes.map(|size| BufferSource::RawUma {
             gpu_va: buffer_location,
-            size: u64::from(size_in_bytes),
+            size,
         })
     }
 }
@@ -340,8 +341,16 @@ pub(crate) fn apply_index_buffer(
     };
     let bound_ib = view.and_then(|v| {
         let dev = tables.devices.get(&device_handle)?;
-        let source = resolve_buffer_source(&dev.va_map, v.buffer_location, v.size_in_bytes)?;
-        let index_32bit = decode_dxgi_format(v.format) == PixelFormat::R32Uint;
+        let format = decode_dxgi_format(v.format);
+        let raw_view_bytes = matches!(format, PixelFormat::R16Uint | PixelFormat::R32Uint)
+            .then(|| u64::from(v.size_in_bytes));
+        let source = resolve_buffer_source(
+            &dev.va_map,
+            v.buffer_location,
+            v.size_in_bytes,
+            raw_view_bytes,
+        )?;
+        let index_32bit = format == PixelFormat::R32Uint;
         Some(BoundIndexBuffer {
             source,
             size: u64::from(v.size_in_bytes),
@@ -434,13 +443,17 @@ pub(crate) fn apply_vertex_buffers(
         Some(dev) => views_slice
             .iter()
             .map(|view| {
-                resolve_buffer_source(&dev.va_map, view.buffer_location, view.size_in_bytes).map(
-                    |source| BoundVertexBuffer {
-                        source,
-                        size: u64::from(view.size_in_bytes),
-                        stride: view.stride_in_bytes,
-                    },
+                resolve_buffer_source(
+                    &dev.va_map,
+                    view.buffer_location,
+                    view.size_in_bytes,
+                    raw_vertex_stream_bytes(view.size_in_bytes, view.stride_in_bytes),
                 )
+                .map(|source| BoundVertexBuffer {
+                    source,
+                    size: u64::from(view.size_in_bytes),
+                    stride: view.stride_in_bytes,
+                })
             })
             .collect(),
         None => vec![None; views_slice.len()],

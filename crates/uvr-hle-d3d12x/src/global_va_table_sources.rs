@@ -15,12 +15,14 @@ use crate::state::DeviceState;
 use crate::uma_mirror::UmaStagingPrep;
 
 const LIVE_RAW_SPAN_TIER: u8 = 4;
-const LIVE_POSSIBLE_GPU_WRITTEN_RAW_SPAN_TIER: u8 = 5;
-const LIVE_DEFINITE_GPU_WRITTEN_RAW_SPAN_TIER: u8 = 6;
+const LIVE_BOUND_RAW_SPAN_TIER: u8 = 5;
+const LIVE_POSSIBLE_GPU_WRITTEN_RAW_SPAN_TIER: u8 = 6;
+const LIVE_DEFINITE_GPU_WRITTEN_RAW_SPAN_TIER: u8 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum LiveSpanRank {
     Resident(Reverse<u64>),
+    BoundInSubmit { insert_order: u64 },
     PossibleGpuWritten { write_seq: u64, insert_order: u64 },
     DefiniteGpuWritten { write_seq: u64, insert_order: u64 },
 }
@@ -29,6 +31,7 @@ impl LiveSpanRank {
     const fn tier(self) -> u8 {
         match self {
             Self::Resident(_) => LIVE_RAW_SPAN_TIER,
+            Self::BoundInSubmit { .. } => LIVE_BOUND_RAW_SPAN_TIER,
             Self::PossibleGpuWritten { .. } => LIVE_POSSIBLE_GPU_WRITTEN_RAW_SPAN_TIER,
             Self::DefiniteGpuWritten { .. } => LIVE_DEFINITE_GPU_WRITTEN_RAW_SPAN_TIER,
         }
@@ -162,7 +165,7 @@ pub(super) fn collect_staging_global_va_spans(
     uma_prep: Option<&UmaStagingPrep>,
     pooled_raw_uma: &PooledRawUmaBindings,
 ) -> Vec<GlobalVaSpan> {
-    let mut spans = collect_live_raw_uma_spans(dev, gpu_dev);
+    let mut spans = collect_live_raw_uma_spans(dev, gpu_dev, pooled_raw_uma);
     for (tier, (span, guest_va, size)) in pooled_raw_uma
         .buffer_slices()
         .map(|slice| (1, slice))
@@ -191,14 +194,54 @@ pub(super) fn collect_staging_global_va_spans(
     spans
 }
 
+fn push_bound_sweep_items(
+    dev: &mut DeviceState,
+    gpu_dev: &dyn GraphicsDevice,
+    pooled_raw_uma: &PooledRawUmaBindings,
+    order_by_buf: &HashMap<BufferHandle, u64>,
+    items: &mut Vec<LiveSweepItem>,
+) {
+    for (span, guest_va, size) in pooled_raw_uma
+        .buffer_slices()
+        .chain(pooled_raw_uma.root_view_slices())
+    {
+        if guest_va == 0 || size < MIN_GLOBAL_VA_SPAN_BYTES {
+            continue;
+        }
+        let Some(end) = guest_va.checked_add(size) else {
+            continue;
+        };
+        let Some(span_bda) = resolve_buffer_bda(&mut dev.buffer_bda_cache, gpu_dev, span.buffer)
+        else {
+            continue;
+        };
+        let host_delta = span_bda.wrapping_sub(span.base_va);
+        if !host_delta.is_multiple_of(4) {
+            continue;
+        }
+        let insert_order = order_by_buf.get(&span.buffer).copied().unwrap_or(u64::MAX);
+        items.push(LiveSweepItem {
+            start: guest_va,
+            end,
+            host_delta,
+            rank: LiveSpanRank::BoundInSubmit { insert_order },
+        });
+    }
+}
+
 fn collect_live_sweep_items(
     dev: &mut DeviceState,
     gpu_dev: &dyn GraphicsDevice,
+    pooled_raw_uma: &PooledRawUmaBindings,
 ) -> Vec<LiveSweepItem> {
     let raw_spans: Vec<(u64, u64, BufferHandle, u64)> = dev
         .raw_uma_heap_buffers
         .spans_with_order()
         .map(|(span, order)| (span.base_va, span.byte_size, span.buffer, order))
+        .collect();
+    let order_by_buf: HashMap<BufferHandle, u64> = raw_spans
+        .iter()
+        .map(|&(_, _, buffer, order)| (buffer, order))
         .collect();
     let mut items = Vec::with_capacity(raw_spans.len());
     for (base_va, byte_size, buffer, insert_order) in raw_spans {
@@ -252,14 +295,16 @@ fn collect_live_sweep_items(
             }
         }
     }
+    push_bound_sweep_items(dev, gpu_dev, pooled_raw_uma, &order_by_buf, &mut items);
     items
 }
 
 fn collect_live_raw_uma_spans(
     dev: &mut DeviceState,
     gpu_dev: &dyn GraphicsDevice,
+    pooled_raw_uma: &PooledRawUmaBindings,
 ) -> Vec<GlobalVaSpan> {
-    let items = collect_live_sweep_items(dev, gpu_dev);
+    let items = collect_live_sweep_items(dev, gpu_dev, pooled_raw_uma);
     if items.is_empty() {
         return Vec::new();
     }

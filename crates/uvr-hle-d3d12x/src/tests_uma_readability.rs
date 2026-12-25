@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::{DxMetricKind, SubmitStage, UmaSyncCounter};
 
 use super::{LiveUmaReadabilityMap, classify_live_uma_ranges, probe_live_uma_ranges};
@@ -353,5 +354,33 @@ fn readable_host_page_inside_xmem_reserved_range_is_not_skipped_while_unmapped_a
     assert_eq!(runs[0].pages, sync_pages);
 }
 
+#[path = "tests_host_view_limit.rs"]
+mod host_view_limit_tests;
 #[path = "tests_uma_pinned_reads.rs"]
 mod pinned_read_tests;
+
+#[test]
+fn host_views_beyond_the_span_budget_are_unreadable_while_title_memory_is_not_limited() {
+    const TITLE_VA: u64 = 0x0000_2F00_0000_0000;
+    let heap = GuestBuffer::new_zeroed(8192)
+        .unwrap_or_else(|err| panic!("guest buffer alloc failed: {err}"));
+    let store = UniformPageStore::new(0xAA, &[(TITLE_VA, TITLE_VA + (1 << 30))]);
+    let profile = SubmitProfile::default();
+    let map = LiveUmaReadabilityMap::snapshot(Some(&store), &profile)
+        .unwrap_or_else(|err| panic!("snapshot failed: {err:?}"));
+    let source_of = |va, len| {
+        map.classify_range(va, len)
+            .unwrap_or_else(|err| panic!("classify failed: {err:?}"))
+    };
+    assert_eq!(
+        source_of(heap.addr(), 8192),
+        Some(LiveUmaSource::HostProcess)
+    );
+    map.limit_host_views(4096);
+    assert_eq!(source_of(heap.addr(), 8192), None);
+    assert_eq!(
+        source_of(heap.addr(), 4096),
+        Some(LiveUmaSource::HostProcess)
+    );
+    assert_eq!(source_of(TITLE_VA, 1 << 30), Some(LiveUmaSource::PageStore));
+}

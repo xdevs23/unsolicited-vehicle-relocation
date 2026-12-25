@@ -94,7 +94,7 @@ impl HeapSpans {
         heap
     }
 
-    fn insert_span(&mut self, id: u64, first_page: u64, pages: u64) {
+    fn insert_span_returning(&mut self, id: u64, first_page: u64, pages: u64) -> Vec<BufferHandle> {
         let span = RawUmaHeapSpan {
             base_va: page_va(first_page),
             byte_size: pages * PAGE,
@@ -105,10 +105,11 @@ impl HeapSpans {
             evict_bound_cap: None,
             heap_span_room: None,
         };
-        assert_eq!(
-            commit_raw_uma_heap_spans_on_tables(&mut self.tables, DEVICE, commit),
-            []
-        );
+        commit_raw_uma_heap_spans_on_tables(&mut self.tables, DEVICE, commit)
+    }
+
+    fn insert_span(&mut self, id: u64, first_page: u64, pages: u64) {
+        assert_eq!(self.insert_span_returning(id, first_page, pages), []);
     }
 
     fn point_slot_at(&mut self, slot: u32, id: u64, page: u64) {
@@ -225,22 +226,27 @@ fn a_fully_unmapped_span_is_released_even_while_a_bound_heap_points_at_it() {
 }
 
 #[test]
-fn a_span_enclosed_by_a_larger_one_is_evicted_unless_only_the_gpu_holds_its_contents() {
+fn a_span_enclosed_by_a_larger_one_is_replaced_and_gpu_written_pages_stay_pinned() {
     for has_gpu_writes in [false, true] {
         let mut spans = HeapSpans::new();
         spans.insert_span(1, 12, 1);
-        spans.insert_span(2, 10, 8);
         spans.point_slot_at(3, 1, 12);
         if has_gpu_writes {
             let sync = spans.device().buffer_sync.entry(buffer(1)).or_default();
             sync.mark_diverged(&[(0, 1)]);
-            assert_eq!(spans.make_room(0, 1), [buffer(2)]);
-            assert_eq!(spans.resolved(12), Some(buffer(1)));
+        }
+        let immediate = spans.insert_span_returning(2, 10, 8);
+        assert_eq!(spans.resolved(12), Some(buffer(2)));
+        assert_eq!(spans.heap().uncovered_raw_uma_slots, HashSet::new());
+        assert!(spans.heap().dirty_resource_slots.contains(&3));
+        if has_gpu_writes {
+            let pool = &mut spans.device().raw_uma_heap_buffers;
+            let (copies, retired) = pool.take_pending_span_replacements();
+            let got = (immediate, retired, copies.len(), copies[0].dst_offset);
+            assert_eq!(got, (Vec::new(), vec![buffer(1)], 1, 2 * PAGE));
+            assert_eq!(spans.make_room(0, 1), []);
         } else {
-            assert_eq!(spans.make_room(0, 1), [buffer(1)]);
-            assert_eq!(spans.resolved(12), Some(buffer(2)));
-            assert_eq!(spans.heap().uncovered_raw_uma_slots, HashSet::new());
-            assert!(spans.heap().dirty_resource_slots.contains(&3));
+            assert_eq!(immediate, [buffer(1)]);
         }
     }
 }

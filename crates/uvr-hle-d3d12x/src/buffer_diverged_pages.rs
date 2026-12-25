@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
-
 use uvr_gfx_core::BufferHandle;
 use uvr_guest_mem::GuestBuffer;
 use uvr_runtime_core::PhysicalPageStore;
 
 use crate::buffer_dirty_track::intersect_sorted_ranges;
 use crate::buffer_page_sync::{BUFFER_SYNC_PAGE_SIZE, coalesce_page_ranges};
+use crate::buffer_sync_state::PageDigestTable;
 use crate::state::ObjectTables;
 use crate::uma_read::read_live_uma_bytes;
 
@@ -22,15 +21,9 @@ pub struct DivergedPageRange {
 const fn merge_diverged_tag(existing: Option<(u64, bool)>, incoming: (u64, bool)) -> (u64, bool) {
     match (existing, incoming) {
         (None, inc) => inc,
-        (Some((old_seq, true)), (new_seq, true)) => {
+        (Some((old_seq, old_def)), (new_seq, new_def)) => {
             let seq = if old_seq >= new_seq { old_seq } else { new_seq };
-            (seq, true)
-        }
-        (Some((old_seq, true)), (_, false)) => (old_seq, true),
-        (Some((_, false)), (new_seq, true)) => (new_seq, true),
-        (Some((old_seq, false)), (new_seq, false)) => {
-            let seq = if old_seq >= new_seq { old_seq } else { new_seq };
-            (seq, false)
+            (seq, old_def || new_def)
         }
     }
 }
@@ -62,7 +55,7 @@ fn normalize_non_empty_ranges(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
 
 struct MergeCursor<'a> {
     spans: &'a [DivergedPageRange],
-    incoming: &'a [(u64, u64)],
+    incoming: &'a [DivergedPageRange],
     i: usize,
     j: usize,
     s_cur: u64,
@@ -70,14 +63,14 @@ struct MergeCursor<'a> {
 }
 
 impl<'a> MergeCursor<'a> {
-    fn new(spans: &'a [DivergedPageRange], incoming: &'a [(u64, u64)]) -> Self {
+    fn new(spans: &'a [DivergedPageRange], incoming: &'a [DivergedPageRange]) -> Self {
         Self {
             spans,
             incoming,
             i: 0,
             j: 0,
             s_cur: spans.first().map_or(0, |s| s.start_page),
-            r_cur: incoming.first().map_or(0, |&(s, _)| s),
+            r_cur: incoming.first().map_or(0, |r| r.start_page),
         }
     }
 
@@ -90,27 +83,28 @@ impl<'a> MergeCursor<'a> {
 
     fn advance_incoming(&mut self) {
         self.j += 1;
-        if let Some(&(next_start, _)) = self.incoming.get(self.j) {
-            self.r_cur = next_start;
+        if let Some(next) = self.incoming.get(self.j) {
+            self.r_cur = next.start_page;
         }
     }
 }
 
-pub(crate) fn merge_diverged_ranges(
+pub(crate) fn merge_diverged_batch(
     spans: &mut Vec<DivergedPageRange>,
-    page_ranges: &[(u64, u64)],
-    write_seq: u64,
-    definite: bool,
+    incoming: &[DivergedPageRange],
 ) {
-    let incoming = normalize_non_empty_ranges(page_ranges);
     if incoming.is_empty() {
         return;
     }
     let mut out = Vec::with_capacity(spans.len().saturating_add(incoming.len().saturating_mul(2)));
-    let mut cur = MergeCursor::new(spans, &incoming);
+    let mut cur = MergeCursor::new(spans, incoming);
     while cur.i < cur.spans.len() && cur.j < cur.incoming.len() {
         let s = cur.spans[cur.i];
-        let r_end = cur.incoming[cur.j].1;
+        let r = cur.incoming[cur.j];
+        if r.end_page <= cur.r_cur {
+            cur.advance_incoming();
+            continue;
+        }
         if s.end_page <= cur.r_cur {
             push_merged_diverged(
                 &mut out,
@@ -120,14 +114,12 @@ pub(crate) fn merge_diverged_ranges(
                 },
             );
             cur.advance_span();
-        } else if r_end <= cur.s_cur {
+        } else if r.end_page <= cur.s_cur {
             push_merged_diverged(
                 &mut out,
                 DivergedPageRange {
                     start_page: cur.r_cur,
-                    end_page: r_end,
-                    write_seq,
-                    definite,
+                    ..r
                 },
             );
             cur.advance_incoming();
@@ -147,15 +139,14 @@ pub(crate) fn merge_diverged_ranges(
                 DivergedPageRange {
                     start_page: cur.r_cur,
                     end_page: cur.s_cur,
-                    write_seq,
-                    definite,
+                    ..r
                 },
             );
             cur.r_cur = cur.s_cur;
         } else {
-            let ov_end = s.end_page.min(r_end);
+            let ov_end = s.end_page.min(r.end_page);
             let (merged_seq, merged_def) =
-                merge_diverged_tag(Some((s.write_seq, s.definite)), (write_seq, definite));
+                merge_diverged_tag(Some((s.write_seq, s.definite)), (r.write_seq, r.definite));
             push_merged_diverged(
                 &mut out,
                 DivergedPageRange {
@@ -170,7 +161,7 @@ pub(crate) fn merge_diverged_ranges(
             if cur.s_cur == s.end_page {
                 cur.advance_span();
             }
-            if cur.r_cur == r_end {
+            if cur.r_cur == r.end_page {
                 cur.advance_incoming();
             }
         }
@@ -187,19 +178,39 @@ pub(crate) fn merge_diverged_ranges(
         cur.advance_span();
     }
     while cur.j < cur.incoming.len() {
-        let (_, r_end) = cur.incoming[cur.j];
+        let r = cur.incoming[cur.j];
         push_merged_diverged(
             &mut out,
             DivergedPageRange {
                 start_page: cur.r_cur,
-                end_page: r_end,
-                write_seq,
-                definite,
+                ..r
             },
         );
         cur.advance_incoming();
     }
     *spans = out;
+}
+
+pub(crate) fn merge_diverged_ranges(
+    spans: &mut Vec<DivergedPageRange>,
+    page_ranges: &[(u64, u64)],
+    write_seq: u64,
+    definite: bool,
+) {
+    let normalized = normalize_non_empty_ranges(page_ranges);
+    if normalized.is_empty() {
+        return;
+    }
+    let incoming: Vec<DivergedPageRange> = normalized
+        .into_iter()
+        .map(|(start_page, end_page)| DivergedPageRange {
+            start_page,
+            end_page,
+            write_seq,
+            definite,
+        })
+        .collect();
+    merge_diverged_batch(spans, &incoming);
 }
 
 pub(crate) fn subtract_diverged_ranges(spans: &mut Vec<DivergedPageRange>, removed: &[(u64, u64)]) {
@@ -322,25 +333,21 @@ pub(crate) fn snapshot_missing_guest_digests(
     dev_handle: u64,
     buf: BufferHandle,
     page_ranges: &[(u64, u64)],
-    existing: &HashMap<u64, [u8; 32]>,
+    existing: Option<&PageDigestTable>,
     page_store: Option<&dyn PhysicalPageStore>,
 ) -> Vec<(u64, [u8; 32])> {
-    let mut missing = Vec::new();
-    for &(start_page, end_page) in page_ranges {
-        for page_idx in start_page..end_page {
-            if !existing.contains_key(&page_idx) {
-                missing.push(page_idx);
-            }
-        }
-    }
+    let missing = existing.map_or_else(
+        || page_ranges.to_vec(),
+        |digests| digests.undigested_within(page_ranges),
+    );
     if missing.is_empty() {
         return Vec::new();
     }
     let Some(backing) = find_guest_digest_backing(tables, dev_handle, buf) else {
         return Vec::new();
     };
-    let mut digests = Vec::with_capacity(missing.len());
-    for page_idx in missing {
+    let mut digests = Vec::new();
+    for page_idx in missing.into_iter().flat_map(|(start, end)| start..end) {
         let Some(page_start) = page_idx.checked_mul(BUFFER_SYNC_PAGE_SIZE) else {
             continue;
         };

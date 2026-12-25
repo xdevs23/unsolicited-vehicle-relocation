@@ -404,7 +404,7 @@ fn concurrent_digest_and_armed_commit_skips_remapped_pages_and_preserves_untouch
     let remapped_lo = TILE_64K_U64 / BUFFER_SYNC_PAGE_SIZE;
     let remapped_hi = (3 * TILE_64K_U64) / BUFFER_SYNC_PAGE_SIZE;
     for page_idx in 0..total_sync_pages {
-        let present = sync.page_digests.contains_key(&page_idx);
+        let present = sync.page_digests.shared().contains_key(&page_idx);
         if (remapped_lo..remapped_hi).contains(&page_idx) {
             assert!(!present);
         } else {

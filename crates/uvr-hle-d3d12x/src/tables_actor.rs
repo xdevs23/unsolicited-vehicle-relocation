@@ -364,6 +364,7 @@ impl D3D12TablesActor {
                 recorded_ops,
                 live_guest_mem,
                 page_store,
+                mapped,
                 reply,
             } => {
                 reply.send(collect_unmaterialized_ops_resources(
@@ -373,6 +374,7 @@ impl D3D12TablesActor {
                     &recorded_ops,
                     live_guest_mem,
                     page_store.as_deref(),
+                    mapped.as_ref(),
                 ));
             }
             MaterializeTablesMsg::Prepare {

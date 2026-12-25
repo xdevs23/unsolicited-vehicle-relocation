@@ -6,7 +6,7 @@ use crate::state::CbvSrvUavDescriptor;
 use crate::tests_buffer_element::packed_float_element;
 
 const VALID_VA: u64 = 0x0000_2345_6789_0000;
-const VALID_W3: u32 = 0x0002_403C;
+const VALID_W3: u32 = 0x0002_4FAC;
 
 fn encode_words(words: [u32; 8]) -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -118,6 +118,8 @@ fn vsharp_rejects_zero_format_and_reserved_dst_selectors() {
         None
     );
 
+    let three_ch_base = (36u32 << 12) | 4 | (5 << 3) | (6 << 6) | (1 << 9);
+    let four_ch_base = (56u32 << 12) | 4 | (5 << 3) | (6 << 6) | (7 << 9);
     for shift in [0u32, 3, 6, 9] {
         for bad_sel in [2u32, 3] {
             let bad_w3 = (VALID_W3 & !(0x7u32 << shift)) | (bad_sel << shift);
@@ -131,8 +133,8 @@ fn vsharp_rejects_zero_format_and_reserved_dst_selectors() {
                 None
             );
         }
-        for ok_sel in [0u32, 1, 4, 5, 6, 7] {
-            let ok_w3 = (VALID_W3 & !(0x7u32 << shift)) | (ok_sel << shift);
+        for ok_sel in [0u32, 1, 4, 5, 6] {
+            let ok_w3 = (three_ch_base & !(0x7u32 << shift)) | (ok_sel << shift);
             let ok_desc = encode_vsharp_raw(VALID_VA, 0, 16, 8, ok_w3, [0; 4]);
             assert_eq!(
                 decode_raw_descriptor_bytes_with_va(ok_desc, |_| None),
@@ -145,6 +147,21 @@ fn vsharp_rejects_zero_format_and_reserved_dst_selectors() {
                     }
                 ))
             );
+        }
+        let bad_alpha_3ch = (three_ch_base & !(0x7u32 << shift)) | (7u32 << shift);
+        let expected_3ch_alpha = shift == 9;
+        assert_eq!(
+            decode_raw_descriptor_bytes_with_va(
+                encode_vsharp_raw(VALID_VA, 0, 16, 8, bad_alpha_3ch, [0; 4]),
+                |_| None,
+            )
+            .is_some(),
+            expected_3ch_alpha
+        );
+        for ok_sel in [0u32, 1, 4, 5, 6, 7] {
+            let ok_w3 = (four_ch_base & !(0x7u32 << shift)) | (ok_sel << shift);
+            let ok_desc = encode_vsharp_raw(VALID_VA, 0, 16, 8, ok_w3, [0; 4]);
+            assert!(decode_raw_descriptor_bytes_with_va(ok_desc, |_| None).is_some());
         }
     }
 }

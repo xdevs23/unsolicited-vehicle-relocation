@@ -184,6 +184,12 @@ fn enable_pipeline_and_utility_extensions(
         );
         out.features.insert(SupportedFeatureMask::MAINTENANCE5);
     }
+    if dev_exts.contains(DeviceExtensionSet::DEPTH_RANGE_UNRESTRICTED) {
+        out.enable_ext(
+            DeviceExtensionSet::DEPTH_RANGE_UNRESTRICTED,
+            ash::ext::depth_range_unrestricted::NAME,
+        );
+    }
     enable_robustness_extensions(out, dev_exts, sup);
     if !out
         .features
