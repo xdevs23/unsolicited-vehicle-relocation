@@ -76,7 +76,7 @@ fn emit_bound_view_load(
     block: BlockId,
     buffer: ResourceRef,
     byte_offset: ValueId,
-    vdata: u8,
+    args: &BufferArgs,
     access: BufferFormatAccess,
 ) {
     let loaded = ctx.ssa.emit(
@@ -86,6 +86,7 @@ fn emit_bound_view_load(
             buffer,
             byte_offset,
             access,
+            coherent: args.cache.is_coherent(),
         },
     );
     let dwords = access.register_dwords();
@@ -102,7 +103,7 @@ fn emit_bound_view_load(
                 },
             )
         };
-        write_format_register(ctx, block, vdata, index, value, access);
+        write_format_register(ctx, block, args.vdata, index, value, access);
     }
 }
 
@@ -120,16 +121,21 @@ pub(crate) fn read_format_registers(
         .collect()
 }
 
+struct FormatStore {
+    registers: Vec<ValueId>,
+    predicate: Option<ValueId>,
+}
+
 fn emit_bound_view_store(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     buffer: ResourceRef,
     byte_offset: ValueId,
-    registers: &[ValueId],
+    store: &FormatStore,
     access: BufferFormatAccess,
-    predicate: Option<ValueId>,
+    coherent: bool,
 ) {
-    let value = match registers {
+    let value = match store.registers.as_slice() {
         &[single] => single,
         many => ctx.ssa.emit(
             block,
@@ -146,7 +152,8 @@ fn emit_bound_view_store(
             byte_offset,
             access,
             value,
-            predicate,
+            predicate: store.predicate,
+            coherent,
         },
     );
 }
@@ -195,32 +202,31 @@ pub(crate) fn lift_buffer_format(
 ) -> Result<(), ShaderError> {
     let access = op.access;
     let resource = ctx.resolve_resource(*cur_block, pc, args.srsrc, 4)?;
-    let store = (op.direction == BufferFormatDirection::Store).then(|| {
-        (
-            read_format_registers(ctx, *cur_block, args.vdata, access),
-            ctx.active_lane_predicate(*cur_block),
-        )
+    let store = (op.direction == BufferFormatDirection::Store).then(|| FormatStore {
+        registers: read_format_registers(ctx, *cur_block, args.vdata, access),
+        predicate: ctx.active_lane_predicate(*cur_block),
     });
     let shared_off =
         (!args.idxen).then(|| compute_non_indexed_buffer_offset(ctx, *cur_block, args));
     dispatch_resource(ctx, cur_block, args.srsrc, &resource, |ctx, blk, buffer| {
         let source = source.for_buffer(ctx, buffer);
         let byte_offset = shared_off.unwrap_or_else(|| {
-            compute_buffer_offset(ctx, *blk, args, buffer, source.fallback_stride(access))
+            let stride = resource.index_stride(source.fallback_stride(access));
+            compute_buffer_offset(ctx, *blk, args, buffer, stride)
         });
         match (source, &store) {
             (FormatSource::BoundView, None) => {
-                emit_bound_view_load(ctx, *blk, buffer, byte_offset, args.vdata, access);
+                emit_bound_view_load(ctx, *blk, buffer, byte_offset, args, access);
             }
-            (FormatSource::BoundView, Some((registers, predicate))) => {
+            (FormatSource::BoundView, Some(store)) => {
                 emit_bound_view_store(
                     ctx,
                     *blk,
                     buffer,
                     byte_offset,
-                    registers,
+                    store,
                     access,
-                    *predicate,
+                    args.cache.is_coherent(),
                 );
             }
             (FormatSource::Instruction(format), None) => {
@@ -229,17 +235,19 @@ pub(crate) fn lift_buffer_format(
                     byte_offset,
                     format,
                     access,
+                    coherent: args.cache.is_coherent(),
                 };
                 emit_static_load(ctx, *blk, &target, args.vdata);
             }
-            (FormatSource::Instruction(format), Some((registers, predicate))) => {
+            (FormatSource::Instruction(format), Some(store)) => {
                 let target = StaticFormatAccess {
                     buffer,
                     byte_offset,
                     format,
                     access,
+                    coherent: args.cache.is_coherent(),
                 };
-                emit_static_store(ctx, *blk, &target, registers, *predicate);
+                emit_static_store(ctx, *blk, &target, &store.registers, store.predicate);
             }
         }
         Ok(())

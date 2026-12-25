@@ -353,6 +353,8 @@ mod tests_bvh_spirv;
 #[cfg(test)]
 mod tests_cfg_spirv;
 #[cfg(test)]
+mod tests_coherence_spirv;
+#[cfg(test)]
 mod tests_ds_sub_dword_spirv;
 #[cfg(test)]
 mod tests_ds_swizzle_spirv;

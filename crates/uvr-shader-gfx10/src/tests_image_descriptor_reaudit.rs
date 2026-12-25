@@ -57,6 +57,7 @@ fn equal_shr_d2_and_d2array_module() -> IrModule {
                 coords: ValueId(coords),
                 sample: None,
                 lod: Some(ValueId(2)),
+                coherent: false,
             },
         )
     };

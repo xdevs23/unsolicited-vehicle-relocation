@@ -5,6 +5,7 @@ mod barrier_uniformity;
 mod buffer_dword_offsets;
 mod buffer_format_layout_switch;
 mod cfg_order;
+mod coherent_memory;
 mod dual_analysis;
 mod emit_alu;
 mod emit_alu_bits;
@@ -61,6 +62,7 @@ pub mod rectlist_gs;
 mod rectlist_gs_decl;
 mod resolved_buffer_format;
 mod resources;
+mod resources_buffers;
 mod resources_caps;
 mod resources_images;
 mod resources_io;
@@ -97,6 +99,10 @@ mod tests_buffer_stride;
 #[cfg(test)]
 mod tests_code_data;
 #[cfg(test)]
+mod tests_coherent_atomics;
+#[cfg(test)]
+mod tests_coherent_memory;
+#[cfg(test)]
 mod tests_compute_audit;
 #[cfg(test)]
 mod tests_exec_waterfall;
@@ -117,6 +123,8 @@ mod tests_image_msaa;
 #[cfg(test)]
 mod tests_image_query;
 #[cfg(test)]
+mod tests_image_shared_binding;
+#[cfg(test)]
 mod tests_image_validation;
 #[cfg(test)]
 mod tests_mesh;
@@ -132,6 +140,8 @@ mod tests_profile_precision;
 mod tests_profile_subgroup;
 #[cfg(test)]
 mod tests_resource_heap;
+#[cfg(test)]
+mod tests_resource_heap_aliasing;
 #[cfg(test)]
 mod tests_resource_heap_ops;
 #[cfg(test)]
@@ -153,11 +163,15 @@ mod tests_storage_image;
 #[cfg(test)]
 mod tests_storage_image_rw;
 #[cfg(test)]
+mod tests_storage_image_rw_narrow;
+#[cfg(test)]
 mod tests_subgroup_reduce;
 #[cfg(test)]
 mod tests_u64_buffer_offset;
 #[cfg(test)]
 mod tests_wave64_emulation;
+#[cfg(test)]
+mod tests_wave64_fragment_lane_broadcast;
 #[cfg(test)]
 mod tests_wave64_narrowing;
 #[cfg(test)]

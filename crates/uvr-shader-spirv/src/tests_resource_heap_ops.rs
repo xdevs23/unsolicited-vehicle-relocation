@@ -159,6 +159,7 @@ fn rejects_non_atomic_heap_storage_image_without_formatless_support() {
                 sample: None,
                 value: ValueId(2),
                 predicate: None,
+                coherent: false,
             },
         ),
         inst(None, IrType::Void, IrOp::Return),
@@ -215,18 +216,10 @@ fn uav_read_and_query_module() -> IrModule {
         lanes: 4,
         scalar: ScalarType::U32,
     };
-    let rw_tex = ResourceRef::Heap {
-        index: ValueId(0),
-        uniformity: IndexUniformity::DrawUniform,
-    };
-    let rw_tex_same_const = ResourceRef::Heap {
-        index: ValueId(1),
-        uniformity: IndexUniformity::DrawUniform,
-    };
-    let atomic_tex = ResourceRef::Heap {
-        index: ValueId(2),
-        uniformity: IndexUniformity::NonUniform,
-    };
+    let heap_slot = |index, uniformity| ResourceRef::Heap { index, uniformity };
+    let rw_tex = heap_slot(ValueId(0), IndexUniformity::DrawUniform);
+    let rw_tex_same_const = heap_slot(ValueId(1), IndexUniformity::DrawUniform);
+    let atomic_tex = heap_slot(ValueId(2), IndexUniformity::NonUniform);
     storage_heap_compute_module(vec![
         inst(Some(0), u32_t, IrOp::Const { bits: 4 }),
         inst(Some(1), u32_t, IrOp::Const { bits: 4 }),
@@ -251,6 +244,7 @@ fn uav_read_and_query_module() -> IrModule {
                 coords: ValueId(3),
                 sample: None,
                 lod: None,
+                coherent: false,
             },
         ),
         inst(
@@ -272,6 +266,7 @@ fn uav_read_and_query_module() -> IrModule {
                 sample: None,
                 value: ValueId(4),
                 predicate: None,
+                coherent: false,
             },
         ),
         inst(
@@ -283,6 +278,7 @@ fn uav_read_and_query_module() -> IrModule {
                 coords: ValueId(3),
                 sample: None,
                 lod: None,
+                coherent: false,
             },
         ),
         inst(
@@ -366,6 +362,7 @@ fn emits_8byte_metadata_offset_shift_and_stride_for_wave32_and_wave64_dual_lane(
                             uniformity: IndexUniformity::DrawUniform,
                         },
                         byte_offset: ValueId(1),
+                        coherent: false,
                     },
                 ),
                 inst(None, IrType::Void, IrOp::Return),

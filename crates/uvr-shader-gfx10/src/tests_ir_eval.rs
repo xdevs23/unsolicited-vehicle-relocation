@@ -307,11 +307,12 @@ impl LaneEval {
                 value,
                 predicate,
             } => self.exec_shared_atomic(inst, op, byte_offset, value, predicate, shared),
-            IrOp::GlobalLoad { addr } => self.exec_global_load(inst, addr),
+            IrOp::GlobalLoad { addr, .. } => self.exec_global_load(inst, addr),
             IrOp::GlobalStore {
                 addr,
                 value,
                 predicate,
+                ..
             } => self.exec_global_store(addr, value, predicate),
             IrOp::GlobalAtomic {
                 op,

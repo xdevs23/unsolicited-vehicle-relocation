@@ -138,6 +138,7 @@ fn buffer_loads(ops: &[IrInst]) -> Vec<(u32, ValueId)> {
             IrOp::BufferLoad {
                 buffer: ResourceRef::Binding(binding_index),
                 byte_offset,
+                ..
             } => Some((binding_index, byte_offset)),
             _ => None,
         })

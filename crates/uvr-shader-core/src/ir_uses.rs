@@ -206,6 +206,7 @@ fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
         IrOp::BufferLoad {
             buffer,
             byte_offset,
+            ..
         }
         | IrOp::BufferFormatLoad {
             buffer,
@@ -225,6 +226,7 @@ fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
             byte_offset: addr,
             value,
             predicate,
+            ..
         }
         | IrOp::BufferFormatStore {
             buffer,
@@ -258,6 +260,7 @@ fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
             addr,
             value,
             predicate,
+            ..
         }
         | IrOp::GlobalAtomic {
             addr,
@@ -271,6 +274,7 @@ fn visit_mem_op_uses(op: &IrOp, visit: &mut impl FnMut(ValueId)) {
             clear_mask: extra,
             value,
             predicate,
+            ..
         }
         | IrOp::BufferAtomicCompareExchange {
             buffer,
@@ -316,7 +320,7 @@ impl IrOp {
             | Self::Bitcast { value }
             | Self::Extract { vector: value, .. }
             | Self::BranchConditional { cond: value, .. }
-            | Self::GlobalLoad { addr: value }
+            | Self::GlobalLoad { addr: value, .. }
             | Self::LoadCodeData { byte_offset: value }
             | Self::SharedLoad { byte_offset: value } => visit(*value),
             Self::Demote { predicate } => visit_opt(*predicate, visit),

@@ -71,6 +71,7 @@ fn build_binding_zero_compute_module() -> IrModule {
                 IrOp::BufferLoad {
                     buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
+                    coherent: false,
                 },
             ),
             val(
@@ -104,6 +105,7 @@ fn build_binding_zero_compute_module() -> IrModule {
                     coords: ValueId(4),
                     sample: None,
                     lod: None,
+                    coherent: false,
                 },
             ),
             val(
@@ -122,12 +124,14 @@ fn build_binding_zero_compute_module() -> IrModule {
                 sample: None,
                 value: ValueId(7),
                 predicate: None,
+                coherent: false,
             }),
             void_op(IrOp::BufferStore {
                 buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(0),
                 value: ValueId(1),
                 predicate: None,
+                coherent: false,
             }),
             void_op(IrOp::Return),
         ],
@@ -186,6 +190,7 @@ fn emits_storage_only_image_load_and_store_on_same_binding_zero() {
                     coords: ValueId(1),
                     sample: None,
                     lod: None,
+                    coherent: false,
                 },
             ),
             void_op(IrOp::ImageStore {
@@ -195,6 +200,7 @@ fn emits_storage_only_image_load_and_store_on_same_binding_zero() {
                 sample: None,
                 value: ValueId(2),
                 predicate: None,
+                coherent: false,
             }),
             void_op(IrOp::Return),
         ],
@@ -329,6 +335,7 @@ fn atomic_tail_insts() -> Vec<uvr_shader_core::IrInst> {
             byte_offset: ValueId(0),
             value: ValueId(12),
             predicate: None,
+            coherent: false,
         }),
         void_op(IrOp::Return),
     ]
@@ -379,6 +386,7 @@ fn emits_vertex_ubyte_unpack_convert_and_clamp_sequence() {
             IrOp::BufferLoad {
                 buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(0),
+                coherent: false,
             },
         ),
         val(2, u32_t, IrOp::Const { bits: 8 }),

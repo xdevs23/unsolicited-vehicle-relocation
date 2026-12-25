@@ -120,6 +120,7 @@ fn store_and_return(value: u32) -> [IrInst; 2] {
             byte_offset: ValueId(0),
             value: ValueId(value),
             predicate: None,
+            coherent: false,
         }),
         void_op(IrOp::Return),
     ]

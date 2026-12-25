@@ -34,6 +34,7 @@ fn typed_load(id: u32, buffer: ResourceRef) -> IrInst {
             buffer,
             byte_offset: ValueId(0),
             access: ACCESS,
+            coherent: false,
         },
     )
 }
@@ -45,6 +46,7 @@ fn typed_store(buffer: ResourceRef, value: u32) -> IrInst {
         access: ACCESS,
         value: ValueId(value),
         predicate: None,
+        coherent: false,
     })
 }
 
@@ -199,6 +201,7 @@ fn heap_descriptors_resolved_before_a_predicated_store_stay_usable_after_it() {
             IrOp::BufferLoad {
                 buffer,
                 byte_offset: ValueId(0),
+                coherent: false,
             },
         ),
         val(
@@ -223,6 +226,7 @@ fn heap_descriptors_resolved_before_a_predicated_store_stay_usable_after_it() {
             access: ACCESS,
             value: ValueId(3),
             predicate: Some(ValueId(2)),
+            coherent: false,
         }),
         typed_load(4, buffer),
         typed_store(buffer, 4),

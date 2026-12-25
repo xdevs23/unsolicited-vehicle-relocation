@@ -25,6 +25,7 @@ struct HeapStorageWriteOp {
     coords: ValueId,
     sample: Option<ValueId>,
     key: ResourceHeapStorageKey,
+    coherent: bool,
 }
 
 fn record_heap_storage_write(
@@ -47,6 +48,9 @@ fn record_heap_storage_write(
         write.uniformity,
         write.key,
     )?;
+    if write.coherent {
+        usage.coherent.resource_heap_images.extend([write.key]);
+    }
     scratch.heap_storage_writes.push(HeapStorageWrite {
         index: write.index,
         const_val: const_uint_value(ctx.const_ints, write.index),
@@ -68,6 +72,7 @@ pub(crate) fn scan_storage_image_op(
             coords,
             sample,
             value,
+            coherent,
             ..
         } => {
             let val_ty = require_val_type(ctx.val_types, ctx.block_id, value)?;
@@ -100,11 +105,26 @@ pub(crate) fn scan_storage_image_op(
                             sampled_scalar,
                             is_atomic: false,
                         },
+                        coherent,
                     },
                 )?,
             }
             Ok(true)
         }
+        IrOp::ImageAtomic { .. } | IrOp::ImageAtomicCompareExchange { .. } => {
+            scan_image_atomic(ctx, usage, scratch, op)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn scan_image_atomic(
+    ctx: &ScanCtx<'_>,
+    usage: &mut ModuleUsage,
+    scratch: &mut ImageScanScratch,
+    op: &IrOp,
+) -> Result<bool, ShaderError> {
+    match *op {
         IrOp::ImageAtomic {
             texture,
             dim,
@@ -154,6 +174,7 @@ pub(crate) fn scan_storage_image_op(
                             sampled_scalar,
                             is_atomic: true,
                         },
+                        coherent: true,
                     },
                 )?,
             }
@@ -343,6 +364,9 @@ pub(crate) fn resolve_heap_image_reads(
                 .entry(storage_key)
                 .or_default()
                 .record(loaded.uniformity);
+            if loaded.coherent {
+                usage.coherent.resource_heap_images.extend([storage_key]);
+            }
             usage.resource_heap_uav_load_keys.extend([(
                 (loaded.index, loaded.dim, loaded.sampled_scalar),
                 storage_key,

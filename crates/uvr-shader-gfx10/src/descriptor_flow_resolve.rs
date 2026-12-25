@@ -18,6 +18,7 @@ use crate::operand::{SMEM_SOFFSET_NULL, ScalarDst};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DescriptorOriginResolution {
     Single(u32),
+    RootDescriptor(u32),
     Multi(Vec<u32>),
     ResourceHeap,
     Error(IrErrorKind),
@@ -214,7 +215,7 @@ fn resolve_root_descriptor_origin(
     };
     match valid_param {
         Some(parameter) => match root_layout.root_descriptor_binding(parameter) {
-            Some(binding) => DescriptorOriginResolution::Single(binding),
+            Some(binding) => DescriptorOriginResolution::RootDescriptor(binding),
             None => {
                 DescriptorOriginResolution::Error(IrErrorKind::InvalidRootDescriptorParameter {
                     parameter,

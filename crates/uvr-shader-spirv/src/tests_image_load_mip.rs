@@ -24,6 +24,7 @@ fn load_level(texture: ResourceRef, dim: ImageDim, sample: Option<ValueId>) -> I
             coords: ValueId(1),
             sample,
             lod: Some(ValueId(2)),
+            coherent: false,
         },
     )
 }

@@ -34,6 +34,7 @@ pub const SPIRV_OP_ARRAY_LENGTH: u32 = 68;
 pub const SPIRV_OP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 345;
 pub const SPIRV_OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u32 = 365;
 pub const SPIRV_OP_GROUP_NON_UNIFORM_QUAD_SWAP: u32 = 366;
+pub const SPIRV_OP_MEMORY_BARRIER: u32 = 225;
 
 pub fn words_to_bytes(words: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(words.len() * 4);
@@ -132,12 +133,20 @@ pub fn default_target() -> LoweringTarget {
 }
 
 pub fn validate_spirv(words: &[u32]) {
+    validate_spirv_env(words, "vulkan1.2");
+}
+
+pub fn validate_spirv_vulkan13(words: &[u32]) {
+    validate_spirv_env(words, "vulkan1.3");
+}
+
+fn validate_spirv_env(words: &[u32], target_env: &str) {
     let explicit_bin = std::env::var_os("SPIRV_VAL_BIN");
     let program = explicit_bin
         .as_deref()
         .unwrap_or_else(|| OsStr::new("spirv-val"));
     let mut child = match Command::new(program)
-        .args(["--target-env", "vulkan1.2", "-"])
+        .args(["--target-env", target_env, "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -159,7 +168,7 @@ pub fn validate_spirv(words: &[u32]) {
     match child.wait_with_output() {
         Ok(out) => assert!(
             out.status.success(),
-            "spirv-val failed: {}",
+            "spirv-val ({target_env}) failed: {}",
             String::from_utf8_lossy(&out.stderr)
         ),
         Err(err) => panic!("failed waiting on spirv-val: {err}"),

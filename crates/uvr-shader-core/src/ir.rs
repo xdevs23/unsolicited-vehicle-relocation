@@ -217,6 +217,7 @@ pub enum IrOp {
     BufferLoad {
         buffer: ResourceRef,
         byte_offset: ValueId,
+        coherent: bool,
     },
     BufferStride {
         buffer: ResourceRef,
@@ -233,6 +234,7 @@ pub enum IrOp {
         byte_offset: ValueId,
         value: ValueId,
         predicate: Option<ValueId>,
+        coherent: bool,
     },
     BufferMaskedStore {
         buffer: ResourceRef,
@@ -240,11 +242,13 @@ pub enum IrOp {
         clear_mask: ValueId,
         value: ValueId,
         predicate: Option<ValueId>,
+        coherent: bool,
     },
     BufferFormatLoad {
         buffer: ResourceRef,
         byte_offset: ValueId,
         access: BufferFormatAccess,
+        coherent: bool,
     },
     BufferFormatStore {
         buffer: ResourceRef,
@@ -252,6 +256,7 @@ pub enum IrOp {
         access: BufferFormatAccess,
         value: ValueId,
         predicate: Option<ValueId>,
+        coherent: bool,
     },
     BufferAtomic {
         op: AtomicOp,
@@ -269,11 +274,13 @@ pub enum IrOp {
     },
     GlobalLoad {
         addr: ValueId,
+        coherent: bool,
     },
     GlobalStore {
         addr: ValueId,
         value: ValueId,
         predicate: Option<ValueId>,
+        coherent: bool,
     },
     GlobalAtomic {
         op: AtomicOp,
@@ -323,6 +330,7 @@ pub enum IrOp {
         coords: ValueId,
         sample: Option<ValueId>,
         lod: Option<ValueId>,
+        coherent: bool,
     },
     ImageStore {
         texture: ResourceRef,
@@ -331,6 +339,7 @@ pub enum IrOp {
         sample: Option<ValueId>,
         value: ValueId,
         predicate: Option<ValueId>,
+        coherent: bool,
     },
     ImageAtomic {
         op: AtomicOp,

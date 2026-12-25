@@ -34,7 +34,7 @@ impl GlobalAccess {
             .and_then(|result| pointers.lane_predicate_by_access.get(&result))
             .copied();
         match inst.op {
-            IrOp::GlobalLoad { addr } => Some(Self {
+            IrOp::GlobalLoad { addr, .. } => Some(Self {
                 kind: AccessKind::Load {
                     result: inst.result?,
                 },
@@ -124,7 +124,7 @@ fn redirect_loads(blocks: &mut [IrBlock], results: &FxHashSet<ValueId>) {
         let original = std::mem::take(&mut block.instructions);
         let mut rewritten = Vec::with_capacity(original.len());
         for mut inst in original {
-            if let IrOp::GlobalLoad { addr } = inst.op
+            if let IrOp::GlobalLoad { addr, .. } = inst.op
                 && inst.result.is_some_and(|result| results.contains(&result))
             {
                 inst.op = IrOp::LoadCodeData {

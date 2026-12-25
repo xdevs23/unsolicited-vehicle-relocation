@@ -114,6 +114,7 @@ fn buffer_byte_length_emits_array_length_for_binding_and_resource_heap() {
                         byte_offset: ValueId(0),
                         value: ValueId(4),
                         predicate: None,
+                        coherent: false,
                     },
                 ),
                 inst(None, void_ty, IrOp::Return),
@@ -193,6 +194,7 @@ fn append_heap_uav_store_and_query(
                 sample: None,
                 value: texel,
                 predicate: None,
+                coherent: false,
             },
         ),
         inst(
@@ -223,6 +225,7 @@ fn append_heap_uav_store_and_query(
                 byte_offset: zero,
                 value: height,
                 predicate: None,
+                coherent: false,
             },
         ),
         inst(None, void_ty, IrOp::Return),
@@ -384,6 +387,7 @@ fn buffer_byte_length_disqualifies_uniform_buffer_and_emits_array_length() {
                 IrOp::BufferLoad {
                     buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
+                    coherent: false,
                 },
             ),
             inst(
@@ -410,6 +414,7 @@ fn buffer_byte_length_disqualifies_uniform_buffer_and_emits_array_length() {
                     byte_offset: ValueId(0),
                     value: ValueId(3),
                     predicate: None,
+                    coherent: false,
                 },
             ),
             inst(None, void_ty, IrOp::Return),

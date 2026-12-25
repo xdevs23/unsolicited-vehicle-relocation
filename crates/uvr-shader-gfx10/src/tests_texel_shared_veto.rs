@@ -329,6 +329,7 @@ fn build_chained_atomic_module(steps: u32) -> IrModule {
         op: IrOp::BufferLoad {
             buffer: ResourceRef::Binding(0),
             byte_offset: coords,
+            coherent: false,
         },
     });
     let mut prev = seed;
@@ -386,6 +387,7 @@ fn build_chained_atomic_module(steps: u32) -> IrModule {
             sample: None,
             value: texel,
             predicate: None,
+            coherent: false,
         },
     });
     insts.push(IrInst {

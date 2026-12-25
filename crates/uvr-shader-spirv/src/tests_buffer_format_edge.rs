@@ -69,6 +69,7 @@ fn sub_dword_and_masked_stores_use_cas_loop_without_atomic_and_or() {
             clear_mask: ValueId(1),
             value: ValueId(2),
             predicate: None,
+            coherent: false,
         }),
         void_op(IrOp::Return),
     ]);

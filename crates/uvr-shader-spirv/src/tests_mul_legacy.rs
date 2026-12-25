@@ -32,6 +32,7 @@ fn load_float(id: u32, offset_id: u32) -> IrInst {
         IrOp::BufferLoad {
             buffer: ResourceRef::Binding(0),
             byte_offset: ValueId(offset_id),
+            coherent: false,
         },
     )
 }
@@ -60,6 +61,7 @@ fn emit_mul_legacy_module(lhs: IrInst, rhs: Option<IrInst>) -> Module {
             byte_offset: ValueId(0),
             value: ValueId(4),
             predicate: None,
+            coherent: false,
         }),
         void_op(IrOp::Return),
     ]);

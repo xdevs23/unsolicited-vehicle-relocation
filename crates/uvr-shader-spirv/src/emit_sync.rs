@@ -19,7 +19,9 @@ impl Emitter<'_> {
             ),
             MemoryScope::Device => (
                 Scope::Device,
-                MemorySemantics::ACQUIRE_RELEASE | MemorySemantics::UNIFORM_MEMORY,
+                MemorySemantics::ACQUIRE_RELEASE
+                    | MemorySemantics::UNIFORM_MEMORY
+                    | self.plan.usage.coherent.storage_classes(),
             ),
         };
         let mem_scope_id = self.types.scope_const(&mut self.builder, mem_scope);

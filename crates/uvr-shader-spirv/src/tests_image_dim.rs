@@ -296,6 +296,7 @@ fn emits_sampled_1d_and_image_1d_capabilities_for_1d_array_textures() {
                 sample: None,
                 value: ValueId(4),
                 predicate: None,
+                coherent: false,
             }),
             void_op(IrOp::Return),
         ],

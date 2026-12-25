@@ -184,7 +184,7 @@ fn inline_bvh_base_high_masks_to_low_8_bits() {
     let module = lift_compute(&words);
     let min_addr = instructions(&module)
         .filter_map(|inst| match inst.op {
-            IrOp::GlobalLoad { addr } => Some(eval_addr(&module, addr)),
+            IrOp::GlobalLoad { addr, .. } => Some(eval_addr(&module, addr)),
             _ => None,
         })
         .min();

@@ -64,6 +64,7 @@ impl ImageDescriptorWords {
             ResourceChoices::Bindings(bindings) => {
                 self.cube_bindings.extend(bindings.iter().copied());
             }
+            ResourceChoices::RootDescriptor(binding) => self.cube_bindings.extend([*binding]),
             ResourceChoices::Heap(index) => self.cube_heap_indices.push(*index),
         }
     }

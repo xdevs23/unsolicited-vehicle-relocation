@@ -78,6 +78,7 @@ fn children_of(inst: &IrInst) -> [Option<ValueId>; 2] {
         | IrOp::BufferLoad {
             buffer: ResourceRef::Binding(_),
             byte_offset: value,
+            coherent: false,
         } => [Some(*value), None],
         IrOp::Binary { lhs, rhs, .. } => [Some(*lhs), Some(*rhs)],
         _ => [None, None],
@@ -106,6 +107,7 @@ impl Interner<'_> {
             IrOp::BufferLoad {
                 buffer: ResourceRef::Binding(binding),
                 byte_offset,
+                coherent: false,
             } if self.is_pure_buffer_binding(*binding) => [Some(*byte_offset), None],
             IrOp::BufferLoad { .. } => [None, None],
             _ => children_of(inst),
@@ -185,6 +187,7 @@ impl Interner<'_> {
             IrOp::BufferLoad {
                 buffer: ResourceRef::Binding(binding),
                 byte_offset,
+                coherent: false,
             } if self.is_pure_buffer_binding(*binding) => {
                 let byte_offset = self.child_expr(*byte_offset);
                 self.intern_key(ExprKey::BufferLoad {
@@ -390,6 +393,7 @@ mod tests {
                     IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
+                        coherent: false,
                     },
                 ),
                 inst(
@@ -400,6 +404,7 @@ mod tests {
                         byte_offset: ValueId(0),
                         value: ValueId(1),
                         predicate: None,
+                        coherent: false,
                     },
                 ),
                 inst(
@@ -408,6 +413,7 @@ mod tests {
                     IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
+                        coherent: false,
                     },
                 ),
                 inst(
@@ -416,6 +422,7 @@ mod tests {
                     IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(1),
                         byte_offset: ValueId(0),
+                        coherent: false,
                     },
                 ),
                 inst(
@@ -424,6 +431,7 @@ mod tests {
                     IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(1),
                         byte_offset: ValueId(0),
+                        coherent: false,
                     },
                 ),
                 inst(None, IrType::Void, IrOp::Return),
@@ -449,6 +457,7 @@ mod tests {
                     IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
+                        coherent: false,
                     },
                 ),
                 inst(
@@ -458,6 +467,7 @@ mod tests {
                         addr: ValueId(1),
                         value: ValueId(0),
                         predicate: None,
+                        coherent: false,
                     },
                 ),
                 inst(
@@ -466,6 +476,7 @@ mod tests {
                     IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
+                        coherent: false,
                     },
                 ),
                 inst(None, IrType::Void, IrOp::Return),

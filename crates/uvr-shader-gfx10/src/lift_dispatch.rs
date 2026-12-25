@@ -191,6 +191,9 @@ pub(crate) fn dispatch_resource(
                 uniformity: IndexUniformity::NonUniform,
             },
         ),
+        ResourceChoices::RootDescriptor(binding) => {
+            emit_arm(ctx, cur_block, ResourceRef::Binding(*binding))
+        }
         ResourceChoices::Bindings(bindings) => dispatch_bindings(
             ctx,
             cur_block,

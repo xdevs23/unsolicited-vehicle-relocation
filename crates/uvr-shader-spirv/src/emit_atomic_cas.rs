@@ -3,6 +3,7 @@
 use spirv::{LoopControl, MemorySemantics, Scope, Word};
 use uvr_shader_core::{AtomicOp, EmissionErrorKind, IrType, ScalarType, ShaderError};
 
+use crate::coherent_memory::AtomicSemantics;
 use crate::emit_ops::Emitter;
 
 impl Emitter<'_> {
@@ -76,17 +77,26 @@ impl Emitter<'_> {
         &mut self,
         ptr: Word,
         scope_id: Word,
-        sem: Word,
+        semantics: AtomicSemantics,
         scalar: ScalarType,
         mut compute_next: impl FnMut(&mut Self, Word) -> Result<Word, ShaderError>,
         observed_out: Option<&mut Word>,
     ) -> Result<(), ShaderError> {
         let elem_ty = self.types.scalar_ty(&mut self.builder, scalar);
         let bool_ty = self.types.scalar_ty(&mut self.builder, ScalarType::Bool);
+        let relaxed = self
+            .types
+            .memory_semantics_const(&mut self.builder, MemorySemantics::RELAXED);
+        let equal = self
+            .types
+            .memory_semantics_const(&mut self.builder, semantics.on_write);
+        let unequal = self
+            .types
+            .memory_semantics_const(&mut self.builder, semantics.on_failed_exchange);
         let pre_label = self.current_label;
         let init = self
             .builder
-            .atomic_load(elem_ty, None, ptr, scope_id, sem)
+            .atomic_load(elem_ty, None, ptr, scope_id, relaxed)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))?;
         let head_label = self.builder.id();
         let body_label = self.builder.id();
@@ -122,8 +132,8 @@ impl Emitter<'_> {
                 Some(observed_id),
                 ptr,
                 scope_id,
-                sem,
-                sem,
+                equal,
+                unequal,
                 next,
                 cur,
             )
@@ -154,7 +164,7 @@ impl Emitter<'_> {
         op: AtomicOp,
         ptr: Word,
         scope_id: Word,
-        sem: Word,
+        semantics: AtomicSemantics,
         val: Word,
         scalar: ScalarType,
     ) -> Result<Word, ShaderError> {
@@ -162,7 +172,7 @@ impl Emitter<'_> {
         self.emit_cas_loop_observed(
             ptr,
             scope_id,
-            sem,
+            semantics,
             scalar,
             |this, cur| this.emit_cas_loop_next(op, cur, val, scalar),
             Some(&mut observed),
@@ -178,13 +188,10 @@ impl Emitter<'_> {
     ) -> Result<(), ShaderError> {
         let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
         let scope = self.types.scope_const(&mut self.builder, Scope::Device);
-        let relaxed = self
-            .types
-            .memory_semantics_const(&mut self.builder, MemorySemantics::empty());
         self.emit_cas_loop_observed(
             ptr,
             scope,
-            relaxed,
+            AtomicSemantics::RELAXED,
             ScalarType::U32,
             |this, cur| {
                 let kept = this

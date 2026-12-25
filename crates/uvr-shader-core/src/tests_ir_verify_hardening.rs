@@ -136,6 +136,7 @@ fn rejects_unreachable_block_def_type_and_phi_predecessor_errors() {
                         IrOp::BufferLoad {
                             buffer: ResourceRef::Binding(0),
                             byte_offset: ValueId(99),
+                            coherent: false,
                         },
                     ),
                     void_op(IrOp::Return),
@@ -221,7 +222,14 @@ fn rejects_bool_casts_and_invalid_global_addr() {
             id: BlockId(0),
             instructions: vec![
                 val(0, u32_t, IrOp::Const { bits: 0 }),
-                val(1, u32_t, IrOp::GlobalLoad { addr: ValueId(0) }),
+                val(
+                    1,
+                    u32_t,
+                    IrOp::GlobalLoad {
+                        addr: ValueId(0),
+                        coherent: false,
+                    },
+                ),
                 void_op(IrOp::Return),
             ],
         }],
@@ -387,6 +395,7 @@ fn verifies_resource_heap_index_definition_and_scalar_type() {
                             uniformity: IndexUniformity::DrawUniform,
                         },
                         byte_offset: ValueId(0),
+                        coherent: false,
                     },
                 ),
                 void_op(IrOp::Return),
@@ -447,6 +456,7 @@ fn verifies_resource_heap_index_definition_and_scalar_type() {
                             uniformity: IndexUniformity::NonUniform,
                         },
                         byte_offset: ValueId(1),
+                        coherent: false,
                     },
                 ),
                 void_op(IrOp::Return),

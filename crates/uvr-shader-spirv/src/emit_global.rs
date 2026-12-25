@@ -125,12 +125,40 @@ impl Emitter<'_> {
         Ok(host)
     }
 
-    fn phys_u32_ptr(&mut self, host_addr: Word) -> Result<Word, ShaderError> {
+    fn coherent_phys_u32_ptr(&mut self, host_addr: Word) -> Result<Word, ShaderError> {
+        let Some(block_ty) = self.resources.coherent_word_block_ty else {
+            return Err(self.err(EmissionErrorKind::UnsupportedGlobalMemory));
+        };
+        let block_ptr = self.host_ptr(host_addr, block_ty)?;
+        let ptr_ty = self.phys_u32_ptr_ty();
+        let member = self.types.const_u32(&mut self.builder, 0);
+        self.builder
+            .access_chain(ptr_ty, None, block_ptr, [member])
+            .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
+    }
+
+    fn phys_u32_ptr_ty(&mut self) -> Word {
         let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
-        let ptr_ty = self.types.pointer_ty(
+        self.types.pointer_ty(
             &mut self.builder,
             StorageClass::PhysicalStorageBuffer,
             u32_ty,
+        )
+    }
+
+    fn phys_u32_ptr(&mut self, host_addr: Word, coherent: bool) -> Result<Word, ShaderError> {
+        if coherent {
+            return self.coherent_phys_u32_ptr(host_addr);
+        }
+        let u32_ty = self.types.scalar_ty(&mut self.builder, ScalarType::U32);
+        self.host_ptr(host_addr, u32_ty)
+    }
+
+    fn host_ptr(&mut self, host_addr: Word, pointee: Word) -> Result<Word, ShaderError> {
+        let ptr_ty = self.types.pointer_ty(
+            &mut self.builder,
+            StorageClass::PhysicalStorageBuffer,
+            pointee,
         );
         self.builder
             .convert_u_to_ptr(ptr_ty, None, host_addr)
@@ -164,11 +192,12 @@ impl Emitter<'_> {
         is_hi_half: bool,
         pred: Option<Word>,
         result_type: IrType,
+        coherent: bool,
     ) -> Result<Word, ShaderError> {
         let host = self.call_resolve_global_va(addr_id, addr_word, is_hi_half)?;
         let cond = self.host_nonzero_cond(host, pred)?;
         self.emit_predicated_value(Some(cond), result_type, |inner| {
-            let ptr = inner.phys_u32_ptr(host)?;
+            let ptr = inner.phys_u32_ptr(host, coherent)?;
             let u32_ty = inner.types.scalar_ty(&mut inner.builder, ScalarType::U32);
             let raw = inner
                 .builder
@@ -198,6 +227,7 @@ impl Emitter<'_> {
         &mut self,
         addr: ValueId,
         result_type: IrType,
+        coherent: bool,
     ) -> Result<EmittedValue, ShaderError> {
         let addr_v = self.lookup_u64_addr(addr)?;
         let pred_v = self.padded_active_mask;
@@ -208,6 +238,7 @@ impl Emitter<'_> {
             false,
             pred_v.map(EmittedValue::lo),
             result_type,
+            coherent,
         )?;
         if dual {
             let hi = self.emit_global_load_word(
@@ -216,6 +247,7 @@ impl Emitter<'_> {
                 addr_v.is_dual(),
                 pred_v.map(EmittedValue::hi),
                 result_type,
+                coherent,
             )?;
             Ok(EmittedValue::Dual { lo, hi })
         } else {
@@ -230,11 +262,12 @@ impl Emitter<'_> {
         is_hi_half: bool,
         val: Word,
         pred: Option<Word>,
+        coherent: bool,
     ) -> Result<(), ShaderError> {
         let host = self.call_resolve_global_va(addr_id, addr_word, is_hi_half)?;
         let cond = self.host_nonzero_cond(host, pred)?;
         self.emit_predicated(Some(cond), |inner| {
-            let ptr = inner.phys_u32_ptr(host)?;
+            let ptr = inner.phys_u32_ptr(host, coherent)?;
             inner
                 .builder
                 .store(
@@ -252,6 +285,7 @@ impl Emitter<'_> {
         addr: ValueId,
         value: ValueId,
         predicate: Option<ValueId>,
+        coherent: bool,
     ) -> Result<(), ShaderError> {
         let addr_v = self.lookup_u64_addr(addr)?;
         let (_, val_v) = self.lookup(value)?;
@@ -266,6 +300,7 @@ impl Emitter<'_> {
             false,
             val_v.lo(),
             pred_v.map(EmittedValue::lo),
+            coherent,
         )?;
         if dual {
             self.emit_global_store_word(
@@ -274,6 +309,7 @@ impl Emitter<'_> {
                 addr_v.is_dual(),
                 val_v.hi(),
                 pred_v.map(EmittedValue::hi),
+                coherent,
             )?;
         }
         Ok(())
@@ -298,7 +334,7 @@ impl Emitter<'_> {
             let host = this.call_resolve_global_va(addr, pick(addr_v), is_hi_half)?;
             let cond = this.host_nonzero_cond(host, pred_v.map(pick))?;
             this.emit_predicated_value(Some(cond), IrType::Scalar(ScalarType::U32), |inner| {
-                let ptr = inner.phys_u32_ptr(host)?;
+                let ptr = inner.phys_u32_ptr(host, true)?;
                 body(inner, ptr, pick)
             })
         };

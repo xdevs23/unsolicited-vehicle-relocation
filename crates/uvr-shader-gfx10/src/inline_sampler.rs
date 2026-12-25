@@ -243,7 +243,10 @@ fn compute_first_inline_slot(
                 && !descriptor_flow.is_sampler_heap_mimg(block.id, inst.pc)
             {
                 match descriptor_flow.resolve_descriptor_bindings(block.id, inst.pc, ssamp, 4) {
-                    Ok(ResolvedBindings::Single(binding)) => record_dynamic(binding),
+                    Ok(
+                        ResolvedBindings::Single(binding)
+                        | ResolvedBindings::RootDescriptor(binding),
+                    ) => record_dynamic(binding),
                     Ok(ResolvedBindings::Multi(bindings)) => {
                         for binding in bindings {
                             record_dynamic(binding);

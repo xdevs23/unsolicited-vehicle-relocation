@@ -54,6 +54,7 @@ fn table_load_module(offset: Vec<IrInst>, offset_id: u32, store_byte: u32) -> Ir
             byte_offset: ValueId(21),
             value: ValueId(20),
             predicate: None,
+            coherent: false,
         }),
         void_op(IrOp::Return),
     ]);
@@ -72,6 +73,7 @@ fn buffer_offset_module() -> IrModule {
                 IrOp::BufferLoad {
                     buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
+                    coherent: false,
                 },
             ),
         ],
@@ -332,6 +334,7 @@ fn wave64_dual_phi_blocks() -> Vec<IrBlock> {
                     IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
+                        coherent: false,
                     },
                 ),
                 val(
@@ -375,6 +378,7 @@ fn wave64_dual_phi_blocks() -> Vec<IrBlock> {
                     byte_offset: ValueId(11),
                     value: ValueId(10),
                     predicate: None,
+                    coherent: false,
                 }),
                 void_op(IrOp::Return),
             ],

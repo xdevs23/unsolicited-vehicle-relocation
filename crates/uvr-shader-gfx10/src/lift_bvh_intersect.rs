@@ -34,6 +34,7 @@ pub(crate) struct RayInputs {
 pub(crate) struct BvhEmit<'a, 'b> {
     pub(crate) ctx: &'a mut LiftContext<'b>,
     pub(crate) block: BlockId,
+    pub(crate) coherent: bool,
 }
 
 impl BvhEmit<'_, '_> {

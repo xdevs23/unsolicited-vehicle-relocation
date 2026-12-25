@@ -75,6 +75,7 @@ fn build_storage_load_store_and_atomic_module() -> IrModule {
                         coords: ValueId(2),
                         sample: None,
                         lod: None,
+                        coherent: false,
                     },
                 ),
                 void_op(IrOp::ImageStore {
@@ -84,6 +85,7 @@ fn build_storage_load_store_and_atomic_module() -> IrModule {
                     sample: None,
                     value: ValueId(3),
                     predicate: None,
+                    coherent: false,
                 }),
                 val(
                     4,
@@ -213,6 +215,7 @@ fn emits_formatless_unknown_for_read_only_storage_image() {
                     coords: ValueId(1),
                     sample: None,
                     lod: None,
+                    coherent: false,
                 },
             ),
             void_op(IrOp::Return),
@@ -326,6 +329,7 @@ fn reports_sint_component_type_for_signed_storage_image_store() {
                 sample: None,
                 value: ValueId(3),
                 predicate: None,
+                coherent: false,
             }),
             void_op(IrOp::Return),
         ],
@@ -405,6 +409,7 @@ fn emits_r64ui_with_int64_image_ext_and_rejects_without_target_feature() {
                     coords: ValueId(1),
                     sample: None,
                     lod: None,
+                    coherent: false,
                 },
             ),
             void_op(IrOp::ImageStore {
@@ -414,6 +419,7 @@ fn emits_r64ui_with_int64_image_ext_and_rejects_without_target_feature() {
                 sample: None,
                 value: ValueId(6),
                 predicate: None,
+                coherent: false,
             }),
             void_op(IrOp::Return),
         ],

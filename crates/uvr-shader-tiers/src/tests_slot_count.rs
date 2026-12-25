@@ -388,3 +388,51 @@ fn build_pipeline_layout_desc_rejects_conflicting_cross_stage_image_metadata() {
         Some(ImageViewKind::Dim2DArray)
     );
 }
+
+#[test]
+fn build_pipeline_layout_desc_merges_uniform_buffer_across_vs_and_ps() {
+    let make_stage = |stage: ShaderStage| CompiledStageEntry {
+        stage: CompiledShaderStage {
+            stage,
+            spirv_words: vec![0x0723_0203, 0x0001_0500, 0, 1, 0],
+            entry_point: String::from("main"),
+            required_subgroup_size: None,
+            require_full_subgroups: false,
+        },
+        bindings: vec![ResourceBinding::new(
+            0,
+            0,
+            ResourceKind::UniformBuffer,
+            BindingCount::Fixed(1),
+        )],
+        root_push_constant_bytes: 0,
+        image_component_types: BTreeMap::new(),
+        image_view_kinds: BTreeMap::new(),
+        vertex_inputs: Vec::new(),
+        vs_outputs: Vec::new(),
+        ps_flat_inputs: Vec::new(),
+        workgroup_size: [1, 1, 1],
+        uses_heap_guest_address: false,
+    };
+    let vs = make_stage(ShaderStage::Vertex);
+    let ps = make_stage(ShaderStage::Fragment);
+    let caps = LayoutHeapCaps {
+        mesh_shaders: false,
+        task_shaders: false,
+        max_resource_heap_descriptors: 0,
+    };
+    let Ok(layout) = build_pipeline_layout_desc(&[&vs, &ps], caps) else {
+        panic!("matching VS and PS uniform buffers must merge cleanly");
+    };
+    assert_eq!(layout.bindings.len(), 1);
+    assert_eq!(layout.bindings[0].set, 0);
+    assert_eq!(layout.bindings[0].binding, 0);
+    assert_eq!(
+        layout.bindings[0].kind,
+        uvr_gfx_core::DescriptorBindingKind::UniformBuffer
+    );
+    assert_eq!(
+        layout.bindings[0].stages,
+        PipelineStageMask::VERTEX | PipelineStageMask::FRAGMENT
+    );
+}

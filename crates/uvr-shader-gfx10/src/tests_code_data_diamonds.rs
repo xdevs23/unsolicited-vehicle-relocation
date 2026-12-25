@@ -252,7 +252,14 @@ impl DiamondBuilder {
                         value: self.cur_addr,
                     },
                 ),
-                ir_val(loaded.0, IR_U32, IrOp::GlobalLoad { addr: addr64 }),
+                ir_val(
+                    loaded.0,
+                    IR_U32,
+                    IrOp::GlobalLoad {
+                        addr: addr64,
+                        coherent: false,
+                    },
+                ),
                 ir_term(IrOp::Return),
             ],
         });

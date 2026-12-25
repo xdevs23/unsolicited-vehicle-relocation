@@ -184,7 +184,7 @@ fn lifts_global_load_and_store_with_sgpr_saddr_vaddr_carry_and_negative_offset()
     let load_addrs: Vec<u64> = ops
         .iter()
         .filter_map(|inst| match inst.op {
-            IrOp::GlobalLoad { addr } => Some(eval_u64_expr(addr, &defs, &root_consts)),
+            IrOp::GlobalLoad { addr, .. } => Some(eval_u64_expr(addr, &defs, &root_consts)),
             _ => None,
         })
         .collect();
@@ -226,7 +226,7 @@ fn lifts_global_load_with_null_saddr_64bit_vgpr_pair_and_negative_offset() {
         let load_addrs: Vec<u64> = ops
             .iter()
             .filter_map(|inst| match inst.op {
-                IrOp::GlobalLoad { addr } => Some(eval_u64_expr(addr, &defs, &empty)),
+                IrOp::GlobalLoad { addr, .. } => Some(eval_u64_expr(addr, &defs, &empty)),
                 _ => None,
             })
             .collect();
@@ -314,7 +314,7 @@ fn eval_global_load_addrs(module: &IrModule, root_consts: &BTreeMap<(u32, u32), 
         .collect();
     ops.iter()
         .filter_map(|inst| match inst.op {
-            IrOp::GlobalLoad { addr } => Some(eval_u64_expr(addr, &defs, root_consts)),
+            IrOp::GlobalLoad { addr, .. } => Some(eval_u64_expr(addr, &defs, root_consts)),
             _ => None,
         })
         .collect()

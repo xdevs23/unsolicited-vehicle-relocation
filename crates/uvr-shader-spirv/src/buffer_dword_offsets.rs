@@ -209,6 +209,7 @@ pub fn collect_strided_load_offsets(
             IrOp::BufferLoad {
                 buffer: ResourceRef::Binding(binding_index),
                 byte_offset,
+                ..
             } if is_dword_scalar(inst.result_type)
                 && matches!(
                     read_buffers.get(&binding_index),

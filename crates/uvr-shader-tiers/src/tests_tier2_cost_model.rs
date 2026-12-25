@@ -116,6 +116,7 @@ impl IsaLifter for OptimizableLifter {
                     byte_offset: ValueId(0),
                     value: ValueId(2),
                     predicate: None,
+                    coherent: false,
                 },
             },
             IrInst {

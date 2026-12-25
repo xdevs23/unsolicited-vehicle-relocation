@@ -73,7 +73,10 @@ fn global_memory_module(wave_size: WaveSize, workgroup_size: [u32; 3]) -> IrModu
                 IrInst {
                     result: Some(ValueId(1)),
                     result_type: IrType::Scalar(ScalarType::U32),
-                    op: IrOp::GlobalLoad { addr: ValueId(0) },
+                    op: IrOp::GlobalLoad {
+                        addr: ValueId(0),
+                        coherent: false,
+                    },
                 },
                 IrInst {
                     result: Some(ValueId(2)),
@@ -107,6 +110,7 @@ fn global_memory_module(wave_size: WaveSize, workgroup_size: [u32; 3]) -> IrModu
                         addr: ValueId(0),
                         value: ValueId(4),
                         predicate: None,
+                        coherent: false,
                     },
                 },
                 IrInst {
@@ -298,7 +302,10 @@ fn rejects_non_u64_global_address_with_type_mismatch() {
                 IrInst {
                     result: Some(ValueId(1)),
                     result_type: IrType::Scalar(ScalarType::U32),
-                    op: IrOp::GlobalLoad { addr: ValueId(0) },
+                    op: IrOp::GlobalLoad {
+                        addr: ValueId(0),
+                        coherent: false,
+                    },
                 },
                 IrInst {
                     result: None,

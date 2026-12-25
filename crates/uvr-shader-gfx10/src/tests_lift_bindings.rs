@@ -47,6 +47,7 @@ fn preserves_valid_explicit_bindings_verbatim() {
                 IrOp::BufferLoad {
                     buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
+                    coherent: false,
                 },
             ),
             inst(
@@ -100,6 +101,7 @@ fn synthesizes_four_set_layout_for_colliding_and_missing_sgpr_bindings() {
                 IrOp::BufferLoad {
                     buffer: ResourceRef::Binding(0),
                     byte_offset: ValueId(0),
+                    coherent: false,
                 },
             ),
             inst(
@@ -110,6 +112,7 @@ fn synthesizes_four_set_layout_for_colliding_and_missing_sgpr_bindings() {
                     byte_offset: ValueId(0),
                     value: ValueId(1),
                     predicate: None,
+                    coherent: false,
                 },
             ),
             inst(
@@ -135,6 +138,7 @@ fn synthesizes_four_set_layout_for_colliding_and_missing_sgpr_bindings() {
                     coords: ValueId(0),
                     sample: None,
                     lod: None,
+                    coherent: false,
                 },
             ),
             inst(
@@ -147,6 +151,7 @@ fn synthesizes_four_set_layout_for_colliding_and_missing_sgpr_bindings() {
                     sample: None,
                     value: ValueId(2),
                     predicate: None,
+                    coherent: false,
                 },
             ),
             inst(None, IrType::Void, IrOp::Return),
@@ -188,6 +193,7 @@ fn synthesizes_storage_buffer_when_explicit_binding_is_not_writable() {
                     byte_offset: ValueId(0),
                     value: ValueId(0),
                     predicate: None,
+                    coherent: false,
                 },
             ),
             inst(None, IrType::Void, IrOp::Return),
@@ -242,6 +248,7 @@ fn rejects_storage_texture_only_explicit_binding_for_image_sample_and_separates_
                     sample: None,
                     value: ValueId(1),
                     predicate: None,
+                    coherent: false,
                 },
             ),
             inst(None, IrType::Void, IrOp::Return),

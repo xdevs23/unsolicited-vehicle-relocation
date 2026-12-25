@@ -68,6 +68,7 @@ fn copy_first_element_to_second(uniformity: IndexUniformity) -> IrModule {
                 buffer,
                 byte_offset: ValueId(1),
                 access,
+                coherent: false,
             },
         ),
         val(
@@ -99,6 +100,7 @@ fn copy_first_element_to_second(uniformity: IndexUniformity) -> IrModule {
             access,
             value: ValueId(6),
             predicate: None,
+            coherent: false,
         }),
         void_op(IrOp::Return),
     ])

@@ -1,28 +1,26 @@
 // SPDX-License-Identifier: MIT
 
 use rspirv::dr::Operand;
-use spirv::{Capability, ImageFormat, Op};
+use spirv::{ImageFormat, Op};
 use uvr_gfx_core::ImageComponentType;
 use uvr_shader_core::{
     AtomicOp, ImageDim, IrOp, IrType, LoweringFeatureFlags, ResourceRef, ScalarType, SubgroupOp,
     ValueId, WaveSize,
 };
 
-use crate::tests::{
-    decode_spirv_module, emit_via_registry, has_capability, target_wave32_max, val, void_op,
-};
+use crate::tests::{decode_spirv_module, emit_via_registry, target_wave32_max, val, void_op};
 use crate::tests_compute_audit::validate_spirv;
 use crate::tests_storage_image::{
     U32_T, UVEC2_T, VEC4_F32, storage_compute_module, storage_image_formats,
 };
 
-const F32_T: IrType = IrType::Scalar(ScalarType::F32);
-const VEC4_U32: IrType = IrType::Vector {
+pub(crate) const F32_T: IrType = IrType::Scalar(ScalarType::F32);
+pub(crate) const VEC4_U32: IrType = IrType::Vector {
     lanes: 4,
     scalar: ScalarType::U32,
 };
 
-fn function_opcodes(words: &[u32]) -> Vec<Op> {
+pub(crate) fn function_opcodes(words: &[u32]) -> Vec<Op> {
     let spv = decode_spirv_module(words);
     spv.functions[0]
         .blocks
@@ -32,7 +30,7 @@ fn function_opcodes(words: &[u32]) -> Vec<Op> {
         .collect()
 }
 
-fn image_write_texel_def_ops(words: &[u32]) -> Vec<Op> {
+pub(crate) fn image_write_texel_def_ops(words: &[u32]) -> Vec<Op> {
     let spv = decode_spirv_module(words);
     let body: Vec<_> = spv.functions[0]
         .blocks
@@ -51,7 +49,7 @@ fn image_write_texel_def_ops(words: &[u32]) -> Vec<Op> {
         .collect()
 }
 
-fn image_read_consumer_ops(words: &[u32]) -> Vec<Op> {
+pub(crate) fn image_read_consumer_ops(words: &[u32]) -> Vec<Op> {
     let spv = decode_spirv_module(words);
     let body: Vec<_> = spv.functions[0]
         .blocks
@@ -120,6 +118,7 @@ fn bitcasts_f32_image_store_texel_on_atomic_r32ui_storage_image() {
                     sample: None,
                     value: ValueId(4),
                     predicate: None,
+                    coherent: false,
                 }),
                 void_op(IrOp::Return),
             ],
@@ -182,6 +181,7 @@ fn bitcasts_f32_image_load_on_atomic_r32ui_storage_image() {
                         coords: ValueId(1),
                         sample: None,
                         lod: None,
+                        coherent: false,
                     },
                 ),
                 void_op(IrOp::Return),
@@ -246,6 +246,7 @@ fn bitcasts_then_narrows_f16_image_load_on_atomic_r32ui_storage_image() {
                     coords: ValueId(1),
                     sample: None,
                     lod: None,
+                    coherent: false,
                 },
             ),
             void_op(IrOp::Return),
@@ -304,6 +305,7 @@ fn bitcasts_scalar_f32_image_store_texel_on_atomic_r32ui_storage_image() {
                 sample: None,
                 value: ValueId(3),
                 predicate: None,
+                coherent: false,
             }),
             void_op(IrOp::Return),
         ],
@@ -347,6 +349,7 @@ fn bitcasts_u32_load_and_store_on_f32_storage_image() {
                 sample: None,
                 value: ValueId(3),
                 predicate: None,
+                coherent: false,
             }),
             val(
                 4,
@@ -357,6 +360,7 @@ fn bitcasts_u32_load_and_store_on_f32_storage_image() {
                     coords: ValueId(1),
                     sample: None,
                     lod: None,
+                    coherent: false,
                 },
             ),
             void_op(IrOp::ImageStore {
@@ -366,6 +370,7 @@ fn bitcasts_u32_load_and_store_on_f32_storage_image() {
                 sample: None,
                 value: ValueId(4),
                 predicate: None,
+                coherent: false,
             }),
             void_op(IrOp::Return),
         ],
@@ -386,107 +391,4 @@ fn bitcasts_u32_load_and_store_on_f32_storage_image() {
     let ops = function_opcodes(&bin.words);
     assert!(!ops.contains(&Op::ConvertUToF));
     assert!(!ops.contains(&Op::ConvertFToU));
-}
-
-#[test]
-fn converts_16bit_image_store_texels_to_32bit_sampled_type() {
-    let cases = [
-        (ScalarType::F16, Op::FConvert),
-        (ScalarType::U16, Op::UConvert),
-        (ScalarType::I16, Op::SConvert),
-    ];
-    for (scalar, expected_op) in cases {
-        let vec4_t = IrType::Vector { lanes: 4, scalar };
-        let module = storage_compute_module(
-            WaveSize::Wave32,
-            32,
-            0,
-            vec![
-                val(0, U32_T, IrOp::Const { bits: 0 }),
-                val(
-                    1,
-                    UVEC2_T,
-                    IrOp::Construct {
-                        elements: vec![ValueId(0), ValueId(0)],
-                    },
-                ),
-                val(2, IrType::Scalar(scalar), IrOp::Const { bits: 1 }),
-                val(
-                    3,
-                    vec4_t,
-                    IrOp::Construct {
-                        elements: vec![ValueId(2); 4],
-                    },
-                ),
-                void_op(IrOp::ImageStore {
-                    texture: ResourceRef::Binding(0),
-                    dim: ImageDim::D2,
-                    coords: ValueId(1),
-                    sample: None,
-                    value: ValueId(3),
-                    predicate: None,
-                }),
-                void_op(IrOp::Return),
-            ],
-        );
-        let Ok(bin) = emit_via_registry(&module, &target_wave32_max()) else {
-            panic!("16-bit image store shader must emit");
-        };
-        validate_spirv(&bin.words);
-        assert_eq!(image_write_texel_def_ops(&bin.words), vec![expected_op]);
-    }
-}
-
-#[test]
-fn lowers_16bit_image_store_texels_without_native_16bit_features() {
-    let cases = [
-        (ScalarType::F16, Op::CompositeConstruct),
-        (ScalarType::U16, Op::BitwiseAnd),
-        (ScalarType::I16, Op::BitFieldSExtract),
-    ];
-    let mut target = target_wave32_max();
-    target.features = LoweringFeatureFlags::empty();
-    for (scalar, expected_op) in cases {
-        let vec4_t = IrType::Vector { lanes: 4, scalar };
-        let module = storage_compute_module(
-            WaveSize::Wave32,
-            32,
-            0,
-            vec![
-                val(0, U32_T, IrOp::Const { bits: 0 }),
-                val(
-                    1,
-                    UVEC2_T,
-                    IrOp::Construct {
-                        elements: vec![ValueId(0), ValueId(0)],
-                    },
-                ),
-                val(2, IrType::Scalar(scalar), IrOp::Const { bits: 1 }),
-                val(
-                    3,
-                    vec4_t,
-                    IrOp::Construct {
-                        elements: vec![ValueId(2); 4],
-                    },
-                ),
-                void_op(IrOp::ImageStore {
-                    texture: ResourceRef::Binding(0),
-                    dim: ImageDim::D2,
-                    coords: ValueId(1),
-                    sample: None,
-                    value: ValueId(3),
-                    predicate: None,
-                }),
-                void_op(IrOp::Return),
-            ],
-        );
-        let Ok(bin) = emit_via_registry(&module, &target) else {
-            panic!("16-bit image store without native 16-bit types must emit");
-        };
-        validate_spirv(&bin.words);
-        let spv = decode_spirv_module(&bin.words);
-        assert!(!has_capability(&spv, Capability::Float16));
-        assert!(!has_capability(&spv, Capability::Int16));
-        assert_eq!(image_write_texel_def_ops(&bin.words), vec![expected_op]);
-    }
 }

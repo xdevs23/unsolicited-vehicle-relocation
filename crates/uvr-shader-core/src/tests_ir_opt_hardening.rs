@@ -130,6 +130,7 @@ fn image_load_blocks_dead_store_elimination_and_fragment_blocks_store_forwarding
                     byte_offset: ValueId(0),
                     value: ValueId(1),
                     predicate: None,
+                    coherent: false,
                 }),
                 val(
                     4,
@@ -140,6 +141,7 @@ fn image_load_blocks_dead_store_elimination_and_fragment_blocks_store_forwarding
                         coords: ValueId(3),
                         sample: None,
                         lod: None,
+                        coherent: false,
                     },
                 ),
                 void_op(IrOp::BufferStore {
@@ -147,6 +149,7 @@ fn image_load_blocks_dead_store_elimination_and_fragment_blocks_store_forwarding
                     byte_offset: ValueId(0),
                     value: ValueId(2),
                     predicate: None,
+                    coherent: false,
                 }),
                 store_out(0, ValueId(4)),
                 void_op(IrOp::Return),
@@ -173,6 +176,7 @@ fn image_load_blocks_dead_store_elimination_and_fragment_blocks_store_forwarding
                     byte_offset: ValueId(0),
                     value: ValueId(1),
                     predicate: None,
+                    coherent: false,
                 }),
                 val(
                     2,
@@ -180,6 +184,7 @@ fn image_load_blocks_dead_store_elimination_and_fragment_blocks_store_forwarding
                     IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
+                        coherent: false,
                     },
                 ),
                 store_out(0, ValueId(2)),

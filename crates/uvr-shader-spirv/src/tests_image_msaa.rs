@@ -49,6 +49,7 @@ fn emits_valid_msaa_sampled_only_without_storage_msaa_capabilities() {
                     coords: ValueId(1),
                     sample: Some(ValueId(0)),
                     lod: None,
+                    coherent: false,
                 },
             ),
             val(
@@ -60,6 +61,7 @@ fn emits_valid_msaa_sampled_only_without_storage_msaa_capabilities() {
                     coords: ValueId(2),
                     sample: Some(ValueId(0)),
                     lod: None,
+                    coherent: false,
                 },
             ),
             void_op(IrOp::Return),
@@ -95,6 +97,7 @@ fn build_msaa_wave64_instructions() -> Vec<uvr_shader_core::IrInst> {
                 coords,
                 sample: Some(sample),
                 lod: None,
+                coherent: false,
             },
         )
     };
@@ -132,6 +135,7 @@ fn build_msaa_wave64_instructions() -> Vec<uvr_shader_core::IrInst> {
             sample: Some(ValueId(0)),
             value: ValueId(4),
             predicate: None,
+            coherent: false,
         }),
         void_op(IrOp::ImageStore {
             texture: ResourceRef::Binding(3),
@@ -140,6 +144,7 @@ fn build_msaa_wave64_instructions() -> Vec<uvr_shader_core::IrInst> {
             sample: Some(ValueId(1)),
             value: ValueId(5),
             predicate: None,
+            coherent: false,
         }),
         val(
             7,
@@ -321,6 +326,7 @@ fn rejects_storage_msaa_when_target_feature_is_absent() {
                     coords: ValueId(1),
                     sample: Some(ValueId(0)),
                     lod: None,
+                    coherent: false,
                 },
             ),
         ),
@@ -333,6 +339,7 @@ fn rejects_storage_msaa_when_target_feature_is_absent() {
                 sample: Some(ValueId(0)),
                 value: ValueId(3),
                 predicate: None,
+                coherent: false,
             }),
         ),
         (

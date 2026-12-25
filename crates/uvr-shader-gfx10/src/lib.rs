@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #![forbid(unsafe_code)]
 
+mod binding_usage;
 mod buffer_format_op;
+mod cache_control;
 mod cfg;
 mod cfg_dom;
 mod cfg_execz_fold;
@@ -79,9 +81,11 @@ mod lift_exp;
 mod lift_global;
 mod lift_image;
 mod lift_image_sample;
+mod lift_index_stride;
 mod lift_lane_spill;
 mod lift_lanes;
 mod lift_mem;
+mod lift_mem_inst;
 mod lift_mimg_operands;
 mod lift_scalar;
 mod lift_scalar_bit;
@@ -181,6 +185,8 @@ mod tests_code_data_paths;
 #[cfg(test)]
 mod tests_code_data_support;
 #[cfg(test)]
+mod tests_coherent_memory;
+#[cfg(test)]
 mod tests_compute_ops;
 #[cfg(test)]
 mod tests_console_ops;
@@ -252,6 +258,8 @@ mod tests_ops_extended;
 mod tests_resource_heap;
 #[cfg(test)]
 mod tests_resource_heap_flow;
+#[cfg(test)]
+mod tests_root_descriptor_stride;
 #[cfg(test)]
 mod tests_sampler_heap;
 #[cfg(test)]

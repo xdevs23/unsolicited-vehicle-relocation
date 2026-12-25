@@ -358,11 +358,12 @@ fn verify_global_mem_types(
 ) -> Result<(), IrVerifyError> {
     let u64_t = IrType::Scalar(ScalarType::U64);
     match &inst.op {
-        IrOp::GlobalLoad { addr } => require_type(defs, block, idx, *addr, u64_t),
+        IrOp::GlobalLoad { addr, .. } => require_type(defs, block, idx, *addr, u64_t),
         IrOp::GlobalStore {
             addr,
             value,
             predicate,
+            ..
         } => {
             require_type(defs, block, idx, *addr, u64_t)?;
             check_non_void(defs, block, idx, *value)?;

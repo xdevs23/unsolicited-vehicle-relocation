@@ -71,6 +71,7 @@ fn build_predicated_broadcast_first_module(wave_size: WaveSize) -> IrModule {
                     byte_offset: ValueId(4),
                     value: ValueId(3),
                     predicate: None,
+                    coherent: false,
                 }),
                 void_op(IrOp::Return),
             ],
@@ -229,6 +230,7 @@ fn build_signed_overflow_module() -> IrModule {
                     IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
+                        coherent: false,
                     },
                 ),
                 val(
@@ -237,6 +239,7 @@ fn build_signed_overflow_module() -> IrModule {
                     IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(1),
+                        coherent: false,
                     },
                 ),
                 val(4, i32_t, IrOp::Const { bits: 0 }),
@@ -290,6 +293,7 @@ fn build_signed_overflow_module() -> IrModule {
                     byte_offset: ValueId(0),
                     value: ValueId(17),
                     predicate: None,
+                    coherent: false,
                 }),
                 void_op(IrOp::Return),
             ],

@@ -84,21 +84,31 @@ impl LiftContext<'_> {
             .extend([(access, predicate)]);
     }
 
-    pub(crate) fn emit_scalar_global_load(&mut self, block: BlockId, addr: ValueId) -> ValueId {
+    pub(crate) fn emit_scalar_global_load(
+        &mut self,
+        block: BlockId,
+        addr: ValueId,
+        coherent: bool,
+    ) -> ValueId {
         self.ssa.emit(
             block,
             IrType::Scalar(ScalarType::U32),
-            IrOp::GlobalLoad { addr },
+            IrOp::GlobalLoad { addr, coherent },
         )
     }
 
-    pub(crate) fn emit_lane_global_load(&mut self, block: BlockId, addr: ValueId) -> ValueId {
+    pub(crate) fn emit_lane_global_load(
+        &mut self,
+        block: BlockId,
+        addr: ValueId,
+        coherent: bool,
+    ) -> ValueId {
         let predicate = if self.code_pointers.program_reads_pc {
             self.active_lane_predicate(block)
         } else {
             None
         };
-        let loaded = self.emit_scalar_global_load(block, addr);
+        let loaded = self.emit_scalar_global_load(block, addr, coherent);
         if let Some(predicate) = predicate {
             self.record_access_lanes(loaded, predicate);
         }

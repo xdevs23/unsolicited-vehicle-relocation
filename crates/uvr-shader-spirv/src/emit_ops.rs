@@ -205,27 +205,15 @@ impl Emitter<'_> {
             .map(EmittedValue::Single)
     }
 
-    fn emit_resource_value_op(
+    fn emit_global_value_op(
         &mut self,
         op: &IrOp,
         result_type: IrType,
     ) -> Result<EmittedValue, ShaderError> {
         match op {
-            IrOp::BufferLoad {
-                buffer,
-                byte_offset,
-            } => self.emit_buffer_load(*buffer, *byte_offset, result_type),
-            IrOp::BufferFormatLoad {
-                buffer,
-                byte_offset,
-                access,
-            } => self.emit_buffer_format_load(*buffer, *byte_offset, *access),
-            IrOp::BufferStride {
-                buffer,
-                fallback_stride,
-            } => self.emit_buffer_stride(*buffer, *fallback_stride, result_type),
-            IrOp::BufferByteLength { buffer } => self.emit_buffer_byte_length(*buffer, result_type),
-            IrOp::GlobalLoad { addr } => self.emit_global_load(*addr, result_type),
+            IrOp::GlobalLoad { addr, coherent } => {
+                self.emit_global_load(*addr, result_type, *coherent)
+            }
             IrOp::GlobalAtomic {
                 op: atomic_op,
                 addr,
@@ -238,6 +226,37 @@ impl Emitter<'_> {
                 desired,
                 predicate,
             } => self.emit_global_atomic_cmpxchg(*addr, *expected, *desired, *predicate),
+            _ => Err(self.err(EmissionErrorKind::UnsupportedOperation)),
+        }
+    }
+
+    fn emit_resource_value_op(
+        &mut self,
+        op: &IrOp,
+        result_type: IrType,
+    ) -> Result<EmittedValue, ShaderError> {
+        match op {
+            IrOp::BufferLoad {
+                buffer,
+                byte_offset,
+                ..
+            } => self.emit_buffer_load(*buffer, *byte_offset, result_type),
+            IrOp::BufferFormatLoad {
+                buffer,
+                byte_offset,
+                access,
+                ..
+            } => self.emit_buffer_format_load(*buffer, *byte_offset, *access),
+            IrOp::BufferStride {
+                buffer,
+                fallback_stride,
+            } => self.emit_buffer_stride(*buffer, *fallback_stride, result_type),
+            IrOp::BufferByteLength { buffer } => self.emit_buffer_byte_length(*buffer, result_type),
+            IrOp::GlobalLoad { .. }
+            | IrOp::GlobalAtomic { .. }
+            | IrOp::GlobalAtomicCompareExchange { .. } => {
+                self.emit_global_value_op(op, result_type)
+            }
             IrOp::BufferAtomic { .. }
             | IrOp::BufferAtomicCompareExchange { .. }
             | IrOp::SharedAtomic { .. }
@@ -297,6 +316,7 @@ impl Emitter<'_> {
                 coords,
                 sample,
                 lod,
+                ..
             } => self.emit_image_load(*texture, *dim, *coords, *sample, *lod, result_type),
             IrOp::SharedLoad { byte_offset } => self.emit_shared_load(*byte_offset, result_type),
             IrOp::LoadCodeData { byte_offset } => {

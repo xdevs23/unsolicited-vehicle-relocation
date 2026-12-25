@@ -2,10 +2,12 @@
 
 use uvr_gfx10_desc::decode_gfx10_buffer_format;
 use uvr_shader_core::{
-    BinaryOp, BlockId, IrOp, IrType, ResourceKind, ResourceRef, ScalarType, ShaderError, ValueId,
+    BinaryOp, BlockId, IrOp, IrType, MemoryScope, ResourceKind, ResourceRef, ScalarType,
+    ShaderError, ValueId,
 };
 
 use crate::buffer_format_op::{BufferFormatDirection, mtbuf_format_op, mubuf_format_op};
+use crate::cache_control::CacheControl;
 use crate::descriptor_track::mubuf_is_cache_op;
 use crate::lift::LiftContext;
 use crate::lift_atomic::{is_buffer_atomic32_op, lift_mubuf_atomic};
@@ -15,6 +17,7 @@ use crate::lift_ds_sub_dword::{
     SubDwordOp, SubDwordReadSpec, SubDwordWidth, align_dword_and_bit_shift,
     classify_flat_sub_dword, extract_and_write_sub_dword, prepare_write_masks_for_shift,
 };
+use crate::lift_index_stride::{IndexStride, emit_buffer_index_stride};
 pub use crate::lift_smem::{SmemArgs, lift_smem};
 use crate::operand::SrcOperand;
 use crate::ssa::RegKey;
@@ -28,7 +31,7 @@ pub struct BufferArgs {
     pub offset: u16,
     pub offen: bool,
     pub idxen: bool,
-    pub glc: bool,
+    pub cache: CacheControl,
 }
 
 pub fn add_u32(ctx: &mut LiftContext<'_>, block: BlockId, lhs: ValueId, rhs: ValueId) -> ValueId {
@@ -67,26 +70,6 @@ pub(crate) fn is_constant_buffer(ctx: &LiftContext<'_>, buffer: ResourceRef) -> 
     }
 }
 
-fn emit_buffer_index_stride(
-    ctx: &mut LiftContext<'_>,
-    block: BlockId,
-    buffer: ResourceRef,
-    fallback_stride: u32,
-) -> ValueId {
-    if is_constant_buffer(ctx, buffer) {
-        ctx.ssa.emit_const(ScalarType::U32, 16)
-    } else {
-        ctx.ssa.emit(
-            block,
-            IrType::Scalar(ScalarType::U32),
-            IrOp::BufferStride {
-                buffer,
-                fallback_stride,
-            },
-        )
-    }
-}
-
 pub fn compute_non_indexed_buffer_offset(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
@@ -104,19 +87,19 @@ pub fn compute_non_indexed_buffer_offset(
     off
 }
 
-pub fn compute_buffer_offset(
+pub(crate) fn compute_buffer_offset(
     ctx: &mut LiftContext<'_>,
     block: BlockId,
     args: &BufferArgs,
     buffer: ResourceRef,
-    fallback_stride: u32,
+    stride: IndexStride,
 ) -> ValueId {
     if !args.idxen {
         return compute_non_indexed_buffer_offset(ctx, block, args);
     }
     let mut off = ctx.ssa.emit_const(ScalarType::U32, u64::from(args.offset));
     let vindex = ctx.ssa.read_reg(RegKey::Vgpr(args.vaddr), block);
-    let stride_val = emit_buffer_index_stride(ctx, block, buffer, fallback_stride);
+    let stride_val = emit_buffer_index_stride(ctx, block, args.srsrc, buffer, stride);
     let scaled = ctx.ssa.emit(
         block,
         IrType::Scalar(ScalarType::U32),
@@ -165,10 +148,10 @@ fn lift_raw_buffer_io(
     };
     let shared_off =
         (!args.idxen).then(|| compute_non_indexed_buffer_offset(ctx, *cur_block, args));
+    let stride = resource.index_stride(u32::from(dwords) * 4);
     dispatch_resource(ctx, cur_block, args.srsrc, &resource, |ctx, blk, buffer| {
-        let base_off = shared_off.unwrap_or_else(|| {
-            compute_buffer_offset(ctx, *blk, args, buffer, u32::from(dwords) * 4)
-        });
+        let base_off =
+            shared_off.unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, buffer, stride));
         for lane in 0..dwords {
             let off = add_byte_stride(ctx, *blk, base_off, u32::from(lane) * 4);
             if is_store {
@@ -179,6 +162,7 @@ fn lift_raw_buffer_io(
                         byte_offset: off,
                         value: store_vals[usize::from(lane)],
                         predicate,
+                        coherent: args.cache.is_coherent(),
                     },
                 );
             } else {
@@ -188,6 +172,7 @@ fn lift_raw_buffer_io(
                     IrOp::BufferLoad {
                         buffer,
                         byte_offset: off,
+                        coherent: args.cache.is_coherent(),
                     },
                 );
                 ctx.write_vgpr(*blk, args.vdata.wrapping_add(lane), val);
@@ -207,9 +192,10 @@ fn lift_mubuf_sub_dword_load(
     let resource = ctx.resolve_resource(*cur_block, pc, args.srsrc, 4)?;
     let shared_off =
         (!args.idxen).then(|| compute_non_indexed_buffer_offset(ctx, *cur_block, args));
+    let stride = resource.index_stride(4);
     dispatch_resource(ctx, cur_block, args.srsrc, &resource, |ctx, blk, buffer| {
         let base_off =
-            shared_off.unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, buffer, 4));
+            shared_off.unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, buffer, stride));
         let (aligned_off, bit_shift) = align_dword_and_bit_shift(ctx, *blk, base_off, spec.width);
         let word = ctx.ssa.emit(
             *blk,
@@ -217,6 +203,7 @@ fn lift_mubuf_sub_dword_load(
             IrOp::BufferLoad {
                 buffer,
                 byte_offset: aligned_off,
+                coherent: args.cache.is_coherent(),
             },
         );
         extract_and_write_sub_dword(ctx, *blk, word, bit_shift, args.vdata, spec);
@@ -236,13 +223,13 @@ fn lift_mubuf_sub_dword_store(
     let predicate = ctx.active_lane_predicate(*cur_block);
     let shared_off =
         (!args.idxen).then(|| compute_non_indexed_buffer_offset(ctx, *cur_block, args));
-    let fallback_stride = match width {
+    let stride = resource.index_stride(match width {
         SubDwordWidth::B8 => 1,
         SubDwordWidth::B16 => 2,
-    };
+    });
     dispatch_resource(ctx, cur_block, args.srsrc, &resource, |ctx, blk, buffer| {
-        let base_off = shared_off
-            .unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, buffer, fallback_stride));
+        let base_off =
+            shared_off.unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, buffer, stride));
         let (aligned_off, bit_shift) = align_dword_and_bit_shift(ctx, *blk, base_off, width);
         let (clear_mask, shifted_val) =
             prepare_write_masks_for_shift(ctx, *blk, bit_shift, args.vdata, width, src_high);
@@ -254,10 +241,22 @@ fn lift_mubuf_sub_dword_store(
                 clear_mask,
                 value: shifted_val,
                 predicate,
+                coherent: args.cache.is_coherent(),
             },
         );
         Ok(())
     })
+}
+
+pub(crate) fn emit_device_memory_barrier(ctx: &mut LiftContext<'_>, block: BlockId) {
+    ctx.ssa.emit_void(
+        block,
+        IrOp::Barrier {
+            execution: None,
+            memory: MemoryScope::Device,
+        },
+    );
+    ctx.cse_cache.clear();
 }
 
 pub fn lift_mubuf(
@@ -267,6 +266,7 @@ pub fn lift_mubuf(
     pc: usize,
 ) -> Result<(), ShaderError> {
     if mubuf_is_cache_op(args.op) {
+        emit_device_memory_barrier(ctx, *cur_block);
         return Ok(());
     }
     if is_buffer_atomic32_op(args.op) {

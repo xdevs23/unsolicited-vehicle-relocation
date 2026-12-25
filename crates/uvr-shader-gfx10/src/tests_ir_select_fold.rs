@@ -77,6 +77,7 @@ fn store_u32(value: u32, predicate: Option<u32>) -> IrInst {
         byte_offset: ValueId(0),
         value: ValueId(value),
         predicate: predicate.map(ValueId),
+        coherent: false,
     })
 }
 
@@ -357,6 +358,7 @@ fn preserves_select_across_subgroup_div_rem_loads_and_ftoi_convert() {
             IrOp::BufferLoad {
                 buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(4),
+                coherent: false,
             },
         ),
         inst(9, ScalarType::F32, IrOp::Bitcast { value: ValueId(2) }),
@@ -415,6 +417,7 @@ fn preserves_select_across_subgroup_div_rem_loads_and_ftoi_convert() {
         Some(&IrOp::BufferLoad {
             buffer: ResourceRef::Binding(0),
             byte_offset: ValueId(4),
+            coherent: false,
         })
     );
     assert_eq!(

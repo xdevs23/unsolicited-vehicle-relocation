@@ -60,6 +60,7 @@ fn image_load_module(dim: ImageDim, level_type: IrType, sample: Option<ValueId>)
                         coords: ValueId(1),
                         sample,
                         lod: Some(ValueId(2)),
+                        coherent: false,
                     },
                 },
                 IrInst {
@@ -80,6 +81,7 @@ fn image_load_lod_participates_in_use_visit_rewrite_and_verification() {
         coords: ValueId(1),
         sample: None,
         lod: Some(ValueId(2)),
+        coherent: false,
     };
     let mut uses = Vec::new();
     op.visit_uses(&mut |id| uses.push(id));

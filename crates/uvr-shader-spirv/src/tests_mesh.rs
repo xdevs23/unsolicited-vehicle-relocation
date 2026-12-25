@@ -69,6 +69,7 @@ fn build_triangle_mesh_setup_insts() -> Vec<IrInst> {
             IrOp::BufferLoad {
                 buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(1),
+                coherent: false,
             },
         ),
         void_op(IrOp::SharedStore {

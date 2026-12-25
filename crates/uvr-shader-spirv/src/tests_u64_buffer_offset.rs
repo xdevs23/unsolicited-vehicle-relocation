@@ -67,24 +67,28 @@ fn u64_offset_bindings(kind: OffsetBufferKind) -> Vec<ResourceBinding> {
     bindings
 }
 
+impl OffsetBufferKind {
+    const fn resource(self) -> ResourceRef {
+        match self {
+            Self::StorageBuffer | Self::UniformBuffer => ResourceRef::Binding(SRC_BINDING),
+            Self::HeapUniform => ResourceRef::Heap {
+                index: ValueId(10),
+                uniformity: IndexUniformity::DrawUniform,
+            },
+            Self::HeapNonUniform => ResourceRef::Heap {
+                index: ValueId(10),
+                uniformity: IndexUniformity::NonUniform,
+            },
+        }
+    }
+}
+
 fn build_u64_offset_module(
     kind: OffsetBufferKind,
     offset_ty: IrType,
     wave_size: WaveSize,
 ) -> IrModule {
-    let buffer = match kind {
-        OffsetBufferKind::StorageBuffer | OffsetBufferKind::UniformBuffer => {
-            ResourceRef::Binding(SRC_BINDING)
-        }
-        OffsetBufferKind::HeapUniform => ResourceRef::Heap {
-            index: ValueId(10),
-            uniformity: IndexUniformity::DrawUniform,
-        },
-        OffsetBufferKind::HeapNonUniform => ResourceRef::Heap {
-            index: ValueId(10),
-            uniformity: IndexUniformity::NonUniform,
-        },
-    };
+    let buffer = kind.resource();
     let mut insts = vec![
         val(0, U32, IrOp::Const { bits: 0 }),
         val(1, U32, IrOp::Const { bits: 4 }),
@@ -96,6 +100,7 @@ fn build_u64_offset_module(
             IrOp::BufferLoad {
                 buffer: ResourceRef::Binding(CTRL_BINDING),
                 byte_offset: ValueId(0),
+                coherent: false,
             },
         ),
         val(
@@ -104,6 +109,7 @@ fn build_u64_offset_module(
             IrOp::BufferLoad {
                 buffer: ResourceRef::Binding(CTRL_BINDING),
                 byte_offset: ValueId(1),
+                coherent: false,
             },
         ),
         val(6, U64, IrOp::Convert { value: ValueId(4) }),
@@ -141,6 +147,7 @@ fn build_u64_offset_module(
             IrOp::BufferLoad {
                 buffer,
                 byte_offset: offset_id,
+                coherent: false,
             },
         ),
         void_op(IrOp::BufferStore {
@@ -148,6 +155,7 @@ fn build_u64_offset_module(
             byte_offset: ValueId(2),
             value: ValueId(12),
             predicate: None,
+            coherent: false,
         }),
         void_op(IrOp::Return),
     ]);

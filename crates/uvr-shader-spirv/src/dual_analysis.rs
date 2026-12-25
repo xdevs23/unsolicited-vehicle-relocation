@@ -94,6 +94,7 @@ fn image_op_produces_dual(op: &IrOp, dual: &BTreeSet<ValueId>) -> bool {
             coords,
             sample,
             lod,
+            ..
         } => {
             let texel_selector = if dim.is_msaa() { *sample } else { *lod };
             resource_is_dual(*texture, dual)
@@ -150,6 +151,7 @@ fn op_produces_dual(
         IrOp::BufferLoad {
             buffer,
             byte_offset,
+            ..
         }
         | IrOp::BufferFormatLoad {
             buffer,
@@ -159,9 +161,10 @@ fn op_produces_dual(
         IrOp::BufferStride { buffer, .. }
         | IrOp::BufferByteLength { buffer }
         | IrOp::BufferGuestAddress { buffer } => resource_is_dual(*buffer, dual),
-        IrOp::SharedLoad { byte_offset } | IrOp::GlobalLoad { addr: byte_offset } => {
-            has_padded_tail || dual.contains(byte_offset)
-        }
+        IrOp::SharedLoad { byte_offset }
+        | IrOp::GlobalLoad {
+            addr: byte_offset, ..
+        } => has_padded_tail || dual.contains(byte_offset),
         IrOp::Binary { lhs, rhs, .. }
         | IrOp::Compare { lhs, rhs, .. }
         | IrOp::Insert {

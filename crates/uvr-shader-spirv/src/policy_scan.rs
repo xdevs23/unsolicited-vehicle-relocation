@@ -9,6 +9,7 @@ use uvr_shader_core::{
     ScalarType, ShaderError, ShaderStage, SubgroupOp, ValueId,
 };
 
+use crate::coherent_memory::CoherentMemory;
 use crate::emit_buffer_format::BufferFormatFn;
 pub(crate) use crate::policy_scan_broadcast::{
     CrossHalfUsage, NarrowBroadcastIdentity, SubgroupUsage, WaveWidthSensitivity,
@@ -109,6 +110,7 @@ pub struct ModuleUsage {
     pub read_buffers: BTreeSet<u32>,
     pub write_buffers: BTreeSet<u32>,
     pub byte_length_buffers: BTreeSet<u32>,
+    pub coherent: CoherentMemory,
     pub sampled_textures: BTreeMap<u32, TextureUsage>,
     pub loaded_textures: BTreeMap<u32, TextureUsage>,
     pub storage_textures: BTreeMap<u32, TextureUsage>,
@@ -127,6 +129,11 @@ pub struct ModuleUsage {
 }
 
 impl ModuleUsage {
+    #[must_use]
+    pub(crate) fn needs_storage_buffer(&self, binding_index: u32) -> bool {
+        self.byte_length_buffers.contains(&binding_index)
+    }
+
     #[must_use]
     pub fn uses_resource_heap(&self) -> bool {
         self.resource_heap_buffers.is_used()
@@ -313,6 +320,7 @@ fn scan_op(
 ) -> Result<(), ShaderError> {
     let op = &inst.op;
     let result_type = inst.result_type;
+    usage.coherent.record_op(op);
     if scan_image_op(ctx, usage, image_scratch, op, result_type)? || scan_buffer_op(ctx, usage, op)?
     {
         return Ok(());

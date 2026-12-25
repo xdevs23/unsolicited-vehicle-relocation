@@ -78,6 +78,7 @@ pub(crate) fn load_module(access: BufferFormatAccess, byte_offset: u32) -> IrMod
                 buffer: ResourceRef::Binding(VIEW),
                 byte_offset: ValueId(0),
                 access,
+                coherent: false,
             },
         ),
     ];
@@ -110,6 +111,7 @@ pub(crate) fn load_module(access: BufferFormatAccess, byte_offset: u32) -> IrMod
             byte_offset: ValueId(offset),
             value,
             predicate: None,
+            coherent: false,
         }));
     }
     insts.push(void_op(IrOp::Return));
@@ -150,6 +152,7 @@ pub(crate) fn store_module(
         access,
         value,
         predicate: None,
+        coherent: false,
     }));
     insts.push(void_op(IrOp::Return));
     compute_module(insts)

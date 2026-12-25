@@ -182,6 +182,7 @@ fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
         IrOp::BufferLoad {
             buffer,
             byte_offset,
+            ..
         }
         | IrOp::BufferFormatLoad {
             buffer,
@@ -201,6 +202,7 @@ fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
             byte_offset: addr,
             value,
             predicate,
+            ..
         }
         | IrOp::BufferFormatStore {
             buffer,
@@ -234,6 +236,7 @@ fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
             addr,
             value,
             predicate,
+            ..
         }
         | IrOp::GlobalAtomic {
             addr,
@@ -247,6 +250,7 @@ fn remap_mem_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> ValueId) {
             clear_mask: extra,
             value,
             predicate,
+            ..
         }
         | IrOp::BufferAtomicCompareExchange {
             buffer,
@@ -291,7 +295,7 @@ pub(crate) fn remap_op_uses(op: &mut IrOp, map: &mut impl FnMut(ValueId) -> Valu
         | IrOp::Bitcast { value }
         | IrOp::Extract { vector: value, .. }
         | IrOp::BranchConditional { cond: value, .. }
-        | IrOp::GlobalLoad { addr: value }
+        | IrOp::GlobalLoad { addr: value, .. }
         | IrOp::LoadCodeData { byte_offset: value }
         | IrOp::SharedLoad { byte_offset: value } => *value = map(*value),
         IrOp::Demote { predicate } => remap_opt(predicate, map),

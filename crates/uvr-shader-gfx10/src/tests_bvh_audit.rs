@@ -365,6 +365,7 @@ fn restore_index_uses_copies_masked_write_flag_to_cloned_index_carriers() {
                         uniformity: IndexUniformity::NonUniform,
                     },
                     byte_offset: ValueId(0),
+                    coherent: false,
                 },
             },
             IrInst {

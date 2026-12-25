@@ -228,6 +228,7 @@ pub(crate) struct HeapLoadedImage {
     pub(crate) uniformity: IndexUniformity,
     pub(crate) dim: ImageDim,
     pub(crate) sampled_scalar: ScalarType,
+    pub(crate) coherent: bool,
 }
 
 pub(crate) struct HeapQueriedImage {
@@ -287,6 +288,7 @@ pub(crate) fn scan_image_op(
             coords,
             sample,
             lod,
+            coherent,
         } => {
             let sampled_scalar = sampled_scalar_from_type(ctx.stage, result_type)?;
             validate_coord_and_sample(ctx, dim, coords, SampleCheck::MatchDim(sample))?;
@@ -316,6 +318,7 @@ pub(crate) fn scan_image_op(
                         uniformity,
                         dim,
                         sampled_scalar,
+                        coherent,
                     });
                 }
             }

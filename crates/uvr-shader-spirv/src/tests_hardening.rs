@@ -164,6 +164,7 @@ fn build_split_loop_header_module() -> IrModule {
                         byte_offset: ValueId(0),
                         value: ValueId(10),
                         predicate: None,
+                        coherent: false,
                     }),
                     void_op(IrOp::Return),
                 ],
@@ -183,6 +184,7 @@ fn build_split_loop_header_module() -> IrModule {
                         byte_offset: ValueId(0),
                         value: ValueId(5),
                         predicate: Some(ValueId(3)),
+                        coherent: false,
                     }),
                     val(
                         6,
@@ -267,6 +269,7 @@ fn widened_f16_rcp_uses_one_f32_and_f32_to_f16_quantizes() {
                     IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
+                        coherent: false,
                     },
                 ),
                 val(2, f16_t, IrOp::Convert { value: ValueId(1) }),
@@ -284,6 +287,7 @@ fn widened_f16_rcp_uses_one_f32_and_f32_to_f16_quantizes() {
                     byte_offset: ValueId(0),
                     value: ValueId(4),
                     predicate: None,
+                    coherent: false,
                 }),
                 void_op(IrOp::Return),
             ],
@@ -347,6 +351,7 @@ fn widened_u16_to_i16_bitcast_sign_extends_and_i16_to_u16_masks() {
                     byte_offset: ValueId(0),
                     value: ValueId(4),
                     predicate: None,
+                    coherent: false,
                 }),
                 void_op(IrOp::Return),
             ],
@@ -443,6 +448,7 @@ fn marks_readonly_ssbo_nonwritable_and_rejects_undefined_output_value() {
                     IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
+                        coherent: false,
                     },
                 ),
                 void_op(IrOp::BufferStore {
@@ -450,6 +456,7 @@ fn marks_readonly_ssbo_nonwritable_and_rejects_undefined_output_value() {
                     byte_offset: ValueId(0),
                     value: ValueId(1),
                     predicate: None,
+                    coherent: false,
                 }),
                 void_op(IrOp::Return),
             ],

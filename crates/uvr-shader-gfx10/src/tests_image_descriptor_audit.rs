@@ -421,6 +421,7 @@ fn build_heap_fetches_module(count: u32) -> (IrModule, Vec<ValueId>) {
                 coords: coord,
                 sample: None,
                 lod: Some(zero),
+                coherent: false,
             },
         );
         assert_ne!(load_id, idx1);

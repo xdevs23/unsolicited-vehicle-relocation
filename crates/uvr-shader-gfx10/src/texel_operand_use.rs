@@ -57,6 +57,7 @@ fn reads_as_address(op: &IrOp, value: ValueId) -> bool {
         IrOp::BufferLoad {
             buffer,
             byte_offset,
+            ..
         }
         | IrOp::BufferFormatLoad {
             buffer,

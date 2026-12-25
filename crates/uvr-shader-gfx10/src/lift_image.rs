@@ -5,6 +5,7 @@ use uvr_shader_core::{
     SamplerRef, ScalarType, ShaderError,
 };
 
+use crate::cache_control::CacheControl;
 use crate::decoder::Gfx10InstKind;
 use crate::descriptor_track::{mimg_is_bvh_intersect, mimg_srsrc_dwords};
 use crate::lift::LiftContext;
@@ -31,7 +32,7 @@ pub struct MimgArgs<'a> {
     pub srsrc: u8,
     pub ssamp: u8,
     pub r128: bool,
-    pub glc: bool,
+    pub cache: CacheControl,
     pub a16: bool,
     pub data: BufferFormatAccess,
 }
@@ -49,6 +50,7 @@ impl<'a> MimgArgs<'a> {
             ssamp,
             r128,
             glc,
+            dlc,
             a16,
             d16,
             ..
@@ -65,7 +67,10 @@ impl<'a> MimgArgs<'a> {
             srsrc: *srsrc,
             ssamp: *ssamp,
             r128: *r128,
-            glc: *glc,
+            cache: CacheControl {
+                glc: *glc,
+                dlc: *dlc,
+            },
             a16: *a16,
             data: mimg_data_access(*op, *dmask, *d16),
         })
@@ -119,6 +124,7 @@ fn lift_mimg_load(
                 coords,
                 sample,
                 lod: mip,
+                coherent: args.cache.is_coherent(),
             },
         );
         write_image_vector(ctx, *blk, args, loaded, scalar);
@@ -147,6 +153,7 @@ fn lift_mimg_store(
                 sample,
                 value,
                 predicate,
+                coherent: args.cache.is_coherent(),
             },
         );
         Ok(())

@@ -141,6 +141,7 @@ pub enum Gfx10InstKind {
         offen: bool,
         idxen: bool,
         glc: bool,
+        dlc: bool,
     },
     Mtbuf {
         op: u8,
@@ -152,6 +153,8 @@ pub enum Gfx10InstKind {
         offset: u16,
         offen: bool,
         idxen: bool,
+        glc: bool,
+        dlc: bool,
     },
     Mimg {
         op: u8,
@@ -164,6 +167,7 @@ pub enum Gfx10InstKind {
         r128: bool,
         unorm: bool,
         glc: bool,
+        dlc: bool,
         a16: bool,
         d16: bool,
     },
@@ -186,6 +190,7 @@ pub enum Gfx10InstKind {
         saddr: u8,
         offset: i32,
         glc: bool,
+        dlc: bool,
     },
     Exp {
         en: u8,

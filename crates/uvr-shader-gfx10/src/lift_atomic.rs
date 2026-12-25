@@ -4,6 +4,7 @@ use uvr_shader_core::{
     AtomicOp, BlockId, ImageDim, IrOp, IrType, ScalarType, ShaderError, ValueId,
 };
 
+use crate::cache_control::CacheControl;
 use crate::decoder::Gfx10InstKind;
 use crate::lift::LiftContext;
 use crate::lift_bindings::ResourceChoices;
@@ -66,9 +67,10 @@ pub fn lift_mubuf_atomic(
     });
     let shared_off =
         (!args.idxen).then(|| compute_non_indexed_buffer_offset(ctx, *cur_block, args));
+    let stride = resource.index_stride(4);
     dispatch_resource(ctx, cur_block, args.srsrc, &resource, |ctx, blk, buffer| {
         let base_off =
-            shared_off.unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, buffer, 4));
+            shared_off.unwrap_or_else(|| compute_buffer_offset(ctx, *blk, args, buffer, stride));
         let old = match (atomic_kind, comparator) {
             (None, Some(comp)) => ctx.ssa.emit(
                 *blk,
@@ -99,7 +101,7 @@ pub fn lift_mubuf_atomic(
                 });
             }
         };
-        if args.glc {
+        if args.cache.atomic_returns_old_value() {
             ctx.write_vgpr(*blk, args.vdata, old);
         }
         Ok(())
@@ -299,7 +301,7 @@ pub fn lift_mimg_atomic(
                 });
             }
         };
-        if args.glc {
+        if args.cache.atomic_returns_old_value() {
             ctx.write_vgpr(*blk, args.vdata, old);
         }
         Ok(())
@@ -367,7 +369,7 @@ pub fn lift_flat_atomic(
             offset: pc,
         });
     };
-    if args.glc {
+    if args.cache.atomic_returns_old_value() {
         ctx.write_vgpr(block, args.vdst, old);
     }
     Ok(())
@@ -412,6 +414,7 @@ pub fn lift_ds_or_flat(
             saddr,
             offset,
             glc,
+            dlc,
         } => lift_flat(
             ctx,
             cur_block,
@@ -423,7 +426,7 @@ pub fn lift_ds_or_flat(
                 data,
                 saddr,
                 offset,
-                glc,
+                cache: CacheControl { glc, dlc },
             },
             pc,
         ),

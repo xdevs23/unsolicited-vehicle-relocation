@@ -168,6 +168,7 @@ fn build_loop_and_exit_blocks(u32_t: IrType, bool_t: IrType) -> Vec<IrBlock> {
                     byte_offset: ValueId(13),
                     value: ValueId(11),
                     predicate: Some(ValueId(5)),
+                    coherent: false,
                 }),
                 void_op(IrOp::Return),
             ],

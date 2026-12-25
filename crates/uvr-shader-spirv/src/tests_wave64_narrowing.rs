@@ -131,6 +131,7 @@ fn lane_scoped_body() -> Vec<IrInst> {
             byte_offset: ValueId(12),
             value: ValueId(13),
             predicate: None,
+            coherent: false,
         }),
         void_op(IrOp::Return),
     ]

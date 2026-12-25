@@ -39,7 +39,11 @@ fn read_ray_inputs(ctx: &mut LiftContext<'_>, block: BlockId, args: &MimgArgs<'_
         let w0 = read_vaddr_scalar(ctx, block, args.vaddrs, base + 4, ScalarType::U32);
         let w1 = read_vaddr_scalar(ctx, block, args.vaddrs, base + 5, ScalarType::U32);
         let w2 = read_vaddr_scalar(ctx, block, args.vaddrs, base + 6, ScalarType::U32);
-        let mut emit = BvhEmit { ctx, block };
+        let mut emit = BvhEmit {
+            ctx,
+            block,
+            coherent: args.cache.is_coherent(),
+        };
         let (dx, dy) = emit.unpack_f16x2(w0);
         let (dz, ix) = emit.unpack_f16x2(w1);
         let (iy, iz) = emit.unpack_f16x2(w2);
@@ -114,6 +118,7 @@ fn emit_wave64_guarded_stage(
     cur_block: &mut BlockId,
     lane_cond: ValueId,
     node: BvhNode,
+    coherent: bool,
     acc: [ValueId; 4],
     eval_stage: impl FnOnce(&mut BvhEmit<'_, '_>, BvhNode) -> [ValueId; 4],
 ) -> Result<[ValueId; 4], ShaderError> {
@@ -132,7 +137,11 @@ fn emit_wave64_guarded_stage(
         cur_block,
         any_lane,
         |ctx, blk| {
-            let mut emit = BvhEmit { ctx, block: *blk };
+            let mut emit = BvhEmit {
+                ctx,
+                block: *blk,
+                coherent,
+            };
             let lane_node = emit.node_in_active_lanes(node, lane_cond);
             let vals = eval_stage(&mut emit, lane_node);
             Ok(emit.sel_u32x4(lane_cond, vals, acc))
@@ -147,12 +156,14 @@ fn emit_bvh_node_test(
     base: BvhBase,
     order: BoxHitOrder,
     ray: &RayInputs,
+    coherent: bool,
 ) -> Result<[ValueId; 4], ShaderError> {
     ensure_loop_header_pre_split(ctx, cur_block)?;
     let (node_type, node, is_tri, is_box16, is_box32) = {
         let mut emit = BvhEmit {
             ctx,
             block: *cur_block,
+            coherent,
         };
         let type_mask = emit.const_u32(NODE_TYPE_MASK);
         let node_type = emit.ubin(BinaryOp::BitAnd, ray.node_ptr_lo, type_mask);
@@ -171,15 +182,23 @@ fn emit_bvh_node_test(
     if ctx.ssa.wave_size() == WaveSize::Wave64 {
         let invalid = ctx.ssa.emit_const(ScalarType::U32, INVALID_NODE_ID);
         let acc = [invalid; 4];
-        let acc = emit_wave64_guarded_stage(ctx, cur_block, is_tri, node, acc, |e, node| {
-            e.intersect_triangle(node, node_type, ray)
-        })?;
-        let acc = emit_wave64_guarded_stage(ctx, cur_block, is_box16, node, acc, |e, node| {
-            e.intersect_box16(node, order, ray)
-        })?;
-        return emit_wave64_guarded_stage(ctx, cur_block, is_box32, node, acc, |e, node| {
-            e.intersect_box32(node, order, ray)
-        });
+        let acc =
+            emit_wave64_guarded_stage(ctx, cur_block, is_tri, node, coherent, acc, |e, node| {
+                e.intersect_triangle(node, node_type, ray)
+            })?;
+        let acc =
+            emit_wave64_guarded_stage(ctx, cur_block, is_box16, node, coherent, acc, |e, node| {
+                e.intersect_box16(node, order, ray)
+            })?;
+        return emit_wave64_guarded_stage(
+            ctx,
+            cur_block,
+            is_box32,
+            node,
+            coherent,
+            acc,
+            |e, node| e.intersect_box32(node, order, ray),
+        );
     }
 
     branch_u32x4(
@@ -187,7 +206,11 @@ fn emit_bvh_node_test(
         cur_block,
         is_tri,
         |ctx, blk| {
-            let mut emit = BvhEmit { ctx, block: *blk };
+            let mut emit = BvhEmit {
+                ctx,
+                block: *blk,
+                coherent,
+            };
             Ok(emit.intersect_triangle(node, node_type, ray))
         },
         |ctx, blk| {
@@ -196,7 +219,11 @@ fn emit_bvh_node_test(
                 blk,
                 is_box16,
                 |ctx, b16| {
-                    let mut emit = BvhEmit { ctx, block: *b16 };
+                    let mut emit = BvhEmit {
+                        ctx,
+                        block: *b16,
+                        coherent,
+                    };
                     Ok(emit.intersect_box16(node, order, ray))
                 },
                 |ctx, after| {
@@ -205,7 +232,11 @@ fn emit_bvh_node_test(
                         after,
                         is_box32,
                         |ctx, b32| {
-                            let mut emit = BvhEmit { ctx, block: *b32 };
+                            let mut emit = BvhEmit {
+                                ctx,
+                                block: *b32,
+                                coherent,
+                            };
                             Ok(emit.intersect_box32(node, order, ray))
                         },
                         |ctx, _| Ok([ctx.ssa.emit_const(ScalarType::U32, INVALID_NODE_ID); 4]),
@@ -237,9 +268,11 @@ pub fn lift_mimg_bvh_intersect_ray(
     args: &MimgArgs<'_>,
     pc: usize,
 ) -> Result<(), ShaderError> {
+    let coherent = args.cache.is_coherent();
     if let Some(inline) = read_inline_bvh_descriptor(ctx, *cur_block, args, pc)? {
         let ray = read_ray_inputs(ctx, *cur_block, args);
-        let results = emit_bvh_node_test(ctx, cur_block, inline.base, inline.order, &ray)?;
+        let results =
+            emit_bvh_node_test(ctx, cur_block, inline.base, inline.order, &ray, coherent)?;
         write_bvh_results(ctx, *cur_block, args, results);
         return Ok(());
     }
@@ -256,7 +289,8 @@ pub fn lift_mimg_bvh_intersect_ray(
         args.srsrc,
         &buffer_choices,
         |ctx, blk, buffer| {
-            let results = emit_bvh_node_test(ctx, blk, BvhBase::Buffer(buffer), order, &ray)?;
+            let results =
+                emit_bvh_node_test(ctx, blk, BvhBase::Buffer(buffer), order, &ray, coherent)?;
             write_bvh_results(ctx, *blk, args, results);
             Ok(())
         },

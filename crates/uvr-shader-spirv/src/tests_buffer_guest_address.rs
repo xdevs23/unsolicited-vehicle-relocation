@@ -47,6 +47,7 @@ fn address_module(buffer: ResourceRef, address_type: IrType) -> IrModule {
             byte_offset: ValueId(byte_offset),
             value: ValueId(value),
             predicate: None,
+            coherent: false,
         })
     };
     let instructions: Vec<IrInst> = vec![
@@ -59,6 +60,7 @@ fn address_module(buffer: ResourceRef, address_type: IrType) -> IrModule {
             IrOp::BufferLoad {
                 buffer: ResourceRef::Binding(DATA),
                 byte_offset: ValueId(0),
+                coherent: false,
             },
         ),
         val(4, address_type, IrOp::BufferGuestAddress { buffer }),

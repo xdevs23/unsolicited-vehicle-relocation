@@ -61,7 +61,7 @@ fn collect_global_addr_feeders(module: &IrModule, defs: &ValueDefs<'_>) -> FxHas
     let mut feeders = FxHashSet::default();
     let mut worklist = Vec::new();
     for inst in module.blocks.iter().flat_map(|block| &block.instructions) {
-        let (IrOp::GlobalLoad { addr }
+        let (IrOp::GlobalLoad { addr, .. }
         | IrOp::GlobalStore { addr, .. }
         | IrOp::GlobalAtomic { addr, .. }
         | IrOp::GlobalAtomicCompareExchange { addr, .. }) = inst.op

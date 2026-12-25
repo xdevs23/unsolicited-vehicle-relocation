@@ -24,6 +24,7 @@ pub(crate) struct StaticFormatAccess {
     pub(crate) byte_offset: ValueId,
     pub(crate) format: StaticFormat,
     pub(crate) access: BufferFormatAccess,
+    pub(crate) coherent: bool,
 }
 
 struct SubDwordLane {
@@ -374,7 +375,7 @@ impl Emit<'_, '_> {
 
     fn store_masked_word(
         &mut self,
-        buffer: ResourceRef,
+        target: &StaticFormatAccess,
         byte_offset: ValueId,
         bit_shift: Option<ValueId>,
         raw_mask: u32,
@@ -393,11 +394,12 @@ impl Emit<'_, '_> {
         self.ctx.ssa.emit_void(
             self.block,
             IrOp::BufferMaskedStore {
-                buffer,
+                buffer: target.buffer,
                 byte_offset,
                 clear_mask,
                 value: placed,
                 predicate,
+                coherent: target.coherent,
             },
         );
     }
@@ -434,6 +436,7 @@ pub(crate) fn emit_static_load(
                 IrOp::BufferLoad {
                     buffer: target.buffer,
                     byte_offset,
+                    coherent: target.coherent,
                 },
             );
             words[word_idx] = Some(loaded);
@@ -476,11 +479,12 @@ pub(crate) fn emit_static_store(
                     byte_offset,
                     value,
                     predicate,
+                    coherent: target.coherent,
                 },
             );
         } else {
             emit.store_masked_word(
-                target.buffer,
+                target,
                 byte_offset,
                 element.bit_shift,
                 mask,

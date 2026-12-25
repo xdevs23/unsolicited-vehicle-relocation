@@ -45,6 +45,7 @@ pub enum MimgSamplerSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedBindings {
     Single(u32),
+    RootDescriptor(u32),
     Multi(Vec<u32>),
     Fallback,
 }
@@ -152,6 +153,9 @@ impl DescriptorFlowAnalysis {
         {
             Some(DescriptorOriginResolution::Single(binding)) => {
                 Ok(ResolvedBindings::Single(*binding))
+            }
+            Some(DescriptorOriginResolution::RootDescriptor(binding)) => {
+                Ok(ResolvedBindings::RootDescriptor(*binding))
             }
             Some(DescriptorOriginResolution::Multi(bindings)) => {
                 Ok(ResolvedBindings::Multi(bindings.clone()))

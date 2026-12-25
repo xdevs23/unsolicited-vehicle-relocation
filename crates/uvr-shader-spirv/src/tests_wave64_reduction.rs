@@ -404,6 +404,7 @@ fn emulates_intra_half_shuffle_locally_per_half_in_wave64_on_wave32_compute() {
                 byte_offset: ValueId(5),
                 value: ValueId(3),
                 predicate: None,
+                coherent: false,
             }),
             void_op(IrOp::Return),
         ])

@@ -5,6 +5,7 @@ use uvr_shader_core::{
     SubgroupOp, UnaryOp, ValueId,
 };
 
+use crate::cache_control::CacheControl;
 use crate::decoder::FlatSegment;
 use crate::descriptor_track::GFX10_SGPR_COUNT;
 use crate::lift::LiftContext;
@@ -27,7 +28,7 @@ pub struct FlatArgs {
     pub data: u8,
     pub saddr: u8,
     pub offset: i32,
-    pub glc: bool,
+    pub cache: CacheControl,
 }
 
 pub fn add_u64(ctx: &mut LiftContext<'_>, block: BlockId, lhs: ValueId, rhs: ValueId) -> ValueId {
@@ -112,6 +113,7 @@ struct SubDwordCasInputs {
     aligned_addr: ValueId,
     clear_mask: ValueId,
     shifted_val: ValueId,
+    coherent: bool,
 }
 
 fn emit_global_sub_dword_cas_body(
@@ -235,7 +237,7 @@ fn emit_global_sub_dword_store_cas(
             not_helper,
         );
     }
-    let init_expected = ctx.emit_lane_global_load(pre_block, inputs.aligned_addr);
+    let init_expected = ctx.emit_lane_global_load(pre_block, inputs.aligned_addr, inputs.coherent);
 
     let cas_head = ctx.ssa.alloc_block(vec![pre_block], false)?;
     let cas_body = ctx.ssa.alloc_block(vec![cas_head], true)?;
@@ -288,12 +290,10 @@ fn emit_global_sub_dword_store_cas(
 fn lift_flat_sub_dword(
     ctx: &mut LiftContext<'_>,
     cur_block: &mut BlockId,
-    op: u8,
-    vdst: u8,
-    data: u8,
+    args: &FlatArgs,
     addr_u64: ValueId,
 ) -> Result<bool, ShaderError> {
-    let Some(sub_op) = classify_flat_sub_dword(op) else {
+    let Some(sub_op) = classify_flat_sub_dword(args.op) else {
         return Ok(false);
     };
     match sub_op {
@@ -301,15 +301,15 @@ fn lift_flat_sub_dword(
             let block = *cur_block;
             let (aligned_addr, bit_shift) =
                 align_dword_and_bit_shift_u64(ctx, block, addr_u64, spec.width);
-            let word = ctx.emit_lane_global_load(block, aligned_addr);
-            extract_and_write_sub_dword(ctx, block, word, bit_shift, vdst, spec);
+            let word = ctx.emit_lane_global_load(block, aligned_addr, args.cache.is_coherent());
+            extract_and_write_sub_dword(ctx, block, word, bit_shift, args.vdst, spec);
         }
         SubDwordOp::Write { width, src_high } => {
             let block = *cur_block;
             let (aligned_addr, bit_shift) =
                 align_dword_and_bit_shift_u64(ctx, block, addr_u64, width);
             let (clear_mask, shifted_val) =
-                prepare_write_masks_for_shift(ctx, block, bit_shift, data, width, src_high);
+                prepare_write_masks_for_shift(ctx, block, bit_shift, args.data, width, src_high);
             emit_global_sub_dword_store_cas(
                 ctx,
                 cur_block,
@@ -317,6 +317,7 @@ fn lift_flat_sub_dword(
                     aligned_addr,
                     clear_mask,
                     shifted_val,
+                    coherent: args.cache.is_coherent(),
                 },
             )?;
         }
@@ -380,7 +381,7 @@ pub fn lift_flat(
     pc: usize,
 ) -> Result<(), ShaderError> {
     let addr_u64 = compute_flat_addr_u64(ctx, *cur_block, args, pc)?;
-    if lift_flat_sub_dword(ctx, cur_block, args.op, args.vdst, args.data, addr_u64)? {
+    if lift_flat_sub_dword(ctx, cur_block, args, addr_u64)? {
         return Ok(());
     }
     let block = *cur_block;
@@ -420,10 +421,11 @@ pub fn lift_flat(
                     addr,
                     value: val,
                     predicate,
+                    coherent: args.cache.is_coherent(),
                 },
             );
         } else {
-            let val = ctx.emit_lane_global_load(block, addr);
+            let val = ctx.emit_lane_global_load(block, addr, args.cache.is_coherent());
             ctx.write_vgpr(block, args.vdst.wrapping_add(lane), val);
         }
     }
@@ -469,7 +471,7 @@ pub fn try_lift_smem_global_load(
     let aligned_addr = align_dword_u64(ctx, block, addr);
     for lane in 0..dwords {
         let lane_addr = add_byte_stride_u64(ctx, block, aligned_addr, u64::from(lane) * 4);
-        let loaded = ctx.emit_scalar_global_load(block, lane_addr);
+        let loaded = ctx.emit_scalar_global_load(block, lane_addr, args.cache.is_coherent());
         ctx.ssa
             .write_reg(RegKey::Sgpr(base_reg.wrapping_add(lane)), block, loaded);
     }

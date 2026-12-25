@@ -235,6 +235,7 @@ fn routed_load(first_id: u32) -> Vec<IrInst> {
             U32,
             IrOp::GlobalLoad {
                 addr: ValueId(first_id),
+                coherent: false,
             },
         ),
         terminator(IrOp::Return),

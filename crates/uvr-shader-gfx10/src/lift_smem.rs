@@ -2,6 +2,7 @@
 
 use uvr_shader_core::{BlockId, IrErrorKind, IrOp, IrType, ResourceRef, ScalarType, ShaderError};
 
+use crate::cache_control::CacheControl;
 use crate::descriptor_flow::DescriptorHeapKind;
 use crate::descriptor_track::{
     DescriptorFetchKind, record_descriptor_slots, smem_is_cache_op, smem_load_dwords,
@@ -12,7 +13,7 @@ use crate::lift::LiftContext;
 use crate::lift_bindings::ResourceChoices;
 use crate::lift_dispatch::dispatch_resource;
 use crate::lift_global::try_lift_smem_global_load;
-use crate::lift_mem::{add_byte_stride, add_u32};
+use crate::lift_mem::{add_byte_stride, add_u32, emit_device_memory_barrier};
 use crate::operand::{SMEM_SOFFSET_M0, SMEM_SOFFSET_NULL, ScalarDst};
 use crate::root_user_data::lift_heap_fetch;
 use crate::ssa::RegKey;
@@ -23,6 +24,7 @@ pub struct SmemArgs {
     pub sbase: u8,
     pub soffset: u8,
     pub offset: i32,
+    pub cache: CacheControl,
 }
 
 fn try_lift_smem_descriptor_fetch(
@@ -128,6 +130,7 @@ pub fn lift_smem(
     pc: usize,
 ) -> Result<(), ShaderError> {
     if smem_is_cache_op(args.op) {
+        emit_device_memory_barrier(ctx, *cur_block);
         return Ok(());
     }
     let dwords = smem_load_dwords(args.op);
@@ -187,6 +190,7 @@ pub fn lift_smem(
                 IrOp::BufferLoad {
                     buffer,
                     byte_offset: off,
+                    coherent: args.cache.is_coherent(),
                 },
             );
             ctx.ssa

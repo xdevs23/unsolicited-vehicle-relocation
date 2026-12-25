@@ -173,6 +173,7 @@ fn build_subgroup_compute(wave_size: WaveSize, workgroup_size: [u32; 3], use_sg:
         byte_offset: ValueId(4),
         value: store_val,
         predicate: None,
+        coherent: false,
     }));
     insts.push(void_op(IrOp::Return));
     IrModule {
@@ -262,6 +263,7 @@ fn build_wave64_ballot_compute(workgroup_size: [u32; 3]) -> IrModule {
                     byte_offset: ValueId(5),
                     value: ValueId(4),
                     predicate: None,
+                    coherent: false,
                 }),
                 void_op(IrOp::Return),
             ],

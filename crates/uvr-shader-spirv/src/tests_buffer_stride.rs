@@ -146,6 +146,7 @@ fn compute_stride_module(wave_size: WaveSize, workgroup_size: [u32; 3]) -> IrMod
                     op: IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(2),
+                        coherent: false,
                     },
                 },
                 IrInst {
@@ -156,6 +157,7 @@ fn compute_stride_module(wave_size: WaveSize, workgroup_size: [u32; 3]) -> IrMod
                         byte_offset: ValueId(2),
                         value: ValueId(3),
                         predicate: None,
+                        coherent: false,
                     },
                 },
                 IrInst {
@@ -219,6 +221,7 @@ fn vertex_stride_module() -> IrModule {
                     op: IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(2),
+                        coherent: false,
                     },
                 },
                 IrInst {
@@ -330,6 +333,7 @@ fn omits_buffer_stride_table_when_shader_has_no_buffer_stride_ops() {
                     op: IrOp::BufferLoad {
                         buffer: ResourceRef::Binding(0),
                         byte_offset: ValueId(0),
+                        coherent: false,
                     },
                 },
                 IrInst {

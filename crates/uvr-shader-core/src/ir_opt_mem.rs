@@ -167,11 +167,12 @@ fn classify_load(op: &IrOp) -> Option<MemLoc> {
         IrOp::BufferLoad {
             buffer,
             byte_offset,
+            ..
         } => Some(MemLoc::Buffer {
             buffer,
             offset: byte_offset,
         }),
-        IrOp::GlobalLoad { addr } => Some(MemLoc::Global { addr }),
+        IrOp::GlobalLoad { addr, .. } => Some(MemLoc::Global { addr }),
         _ => None,
     }
 }
@@ -194,6 +195,7 @@ fn classify_store(op: &IrOp) -> Option<(MemLoc, ValueId, Option<ValueId>)> {
             byte_offset,
             value,
             predicate,
+            ..
         } => Some((
             MemLoc::Buffer {
                 buffer,
@@ -206,6 +208,7 @@ fn classify_store(op: &IrOp) -> Option<(MemLoc, ValueId, Option<ValueId>)> {
             addr,
             value,
             predicate,
+            ..
         } => Some((MemLoc::Global { addr }, value, predicate)),
         IrOp::StoreOutput {
             location,
@@ -242,6 +245,11 @@ const fn is_memory_clobber(op: &IrOp) -> bool {
             | IrOp::ImageGather { .. }
             | IrOp::ImageQuerySize { .. }
             | IrOp::ImageQueryLod { .. }
+            | IrOp::BufferLoad { coherent: true, .. }
+            | IrOp::BufferStore { coherent: true, .. }
+            | IrOp::BufferFormatLoad { coherent: true, .. }
+            | IrOp::GlobalLoad { coherent: true, .. }
+            | IrOp::GlobalStore { coherent: true, .. }
     )
 }
 

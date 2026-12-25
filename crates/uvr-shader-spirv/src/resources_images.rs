@@ -152,6 +152,7 @@ fn declare_storage_texture(
     types: &mut TypeCache,
     binding: ResourceBinding,
     tex: TextureUsage,
+    coherent: bool,
     formatless: bool,
     interface_vars: &mut Vec<Word>,
 ) -> StorageTextureVar {
@@ -190,6 +191,9 @@ fn declare_storage_texture(
         Decoration::Binding,
         [Operand::LiteralBit32(binding.binding)],
     );
+    if coherent {
+        builder.decorate(var, Decoration::Coherent, []);
+    }
     interface_vars.push(var);
     StorageTextureVar {
         var,
@@ -248,6 +252,9 @@ pub fn declare_resource_heap_buffers(
     );
     if plan.usage.resource_heap_buffer_access == crate::policy_scan::BufferAccessMode::ReadOnly {
         builder.decorate(var, Decoration::NonWritable, []);
+    }
+    if plan.usage.coherent.resource_heap_buffers {
+        builder.decorate(var, Decoration::Coherent, []);
     }
     res.interface_vars.push(var);
     res.resource_heap_buffers = Some(var);
@@ -338,6 +345,9 @@ fn declare_resource_heap_images(
             Decoration::Binding,
             [Operand::LiteralBit32(RESOURCE_HEAP_BINDING)],
         );
+        if plan.usage.coherent.resource_heap_images.contains(&key) {
+            builder.decorate(var, Decoration::Coherent, []);
+        }
         res.interface_vars.push(var);
         res.resource_heap_storage_images.extend([(
             key,
@@ -389,6 +399,7 @@ pub fn declare_images_and_samplers(
             types,
             binding,
             tex,
+            plan.usage.coherent.textures.contains(&idx),
             formatless,
             &mut res.interface_vars,
         );
@@ -419,6 +430,7 @@ pub fn declare_images_and_samplers(
                     types,
                     binding,
                     tex,
+                    plan.usage.coherent.textures.contains(&idx),
                     formatless,
                     &mut res.interface_vars,
                 );

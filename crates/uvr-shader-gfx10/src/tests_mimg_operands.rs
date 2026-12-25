@@ -333,6 +333,7 @@ fn d16_register_effects_cover_every_packed_register() {
         r128: false,
         unorm: false,
         glc: false,
+        dlc: false,
         a16: false,
         d16: true,
     };

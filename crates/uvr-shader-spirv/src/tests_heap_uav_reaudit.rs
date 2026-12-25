@@ -55,6 +55,11 @@ fn written_buffer_srv_uav_insts() -> Vec<uvr_shader_core::IrInst> {
     };
     let void_ty = IrType::Void;
     let buf0 = ResourceRef::Binding(0);
+    let reload = IrOp::BufferLoad {
+        buffer: buf0,
+        byte_offset: ValueId(0),
+        coherent: false,
+    };
     let heap = |id: u32| ResourceRef::Heap {
         index: ValueId(id),
         uniformity: IndexUniformity::DrawUniform,
@@ -70,14 +75,7 @@ fn written_buffer_srv_uav_insts() -> Vec<uvr_shader_core::IrInst> {
             },
         ),
         inst(Some(3), texel_ty, IrOp::Const { bits: 0 }),
-        inst(
-            Some(4),
-            u32_ty,
-            IrOp::BufferLoad {
-                buffer: buf0,
-                byte_offset: ValueId(0),
-            },
-        ),
+        inst(Some(4), u32_ty, reload.clone()),
         inst(
             None,
             void_ty,
@@ -88,6 +86,7 @@ fn written_buffer_srv_uav_insts() -> Vec<uvr_shader_core::IrInst> {
                 sample: None,
                 value: ValueId(3),
                 predicate: None,
+                coherent: false,
             },
         ),
         inst(
@@ -98,16 +97,10 @@ fn written_buffer_srv_uav_insts() -> Vec<uvr_shader_core::IrInst> {
                 byte_offset: ValueId(0),
                 value: ValueId(1),
                 predicate: None,
+                coherent: false,
             },
         ),
-        inst(
-            Some(5),
-            u32_ty,
-            IrOp::BufferLoad {
-                buffer: buf0,
-                byte_offset: ValueId(0),
-            },
-        ),
+        inst(Some(5), u32_ty, reload),
         inst(
             Some(6),
             texel_ty,
@@ -117,6 +110,7 @@ fn written_buffer_srv_uav_insts() -> Vec<uvr_shader_core::IrInst> {
                 coords: ValueId(2),
                 sample: None,
                 lod: Some(ValueId(0)),
+                coherent: false,
             },
         ),
         inst(
@@ -136,6 +130,7 @@ fn written_buffer_srv_uav_insts() -> Vec<uvr_shader_core::IrInst> {
                 byte_offset: ValueId(0),
                 value: ValueId(8),
                 predicate: None,
+                coherent: false,
             },
         ),
         inst(None, void_ty, IrOp::Return),
@@ -247,6 +242,7 @@ fn push_chain_step(
                 sample: None,
                 value: ValueId(4),
                 predicate: None,
+                coherent: false,
             },
         ),
         inst(
@@ -406,6 +402,7 @@ fn build_select_phi_chain_module(n: u32) -> IrModule {
                     byte_offset: ValueId(0),
                     value: final_sum,
                     predicate: None,
+                    coherent: false,
                 },
             ),
             inst(None, void_ty, IrOp::Return),

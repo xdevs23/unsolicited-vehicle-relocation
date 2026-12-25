@@ -61,6 +61,7 @@ fn strided_load_module(stride: Stride, const_offset: u32) -> IrModule {
             IrOp::BufferLoad {
                 buffer: ResourceRef::Binding(0),
                 byte_offset: ValueId(4),
+                coherent: false,
             },
         ),
         val(6, U32, IrOp::Const { bits: 0 }),
@@ -69,6 +70,7 @@ fn strided_load_module(stride: Stride, const_offset: u32) -> IrModule {
             byte_offset: ValueId(6),
             value: ValueId(5),
             predicate: None,
+            coherent: false,
         }),
         void_op(IrOp::Return),
     ];

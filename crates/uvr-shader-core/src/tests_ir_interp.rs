@@ -240,6 +240,7 @@ impl<'a> InterpState<'a> {
             IrOp::BufferLoad {
                 buffer,
                 byte_offset,
+                ..
             } => {
                 let key = self.buffer_key(block, idx, *buffer)?;
                 let off = self.get(*byte_offset)?.as_u64().ok_or_else(fail)?;
@@ -253,6 +254,7 @@ impl<'a> InterpState<'a> {
                 byte_offset,
                 value,
                 predicate,
+                ..
             } => {
                 if self.pred_active(block, idx, *predicate)? {
                     let key = self.buffer_key(block, idx, *buffer)?;
@@ -262,7 +264,7 @@ impl<'a> InterpState<'a> {
                     write_bytes(buf, off, v).ok_or_else(fail)?;
                 }
             }
-            IrOp::GlobalLoad { addr } => {
+            IrOp::GlobalLoad { addr, .. } => {
                 let off = self.get(*addr)?.as_u64().ok_or_else(fail)?;
                 let val = read_bytes(&self.out.global, off, inst.result_type).ok_or_else(fail)?;
                 self.set_result(inst, val);
@@ -271,6 +273,7 @@ impl<'a> InterpState<'a> {
                 addr,
                 value,
                 predicate,
+                ..
             } => {
                 if self.pred_active(block, idx, *predicate)? {
                     let off = self.get(*addr)?.as_u64().ok_or_else(fail)?;

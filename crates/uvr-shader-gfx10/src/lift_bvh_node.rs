@@ -127,7 +127,11 @@ pub(crate) fn read_fetched_bvh_order(
         .ssa
         .read_reg(RegKey::Sgpr(args.srsrc.wrapping_add(1)), block);
     check_fetched_box_grow_zero(ctx, block, word1, args, pc)?;
-    let mut emit = BvhEmit { ctx, block };
+    let mut emit = BvhEmit {
+        ctx,
+        block,
+        coherent: args.cache.is_coherent(),
+    };
     Ok(box_hit_order_from_word1(&mut emit, word1, true))
 }
 
@@ -152,7 +156,11 @@ pub(crate) fn read_inline_bvh_descriptor(
     }
     check_inline_box_grow_zero(ctx, block, word1, args, pc)?;
     let word1_bits = ctx.ssa.const_bits(word1);
-    let mut emit = BvhEmit { ctx, block };
+    let mut emit = BvhEmit {
+        ctx,
+        block,
+        coherent: args.cache.is_coherent(),
+    };
     let order = box_hit_order_from_word1(&mut emit, word1, false);
     let has_zero_base = emit.ctx.ssa.const_bits(word0) == Some(0)
         && word1_bits.is_some_and(|bits| bits & BASE_ADDRESS_HIGH_MASK == 0);
@@ -231,12 +239,14 @@ impl BvhEmit<'_, '_> {
                     IrOp::BufferLoad {
                         buffer,
                         byte_offset,
+                        coherent: self.coherent,
                     },
                 )
             }
             BvhNode::GuestAddress(address) => {
                 let address = add_byte_stride_u64(self.ctx, self.block, address, u64::from(delta));
-                self.ctx.emit_lane_global_load(self.block, address)
+                self.ctx
+                    .emit_lane_global_load(self.block, address, self.coherent)
             }
         }
     }

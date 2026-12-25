@@ -60,6 +60,8 @@ mod tests_ir_interp_ops;
 #[cfg(test)]
 mod tests_ir_opt;
 #[cfg(test)]
+mod tests_ir_opt_coherent;
+#[cfg(test)]
 mod tests_ir_opt_hardening;
 #[cfg(test)]
 mod tests_ir_opt_sccp;

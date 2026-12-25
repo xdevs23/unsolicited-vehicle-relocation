@@ -222,6 +222,7 @@ fn decode_mimg(cursor: &mut WordCursor<'_>, w0: u32) -> Result<Gfx10InstKind, Sh
         r128: ((w0 >> 15) & 1) != 0,
         unorm: ((w0 >> 12) & 1) != 0,
         glc: ((w0 >> 13) & 1) != 0,
+        dlc: ((w0 >> 7) & 1) != 0,
         a16,
         d16,
     })
@@ -242,6 +243,40 @@ fn decode_smem(
         offset: signed_21(w1),
         glc: ((w0 >> 16) & 1) != 0,
         dlc: ((w0 >> 14) & 1) != 0,
+    })
+}
+
+fn decode_flat(
+    cursor: &mut WordCursor<'_>,
+    w0: u32,
+    pc: usize,
+) -> Result<Gfx10InstKind, ShaderError> {
+    let w1 = cursor.read_word()?;
+    let segment = match field_u8(w0, 14, 0x3) {
+        0 => FlatSegment::Flat,
+        1 => FlatSegment::Scratch,
+        2 => FlatSegment::Global,
+        _ => {
+            return Err(ShaderError::UnsupportedInstruction {
+                opcode: w0,
+                offset: pc,
+            });
+        }
+    };
+    let offset = match segment {
+        FlatSegment::Flat => i32::from(field_u16(w0, 0, 0x0FFF)),
+        FlatSegment::Scratch | FlatSegment::Global => i32::from(signed_12(w0)),
+    };
+    Ok(Gfx10InstKind::Flat {
+        segment,
+        op: field_u8(w0, 18, 0x7F),
+        vdst: field_u8(w1, 24, 0xFF),
+        addr: field_u8(w1, 0, 0xFF),
+        data: field_u8(w1, 8, 0xFF),
+        saddr: field_u8(w1, 16, 0x7F),
+        offset,
+        glc: ((w0 >> 16) & 1) != 0,
+        dlc: ((w0 >> 12) & 1) != 0,
     })
 }
 
@@ -274,34 +309,7 @@ pub fn decode_six_bit_encoding(
                 gds: ((w0 >> 17) & 1) != 0,
             }
         }
-        0x37 => {
-            let w1 = cursor.read_word()?;
-            let segment = match field_u8(w0, 14, 0x3) {
-                0 => FlatSegment::Flat,
-                1 => FlatSegment::Scratch,
-                2 => FlatSegment::Global,
-                _ => {
-                    return Err(ShaderError::UnsupportedInstruction {
-                        opcode: w0,
-                        offset: pc,
-                    });
-                }
-            };
-            let offset = match segment {
-                FlatSegment::Flat => i32::from(field_u16(w0, 0, 0x0FFF)),
-                FlatSegment::Scratch | FlatSegment::Global => i32::from(signed_12(w0)),
-            };
-            Gfx10InstKind::Flat {
-                segment,
-                op: field_u8(w0, 18, 0x7F),
-                vdst: field_u8(w1, 24, 0xFF),
-                addr: field_u8(w1, 0, 0xFF),
-                data: field_u8(w1, 8, 0xFF),
-                saddr: field_u8(w1, 16, 0x7F),
-                offset,
-                glc: ((w0 >> 16) & 1) != 0,
-            }
-        }
+        0x37 => decode_flat(cursor, w0, pc)?,
         0x38 => {
             let w1 = cursor.read_word()?;
             let soff_code = u16::from(field_u8(w1, 24, 0xFF));
@@ -315,6 +323,7 @@ pub fn decode_six_bit_encoding(
                 offen: ((w0 >> 12) & 1) != 0,
                 idxen: ((w0 >> 13) & 1) != 0,
                 glc: ((w0 >> 14) & 1) != 0,
+                dlc: ((w0 >> 15) & 1) != 0,
             }
         }
         0x3A => {
@@ -331,6 +340,8 @@ pub fn decode_six_bit_encoding(
                 offset: field_u16(w0, 0, 0xFFF),
                 offen: ((w0 >> 12) & 1) != 0,
                 idxen: ((w0 >> 13) & 1) != 0,
+                glc: ((w0 >> 14) & 1) != 0,
+                dlc: ((w0 >> 15) & 1) != 0,
             }
         }
         0x3C => decode_mimg(cursor, w0)?,

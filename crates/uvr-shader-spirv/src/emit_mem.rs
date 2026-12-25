@@ -269,6 +269,7 @@ impl Emitter<'_> {
                 byte_offset,
                 value,
                 predicate,
+                ..
             } => self.emit_buffer_store(*buffer, *byte_offset, *value, *predicate)?,
             IrOp::BufferMaskedStore {
                 buffer,
@@ -276,6 +277,7 @@ impl Emitter<'_> {
                 clear_mask,
                 value,
                 predicate,
+                ..
             } => self.emit_buffer_masked_store(
                 *buffer,
                 *byte_offset,
@@ -289,6 +291,7 @@ impl Emitter<'_> {
                 access,
                 value,
                 predicate,
+                ..
             } => {
                 self.emit_buffer_format_store(*buffer, *byte_offset, *access, *value, *predicate)?;
             }
@@ -296,7 +299,8 @@ impl Emitter<'_> {
                 addr,
                 value,
                 predicate,
-            } => self.emit_global_store(*addr, *value, *predicate)?,
+                coherent,
+            } => self.emit_global_store(*addr, *value, *predicate, *coherent)?,
             IrOp::ImageStore {
                 texture,
                 dim,
@@ -304,6 +308,7 @@ impl Emitter<'_> {
                 sample,
                 value,
                 predicate,
+                ..
             } => self.emit_image_store(*texture, *dim, *coords, *sample, *value, *predicate)?,
             IrOp::SharedStore {
                 byte_offset,

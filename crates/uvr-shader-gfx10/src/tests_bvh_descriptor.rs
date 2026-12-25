@@ -190,7 +190,7 @@ fn table_view_base_address_becomes_the_node_address() {
     let addresses = BTreeMap::from([(binding, view_base)]);
     let node_addresses: Vec<u64> = instructions(&module)
         .filter_map(|inst| match inst.op {
-            IrOp::GlobalLoad { addr } => Some(evaluate(&module, addr, &addresses)),
+            IrOp::GlobalLoad { addr, .. } => Some(evaluate(&module, addr, &addresses)),
             _ => None,
         })
         .collect();
@@ -331,14 +331,14 @@ fn node_loads_use_the_high_half_of_a_64_bit_node_pointer() {
     let module = lift_table(&body);
     let lowest = instructions(&module)
         .filter_map(|inst| match inst.op {
-            IrOp::GlobalLoad { addr } => Some(evaluate(&module, addr, &BTreeMap::new())),
+            IrOp::GlobalLoad { addr, .. } => Some(evaluate(&module, addr, &BTreeMap::new())),
             _ => None,
         })
         .min();
     assert_eq!(lowest, Some(0x0000_0002_2468_AF00 << 3));
     assert!(instructions(&module).all(|inst| {
         match inst.op {
-            IrOp::GlobalLoad { addr } => instructions(&module).any(|def| {
+            IrOp::GlobalLoad { addr, .. } => instructions(&module).any(|def| {
                 def.result == Some(addr) && scalar_of(def.result_type) == ScalarType::U64
             }),
             _ => true,

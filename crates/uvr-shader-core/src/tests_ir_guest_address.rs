@@ -105,6 +105,7 @@ fn optimizer_shares_equal_guest_addresses_and_drops_unused_ones() {
             addr: ValueId(3),
             value: ValueId(4),
             predicate: None,
+            coherent: false,
         },
     });
     let optimized = match optimize_module(

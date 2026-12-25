@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use spirv::{MemorySemantics, Scope, StorageClass, Word};
+use spirv::{Scope, StorageClass, Word};
 use uvr_shader_core::{
     AtomicOp, EmissionErrorKind, ImageDim, IrOp, IrType, ResourceRef, ScalarType, ShaderError,
     ValueId,
@@ -159,12 +159,13 @@ impl Emitter<'_> {
     ) -> Result<Word, ShaderError> {
         let elem_ty = self.types.scalar_ty(&mut self.builder, scalar);
         let scope = self.types.scope_const(&mut self.builder, scope_kind);
+        let semantics = self.plan.usage.coherent.atomic_semantics(scope_kind);
+        if atomic_uses_cas_loop(op) {
+            return self.emit_cas_loop_atomic(op, ptr, scope, semantics, val, scalar);
+        }
         let sem = self
             .types
-            .memory_semantics_const(&mut self.builder, MemorySemantics::empty());
-        if atomic_uses_cas_loop(op) {
-            return self.emit_cas_loop_atomic(op, ptr, scope, sem, val, scalar);
-        }
+            .memory_semantics_const(&mut self.builder, semantics.on_write);
         match op {
             AtomicOp::Exchange => self
                 .builder
@@ -221,11 +222,15 @@ impl Emitter<'_> {
     ) -> Result<Word, ShaderError> {
         let elem_ty = self.types.scalar_ty(&mut self.builder, scalar);
         let scope = self.types.scope_const(&mut self.builder, scope_kind);
-        let sem = self
+        let semantics = self.plan.usage.coherent.atomic_semantics(scope_kind);
+        let equal = self
             .types
-            .memory_semantics_const(&mut self.builder, MemorySemantics::empty());
+            .memory_semantics_const(&mut self.builder, semantics.on_write);
+        let unequal = self
+            .types
+            .memory_semantics_const(&mut self.builder, semantics.on_failed_exchange);
         self.builder
-            .atomic_compare_exchange(elem_ty, None, ptr, scope, sem, sem, val, cmp)
+            .atomic_compare_exchange(elem_ty, None, ptr, scope, equal, unequal, val, cmp)
             .map_err(|_| self.err(EmissionErrorKind::BuilderFailed))
     }
 

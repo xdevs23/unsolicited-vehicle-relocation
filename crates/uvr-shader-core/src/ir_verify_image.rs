@@ -214,6 +214,7 @@ pub(crate) fn verify_image_types(
             coords,
             sample,
             lod,
+            ..
         } => {
             require_resource_ref(defs, block, idx, *texture)?;
             verify_image_rw_coords(defs, block, idx, *dim, *coords, *sample)?;
@@ -235,6 +236,7 @@ pub(crate) fn verify_image_types(
             sample,
             value,
             predicate,
+            ..
         } => {
             require_resource_ref(defs, block, idx, *texture)?;
             verify_image_rw_coords(defs, block, idx, *dim, *coords, *sample)?;

@@ -407,6 +407,7 @@ fn folds_integer_bitor_identities_and_all_ones_saveexec() {
             byte_offset: ValueId(off),
             value: ValueId(val),
             predicate: None,
+            coherent: false,
         },
     };
     let mut module = IrModule {

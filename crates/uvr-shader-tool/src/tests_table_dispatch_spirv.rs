@@ -274,6 +274,7 @@ fn wave64_heap_buffer_insts() -> Vec<uvr_shader_core::IrInst> {
             IrOp::BufferLoad {
                 buffer: idx,
                 byte_offset: ValueId(2),
+                coherent: false,
             },
         ),
         mk(
@@ -306,6 +307,7 @@ fn wave64_heap_buffer_insts() -> Vec<uvr_shader_core::IrInst> {
                 byte_offset: ValueId(2),
                 value: ValueId(5),
                 predicate: None,
+                coherent: false,
             },
         ),
     ]
@@ -354,6 +356,7 @@ fn wave64_heap_uav_insts() -> Vec<uvr_shader_core::IrInst> {
                 coords: ValueId(6),
                 sample: None,
                 lod: None,
+                coherent: false,
             },
         ),
         mk(
@@ -375,6 +378,7 @@ fn wave64_heap_uav_insts() -> Vec<uvr_shader_core::IrInst> {
                 sample: None,
                 value: ValueId(7),
                 predicate: None,
+                coherent: false,
             },
         ),
         mk(None, IrType::Void, IrOp::Return),

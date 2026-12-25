@@ -39,6 +39,7 @@ fn reduce_body(scalar: ScalarType, op: SubgroupReduceOp) -> Vec<IrInst> {
             byte_offset: ValueId(4),
             value: ValueId(3),
             predicate: None,
+            coherent: false,
         }),
         void_op(IrOp::Return),
     ]

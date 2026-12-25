@@ -27,7 +27,7 @@ use crate::lift_dpp::ActiveDpp;
 use crate::lift_exp::{ExpArgs, lift_exp, lift_vintrp, lift_vintrp_f16};
 use crate::lift_image::{MimgArgs, lift_mimg};
 use crate::lift_lane_spill::{LaneWrites, forward_lane_spills};
-use crate::lift_mem::{BufferArgs, SmemArgs, lift_mtbuf, lift_mubuf, lift_smem};
+use crate::lift_mem_inst::lift_mem_instruction;
 use crate::lift_scalar::{lift_sop1, lift_sopp_body};
 use crate::lift_sdwa::ActiveSdwa;
 use crate::lift_sop2::{lift_sop2, lift_sopc};
@@ -135,7 +135,9 @@ impl<'a> LiftContext<'a> {
             base_sgpr,
             4,
         )? {
-            ResolvedBindings::Single(binding) => Ok(vec![binding]),
+            ResolvedBindings::Single(binding) | ResolvedBindings::RootDescriptor(binding) => {
+                Ok(vec![binding])
+            }
             ResolvedBindings::Multi(bindings) => Ok(bindings),
             ResolvedBindings::Fallback => {
                 Ok(vec![self.sgpr_descriptor_slot.get(&base_sgpr).map_or_else(
@@ -170,7 +172,7 @@ impl<'a> LiftContext<'a> {
             .unwrap_or(InterpolationMode::Smooth)
     }
 
-    fn lift_image_or_exp(
+    pub(crate) fn lift_image_or_exp(
         &mut self,
         cur_block: &mut BlockId,
         inst: &Gfx10InstKind,
@@ -220,79 +222,6 @@ impl<'a> LiftContext<'a> {
                 Ok(())
             }
             _ => lift_ds_or_flat(self, cur_block, inst, pc),
-        }
-    }
-
-    fn lift_mem_instruction(
-        &mut self,
-        cur_block: &mut BlockId,
-        inst: &Gfx10InstKind,
-        pc: usize,
-    ) -> Result<(), ShaderError> {
-        match inst {
-            Gfx10InstKind::Smem {
-                op,
-                sdata,
-                sbase,
-                soffset,
-                offset,
-                ..
-            } => lift_smem(
-                self,
-                cur_block,
-                &SmemArgs {
-                    op: *op,
-                    sdata: *sdata,
-                    sbase: *sbase,
-                    soffset: *soffset,
-                    offset: *offset,
-                },
-                pc,
-            ),
-            Gfx10InstKind::Mubuf {
-                op,
-                vdata,
-                vaddr,
-                srsrc,
-                soffset,
-                offset,
-                offen,
-                idxen,
-                ..
-            }
-            | Gfx10InstKind::Mtbuf {
-                op,
-                vdata,
-                vaddr,
-                srsrc,
-                soffset,
-                offset,
-                offen,
-                idxen,
-                ..
-            } => {
-                let (glc, instruction_format) = match inst {
-                    Gfx10InstKind::Mubuf { glc, .. } => (*glc, None),
-                    Gfx10InstKind::Mtbuf { format, .. } => (false, Some(*format)),
-                    _ => (false, None),
-                };
-                let args = BufferArgs {
-                    op: *op,
-                    vdata: *vdata,
-                    vaddr: *vaddr,
-                    srsrc: *srsrc,
-                    soffset: *soffset,
-                    offset: *offset,
-                    offen: *offen,
-                    idxen: *idxen,
-                    glc,
-                };
-                match instruction_format {
-                    None => lift_mubuf(self, cur_block, &args, pc),
-                    Some(format) => lift_mtbuf(self, cur_block, &args, format, pc),
-                }
-            }
-            _ => self.lift_image_or_exp(cur_block, inst, pc),
         }
     }
 
@@ -373,7 +302,7 @@ impl<'a> LiftContext<'a> {
                 },
                 pc,
             ),
-            _ => self.lift_mem_instruction(cur_block, inst, pc),
+            _ => lift_mem_instruction(self, cur_block, inst, pc),
         }
     }
 }
